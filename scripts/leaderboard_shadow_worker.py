@@ -1145,27 +1145,29 @@ def finish_generation(
                 )
                 transitioned = bool(cur.fetchone()[0])
             if transitioned:
-                # Commit the compact customer Last-5 read model in the same
-                # transaction as its cohort publication. Readers therefore
-                # see either the prior matched fingerprint or the new one;
+                # Commit both compact customer read models in the same
+                # transaction as their cohort publication. Readers therefore
+                # see either the prior matched fingerprints or the new ones;
                 # they never observe a newly published cohort with stale rows.
-                cur.execute(
-                    """
-                    select leaderboard_shadow_v1.refresh_current_player_last5_rollup(
-                      generation.league_id
+                for window in (5, 10):
+                    cur.execute(
+                        f"""
+                        select leaderboard_shadow_v1.refresh_current_player_last{window}_rollup(
+                          generation.league_id
+                        )
+                        from leaderboard_shadow_v1.cohort_pending_publications generation
+                        where generation.generation_id=%s
+                        """,
+                        (generation_id,),
                     )
-                    from leaderboard_shadow_v1.cohort_pending_publications generation
-                    where generation.generation_id=%s
-                    """,
-                    (generation_id,),
-                )
-                evidence = cur.fetchone()[0]
-                if (not isinstance(evidence, dict)
-                        or evidence.get("row_count") is None
-                        or evidence.get("publication_fingerprint") is None):
-                    raise RuntimeError(
-                        f"generation {generation_id} produced incomplete Last-5 rollup evidence"
-                    )
+                    evidence = cur.fetchone()[0]
+                    if (not isinstance(evidence, dict)
+                            or evidence.get("row_count") is None
+                            or evidence.get("publication_fingerprint") is None):
+                        raise RuntimeError(
+                            f"generation {generation_id} produced incomplete "
+                            f"Last-{window} rollup evidence"
+                        )
             return transitioned
 
 
