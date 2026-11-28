@@ -14,11 +14,17 @@ import scripts.leaderboard_shadow_worker as worker
 GENERATION, FENCE, RUN_ID = 73, 41, 52
 LEGACY_SQL = "select leaderboard_shadow_v1.publish_generation(%s)"
 BOUND_SQL = "select leaderboard_rolling_v1.publish_generation_for_run(%s,%s,%s)"
-ROLLUP_SQL = (
+LAST5_ROLLUP_SQL = (
     "select leaderboard_shadow_v1.refresh_current_player_last5_rollup( "
     "generation.league_id ) from leaderboard_shadow_v1.cohort_pending_publications "
     "generation where generation.generation_id=%s"
 )
+LAST10_ROLLUP_SQL = (
+    "select leaderboard_shadow_v1.refresh_current_player_last10_rollup( "
+    "generation.league_id ) from leaderboard_shadow_v1.cohort_pending_publications "
+    "generation where generation.generation_id=%s"
+)
+ROLLUP_SQLS = {LAST5_ROLLUP_SQL, LAST10_ROLLUP_SQL}
 
 
 class Cursor:
@@ -39,7 +45,15 @@ class Cursor:
             raise self.connection.publication_error
 
     def fetchone(self):
-        if self.query == ROLLUP_SQL:
+        if self.query in ROLLUP_SQLS:
+            if (
+                self.connection.incomplete_rollup_window == 5
+                and self.query == LAST5_ROLLUP_SQL
+            ) or (
+                self.connection.incomplete_rollup_window == 10
+                and self.query == LAST10_ROLLUP_SQL
+            ):
+                return ({"league_id": 271, "row_count": None},)
             return ({
                 "league_id": 271,
                 "publication_fingerprint": "f" * 32,
@@ -63,11 +77,15 @@ class Cursor:
 
 
 class Connection:
-    def __init__(self, *, transitioned=True, schema_present=True, publication_error=None):
+    def __init__(
+        self, *, transitioned=True, schema_present=True, publication_error=None,
+        incomplete_rollup_window=None,
+    ):
         self.queries = []
         self.transactions = []
         self.schema_present = schema_present
         self.publication_error = publication_error
+        self.incomplete_rollup_window = incomplete_rollup_window
         self.bound_result = {
             "published": True, "transitioned": transitioned, "generation_id": GENERATION,
         }
@@ -110,8 +128,14 @@ def test_generation_publication_uses_exact_binding_and_counts_only_transitions(
         (LEGACY_SQL, (GENERATION,)) if binding is None
         else (BOUND_SQL, (GENERATION, FENCE, RUN_ID))
     ]
-    rollups = [(query, params) for query, params in conn.queries if query == ROLLUP_SQL]
-    assert rollups == ([(ROLLUP_SQL, (GENERATION,))] if published else [])
+    rollups = [(query, params) for query, params in conn.queries if query in ROLLUP_SQLS]
+    assert rollups == (
+        [
+            (LAST5_ROLLUP_SQL, (GENERATION,)),
+            (LAST10_ROLLUP_SQL, (GENERATION,)),
+        ]
+        if published else []
+    )
     assert conn.transactions == ["commit"]
 
 
@@ -135,6 +159,21 @@ def test_publication_error_rolls_back_and_never_falls_back(monkeypatch, binding)
         (LEGACY_SQL, (GENERATION,)) if binding is None
         else (BOUND_SQL, (GENERATION, FENCE, RUN_ID))
     ]
+
+
+@pytest.mark.parametrize("window", [5, 10])
+def test_incomplete_rollup_evidence_rolls_back_publication(monkeypatch, window):
+    prepare_generation(monkeypatch)
+    conn = Connection(incomplete_rollup_window=window)
+    with pytest.raises(RuntimeError, match=f"incomplete Last-{window} rollup evidence"):
+        worker.process_generations(
+            conn, "worker", 1, 1, worker.RunBudget.create(10, 30), False,
+            guard_check=lambda *_a: {"ok": True},
+        )
+    assert conn.transactions == ["rollback"]
+    queries = [query for query, _params in conn.queries]
+    assert LAST5_ROLLUP_SQL in queries
+    assert (LAST10_ROLLUP_SQL in queries) is (window == 10)
 
 
 def rolling_args(require_bound_publication):
