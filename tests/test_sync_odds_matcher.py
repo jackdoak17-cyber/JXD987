@@ -158,6 +158,63 @@ class MatchEventToFixtureRegressionTests(unittest.TestCase):
             [markets[1]], {"goals_over_under_first_half"},
         ))
 
+    def test_team_totals_duplicated_in_generic_totals_are_not_match_goals(self) -> None:
+        fixture = {
+            "fixture_id": 19728939,
+            "home_team_id": 29,
+            "away_team_id": 65,
+            "home_alias": team_aliases("Wolverhampton Wanderers"),
+            "away_alias": team_aliases("Southampton"),
+        }
+        timestamp = "2026-11-28T16:50:33.023Z"
+        markets = [
+            {
+                "name": "Totals",
+                "updatedAt": timestamp,
+                "odds": [
+                    {"hdp": 0.5, "over": "1.020", "under": "12.500"},
+                    {"hdp": 1.5, "over": "3.000", "under": "1.339"},
+                    {"hdp": 2.5, "over": "7.750", "under": "1.071"},
+                    {"hdp": 3.5, "over": "21.000", "under": "1.004"},
+                    {"hdp": 4.5, "over": "4.750", "under": "1.160"},
+                ],
+            },
+            {
+                "name": "Team Total Away",
+                "updatedAt": timestamp,
+                "odds": [
+                    {"hdp": 0.5, "over": "1.426", "under": "2.650"},
+                    {"hdp": 1.5, "over": "3.000", "under": "1.339"},
+                    {"hdp": 2.5, "over": "7.750", "under": "1.071"},
+                    {"hdp": 3.5, "over": "21.000", "under": "1.004"},
+                ],
+            },
+        ]
+
+        rows = parse_markets_for_fixture_extended(
+            fixture,
+            markets,
+            "BetMGM",
+            {"goals_over_under", "team_total_goals"},
+            MagicMock(),
+            [],
+        )
+
+        match_rows = [row for row in rows if row["market_key"] == "goals_over_under"]
+        self.assertEqual(
+            {(row["selection_key"], row["line"], row["price_decimal"]) for row in match_rows},
+            {
+                ("over", 0.5, 1.02),
+                ("under", 0.5, 12.5),
+                ("over", 4.5, 4.75),
+                ("under", 4.5, 1.16),
+            },
+        )
+        self.assertEqual(
+            {row["line"] for row in rows if row["market_key"] == "team_total_goals"},
+            {0.5, 1.5, 2.5, 3.5},
+        )
+
     def test_parser_canary_rejects_observed_market_without_rows(self) -> None:
         self.assertEqual(
             market_parse_gap_keys(
