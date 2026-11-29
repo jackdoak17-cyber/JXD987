@@ -57,11 +57,19 @@ def recover(
     host_evidence: dict, fail_after: str | None = None,
 ) -> dict:
     marker = read_private_json(quarantine)
-    if marker != {"receipt_id": receipt_id, "state": "worker_started"}:
+    valid_markers = (
+        {"receipt_id": receipt_id, "state": "worker_started"},
+        {
+            "receipt_id": receipt_id, "state": "worker_completed",
+            "run_id": run_id, "release_sha": release_sha,
+        },
+    )
+    if marker not in valid_markers:
         raise RuntimeError("quarantine identity changed")
     if not RECEIPT_ID.fullmatch(receipt_id) or run_id <= 0:
         raise RuntimeError("exact receipt and run identity are required")
     run = database_evidence.get("run") or {}
+    binding = database_evidence.get("receipt_binding") or {}
     if not (
         database_evidence.get("ok") is True
         and database_evidence.get("mode") == "recover"
@@ -70,6 +78,9 @@ def recover(
         and run.get("failed_count") == 0
         and run.get("claimed_count") == run.get("succeeded_count")
         and run.get("resource_window_finished_at")
+        and binding.get("exact") is True
+        and binding.get("receipt_id") == receipt_id
+        and binding.get("run_id") == run_id
     ):
         raise RuntimeError("database recovery evidence does not match the completed run")
     if not (
@@ -79,18 +90,31 @@ def recover(
     ):
         raise RuntimeError("host recovery evidence is not green")
 
-    finished_at = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
-    document = {
-        "ok": True,
-        "recovered": True,
-        "receipt_id": receipt_id,
-        "run_id": run_id,
-        "release_sha": release_sha,
-        "finished_at": finished_at,
-        "database_recovery": database_evidence,
-        "metrics_after": host_evidence,
-    }
-    write_private_json(receipt, document)
+    if receipt.exists() or receipt.is_symlink():
+        document = read_private_json(receipt)
+        if not (
+            document.get("ok") is True
+            and document.get("recovered") is True
+            and document.get("receipt_id") == receipt_id
+            and document.get("run_id") == run_id
+            and document.get("release_sha") == release_sha
+            and isinstance(document.get("finished_at"), str)
+        ):
+            raise RuntimeError("existing recovery receipt does not match this run")
+        finished_at = document["finished_at"]
+    else:
+        finished_at = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        document = {
+            "ok": True,
+            "recovered": True,
+            "receipt_id": receipt_id,
+            "run_id": run_id,
+            "release_sha": release_sha,
+            "finished_at": finished_at,
+            "database_recovery": database_evidence,
+            "metrics_after": host_evidence,
+        }
+        write_private_json(receipt, document)
     if fail_after == "receipt":
         raise RuntimeError("injected crash after receipt")
     write_private_json(last_run, {

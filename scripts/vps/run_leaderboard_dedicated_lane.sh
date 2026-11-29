@@ -144,7 +144,8 @@ if [[ $recovery_mode == true ]]; then
     "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_resource_meter.py" \
       --state "$METRICS_STATE" --mode post >"$work/metrics-recovery.json"
     "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" recover \
-      --run-id "$recovery_run_id" >"$work/database-recovery.json"
+      --run-id "$recovery_run_id" --receipt-id "$recovery_receipt_id" \
+      >"$work/database-recovery.json"
     "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_recovery.py" \
       --quarantine "$LANE_QUARANTINE" \
       --receipt "$RECEIPT_DIRECTORY/$recovery_receipt_id.json" \
@@ -209,6 +210,22 @@ if type(run_id) is not int or run_id <= 0: raise SystemExit(1)
 print(run_id)
 PY
 )"
+python3 - "$LANE_QUARANTINE" "$receipt_id" "$run_id" "$LEADERBOARD_SHADOW_RELEASE_SHA" <<'PY'
+import json,os,pathlib,sys,tempfile
+marker,receipt_id,run_id,release_sha=sys.argv[1:]
+target=pathlib.Path(marker)
+current=json.loads(target.read_text(encoding='utf-8'))
+if current != {'receipt_id':receipt_id,'state':'worker_started'}: raise SystemExit(1)
+value={'receipt_id':receipt_id,'state':'worker_completed','run_id':int(run_id),'release_sha':release_sha}
+fd,temp=tempfile.mkstemp(prefix='.'+target.name+'.',dir=target.parent)
+os.fchmod(fd,0o600)
+with os.fdopen(fd,'w') as stream:
+  json.dump(value,stream,sort_keys=True);stream.write('\n');stream.flush();os.fsync(stream.fileno())
+os.replace(temp,target)
+directory=os.open(target.parent,os.O_RDONLY|os.O_DIRECTORY)
+try: os.fsync(directory)
+finally: os.close(directory)
+PY
 "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" after \
   --run-id "$run_id" >"$work/database-after.json"
 

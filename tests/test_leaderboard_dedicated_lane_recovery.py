@@ -28,6 +28,11 @@ def evidence():
                 "failed_count": 0,
                 "resource_window_finished_at": "2026-11-28T21:56:05Z",
             },
+            "receipt_binding": {
+                "exact": True,
+                "receipt_id": RECEIPT,
+                "run_id": 2663,
+            },
         },
         {"ok": True, "mode": "post", "breaches": []},
     )
@@ -53,6 +58,18 @@ def test_recovery_writes_durable_evidence_before_final_acknowledgement(tmp_path)
     assert read_private_json(last_run)["receipt_id"] == RECEIPT
 
 
+def test_recovery_accepts_future_worker_completed_marker(tmp_path):
+    quarantine, receipt, last_run, action = run(tmp_path)
+    private_json(quarantine, {
+        "receipt_id": RECEIPT,
+        "state": "worker_completed",
+        "run_id": 2663,
+        "release_sha": RELEASE,
+    })
+    assert action()["run_id"] == 2663
+    assert not quarantine.exists()
+
+
 @pytest.mark.parametrize("stage", ["receipt", "last_run"])
 def test_crash_and_retry_keeps_the_fence_then_recovers(tmp_path, stage):
     quarantine, receipt, last_run, action = run(tmp_path, stage)
@@ -60,6 +77,7 @@ def test_crash_and_retry_keeps_the_fence_then_recovers(tmp_path, stage):
         action()
     assert quarantine.exists()
     assert receipt.exists()
+    receipt_bytes = receipt.read_bytes()
     if stage == "last_run":
         assert last_run.exists()
     database, host = evidence()
@@ -69,12 +87,27 @@ def test_crash_and_retry_keeps_the_fence_then_recovers(tmp_path, stage):
         database_evidence=database, host_evidence=host,
     )
     assert not quarantine.exists()
+    assert receipt.read_bytes() == receipt_bytes
 
 
 def test_recovery_rejects_changed_identity_or_incomplete_work(tmp_path):
     quarantine, receipt, last_run, _ = run(tmp_path)
     database, host = evidence()
     database["run"]["succeeded_count"] = 105
+    with pytest.raises(RuntimeError, match="does not match"):
+        recover(
+            quarantine=quarantine, receipt=receipt, last_run=last_run,
+            receipt_id=RECEIPT, run_id=2663, release_sha=RELEASE,
+            database_evidence=database, host_evidence=host,
+        )
+    assert quarantine.exists()
+
+
+def test_recovery_rejects_adjacent_successful_run_evidence(tmp_path):
+    quarantine, receipt, last_run, _ = run(tmp_path)
+    database, host = evidence()
+    database["run"]["run_id"] = 2662
+    database["receipt_binding"]["run_id"] = 2662
     with pytest.raises(RuntimeError, match="does not match"):
         recover(
             quarantine=quarantine, receipt=receipt, last_run=last_run,

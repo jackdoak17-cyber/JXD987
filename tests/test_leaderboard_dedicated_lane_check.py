@@ -156,6 +156,8 @@ def test_dedicated_wrapper_uses_the_reviewed_three_minute_budget():
     assert MAX_RUN_DURATION_SECONDS == 185
     assert "--recover-completed" in wrapper
     assert "leaderboard_dedicated_lane_recovery.py" in wrapper
+    assert "--receipt-id \"$recovery_receipt_id\"" in wrapper
+    assert "'state':'worker_completed'" in wrapper
 
 
 def test_recovery_requires_a_later_green_database_interval(monkeypatch):
@@ -164,9 +166,10 @@ def test_recovery_requires_a_later_green_database_interval(monkeypatch):
     value["status"]["resource_guard"] = {"ok": True, "breaches": []}
 
     class Cursor:
+        def __init__(self): self.query_count = 0
         def __enter__(self): return self
         def __exit__(self, *_args): return None
-        def execute(self, *_args): return None
+        def execute(self, *_args): self.query_count += 1
         def fetchone(self):
             return {
                 "run_id": 2663, "release_sha": RELEASE,
@@ -176,11 +179,41 @@ def test_recovery_requires_a_later_green_database_interval(monkeypatch):
                 "resource_accounting_mode": "statement_exact",
                 "resource_window_finished_at": NOW, "failure_summary": None,
             }
+        def fetchall(self):
+            return [{
+                "run_id": 2663, "release_sha": RELEASE,
+                "started_at": dt.datetime(2026, 11, 28, 21, 53, 6, tzinfo=dt.timezone.utc),
+            }]
 
     class Connection:
         def cursor(self, **_kwargs): return Cursor()
 
-    assert validate_recovery(value, Connection(), RELEASE, 2663)["mode"] == "recover"
+    result = validate_recovery(
+        value, Connection(), RELEASE, 2663, "20261128T215304Z-e38c5ac5babc4dfd",
+    )
+    assert result["mode"] == "recover"
+    assert result["receipt_binding"]["run_id"] == 2663
+
+    class AdjacentCursor(Cursor):
+        def fetchall(self):
+            return [
+                {
+                    "run_id": 2662, "release_sha": RELEASE,
+                    "started_at": dt.datetime(2026, 11, 28, 21, 53, 5, tzinfo=dt.timezone.utc),
+                },
+                *super().fetchall(),
+            ]
+
+    class AdjacentConnection:
+        def cursor(self, **_kwargs): return AdjacentCursor()
+
+    with pytest.raises(RuntimeError, match="not uniquely bound"):
+        validate_recovery(
+            value, AdjacentConnection(), RELEASE, 2663,
+            "20261128T215304Z-e38c5ac5babc4dfd",
+        )
     value["database"]["open_rolling_reservations"] = 1
     with pytest.raises(RuntimeError, match="open_rolling_reservations"):
-        validate_recovery(value, Connection(), RELEASE, 2663)
+        validate_recovery(
+            value, Connection(), RELEASE, 2663, "20261128T215304Z-e38c5ac5babc4dfd",
+        )
