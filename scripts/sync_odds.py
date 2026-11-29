@@ -839,6 +839,15 @@ def market_parse_gap_keys(
     return (observed_market_keys & MARKET_PARSE_CANARY_KEYS) - parsed_market_keys
 
 
+def should_enforce_market_parse_canary(priority: Optional[str]) -> bool:
+    # The legacy historical endpoint can return pre-standardization shapes
+    # (for example ambiguous home/draw/away Double Chance keys). Those rows do
+    # not feed upcoming customer strategies and must not block the current-odds
+    # publication. P1/P2/P3 use the documented live outcome shape and remain
+    # fail-closed.
+    return priority != "settled-history"
+
+
 def load_league_map(path: Path) -> Dict[int, List[str]]:
     if not path.exists():
         return {}
@@ -3630,7 +3639,12 @@ def main() -> None:
                     session,
                     unmatched_details,
                 )
-                for missing_market_key in sorted(market_parse_gap_keys(observed_market_keys, rows)):
+                parse_gap_keys = (
+                    market_parse_gap_keys(observed_market_keys, rows)
+                    if should_enforce_market_parse_canary(args.priority)
+                    else set()
+                )
+                for missing_market_key in sorted(parse_gap_keys):
                     gap_identity = (canonical_name, missing_market_key)
                     gap = market_parse_gap_by_book.get(gap_identity)
                     if gap is None:

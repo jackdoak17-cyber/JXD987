@@ -24,6 +24,7 @@ from scripts.sync_odds import (
     refresh_settled_history_fixtures,
     resolve_player_id,
     resolve_market_key,
+    should_enforce_market_parse_canary,
     team_aliases,
 )
 
@@ -116,6 +117,12 @@ class MatchEventToFixtureRegressionTests(unittest.TestCase):
             ),
             {"double_chance"},
         )
+
+    def test_parser_canary_is_fail_closed_only_for_upcoming_lanes(self) -> None:
+        self.assertTrue(should_enforce_market_parse_canary("p1"))
+        self.assertTrue(should_enforce_market_parse_canary("p2"))
+        self.assertTrue(should_enforce_market_parse_canary("p3"))
+        self.assertFalse(should_enforce_market_parse_canary("settled-history"))
 
     def test_resolves_unique_provider_mononym_inside_full_player_name(self) -> None:
         candidates = [
