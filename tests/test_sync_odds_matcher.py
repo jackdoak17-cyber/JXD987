@@ -11,10 +11,13 @@ from scripts.sync_odds import (
     fixture_window_bounds,
     fetch_league_odds_payload,
     inspect_upstream_moneyline,
+    is_ambiguous_provider_player_label,
     load_fixture_moneyline_completeness,
     load_default_bookmakers,
     match_event_to_fixture,
+    parse_player_market_rows,
     refresh_settled_history_fixtures,
+    resolve_market_key,
     team_aliases,
 )
 
@@ -44,6 +47,41 @@ def build_event(home_name: str, away_name: str, date_iso: str) -> dict[str, obje
 
 
 class MatchEventToFixtureRegressionTests(unittest.TestCase):
+    def test_does_not_merge_first_card_scorer_with_player_to_be_booked(self) -> None:
+        self.assertIsNone(resolve_market_key("Player Cards"))
+        self.assertEqual(resolve_market_key("Player to be Booked"), "player_card")
+
+    def test_rejects_provider_numbered_duplicate_player_labels(self) -> None:
+        self.assertTrue(is_ambiguous_provider_player_label("Ramon Lima (1)"))
+        self.assertTrue(is_ambiguous_provider_player_label("Ramon Lima (2)"))
+        self.assertFalse(is_ambiguous_provider_player_label("Ramon Ramos Lima"))
+
+        session = MagicMock()
+        session.execute.return_value.fetchall.return_value = []
+        unmatched: list[dict[str, object]] = []
+        rows = parse_player_market_rows(
+            {
+                "fixture_id": 1,
+                "home_team_id": 10,
+                "away_team_id": 20,
+            },
+            "player_shots",
+            [
+                {"label": "Ramon Lima (1)", "hdp": "2.5", "over": "15"},
+                {"label": "Ramon Lima (2)", "hdp": "2.5", "over": "1.909"},
+            ],
+            2,
+            None,
+            session,
+            unmatched,
+        )
+
+        self.assertEqual(rows, [])
+        self.assertEqual(
+            [item["reason"] for item in unmatched],
+            ["ambiguous_provider_player_label", "ambiguous_provider_player_label"],
+        )
+
     def test_default_bookmakers_match_the_user_facing_contract(self) -> None:
         self.assertEqual(DEFAULT_BOOKMAKERS, ["Bet365", "Paddy Power", "Unibet", "BetMGM"])
         self.assertEqual(load_default_bookmakers(), DEFAULT_BOOKMAKERS)

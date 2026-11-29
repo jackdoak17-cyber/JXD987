@@ -232,7 +232,6 @@ MARKET_NAME_MAP = {
     "player_fouls_drawn": "player_fouls_drawn",
     "player_fouls_won": "player_fouls_drawn",
     "player_to_be_fouled": "player_fouls_drawn",
-    "player_cards": "player_card",
     "player_to_be_booked": "player_card",
     "player_booked": "player_card",
     "anytime_goalscorer": "player_to_score",
@@ -711,6 +710,21 @@ def extract_player_name(raw_name: str) -> str:
         if len(parts) >= 2:
             name = " ".join([parts[1], parts[0]])
     return name
+
+
+PLAYER_NAME_DISAMBIGUATOR_RE = re.compile(r"\(\s*\d+\s*\)\s*$")
+
+
+def is_ambiguous_provider_player_label(raw_name: str) -> bool:
+    """Reject provider-only duplicate suffixes that cannot identify a player.
+
+    Some feeds emit two different players as e.g. ``Ramon Lima (1)`` and
+    ``Ramon Lima (2)``. Stripping those suffixes and resolving the shortened
+    label can attach both prices to one real player. There is no safe identity
+    signal in that payload, so omit it until the provider supplies a full name.
+    """
+
+    return bool(PLAYER_NAME_DISAMBIGUATOR_RE.search(raw_name or ""))
 
 
 def resolve_market_key(market_name: str) -> Optional[str]:
@@ -2866,6 +2880,17 @@ def parse_player_market_rows(
     rows: List[Dict[str, object]] = []
     for odd in odds_list or []:
         label = odd.get("label") or odd.get("name") or ""
+        if is_ambiguous_provider_player_label(str(label)):
+            unmatched_details.append(
+                {
+                    "fixture_id": fixture_id,
+                    "market_key": market_key,
+                    "selection_key": normalize_slug(extract_player_name(str(label))),
+                    "raw_name": str(label),
+                    "reason": "ambiguous_provider_player_label",
+                }
+            )
+            continue
         player_name = extract_player_name(str(label))
         if not player_name:
             continue
