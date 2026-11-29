@@ -272,7 +272,7 @@ def test_routine_target_scope_is_current_only_not_implicit_historical_backfill()
     assert cursor.params == ([9], False)
 
 
-def test_recent_final_filter_refreshes_only_leagues_that_just_finished() -> None:
+def test_recent_final_filter_refreshes_recent_or_not_yet_caught_up_leagues() -> None:
     class RecentFinalCursor(RecordingCursor):
         def fetchall(self):
             return [(8, 28083)]
@@ -283,9 +283,11 @@ def test_recent_final_filter_refreshes_only_leagues_that_just_finished() -> None
         SeasonTarget(league_id=9, season_id=27903, start_date="2026-08-01"),
     ]
 
-    selected = filter_targets_with_recent_finals(cursor, targets, 8)
+    selected = filter_targets_with_recent_finals(cursor, targets, 36, 6)
 
     assert selected == [targets[0]]
     assert "upper(coalesce(f.status, f.status_code" in cursor.query
     assert "f.home_score is not null" in cursor.query
-    assert cursor.params == (8,)
+    assert "official_team_standings" in cursor.query
+    assert "rf.latest_final_at > ls.fetched_at" in cursor.query
+    assert cursor.params == (36, 6)

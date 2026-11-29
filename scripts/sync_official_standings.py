@@ -74,6 +74,16 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--provider-retry-hours",
+        type=int,
+        default=6,
+        help=(
+            "keep retrying a league for this many hours after its latest final "
+            "kickoff so a provider table fetched while the match was live cannot "
+            "be mistaken for a current snapshot"
+        ),
+    )
+    parser.add_argument(
         "--expect-standing",
         action="append",
         default=[],
@@ -184,23 +194,44 @@ def filter_targets_with_recent_finals(
     cur,
     targets: list[SeasonTarget],
     recent_final_hours: int,
+    provider_retry_hours: int = 6,
 ) -> list[SeasonTarget]:
-    """Bound routine provider calls to leagues that have just finished playing."""
+    """Refresh recent leagues until their snapshot is newer than the last final.
+
+    The retry window covers the case where a standings request happens after
+    kickoff but before the provider has applied the result. Outside that
+    window, an already-refreshed league is skipped while any league whose last
+    final is still newer than its canonical snapshot remains recoverable.
+    """
 
     if recent_final_hours <= 0 or not targets:
         return targets
     cur.execute(
         """
-        select distinct f.league_id, f.season_id
-          from public.fixtures f
-         where f.starting_at >= now() - (%s * interval '1 hour')
-           and f.starting_at <= now()
-           and upper(coalesce(f.status, f.status_code, '')) in
-               ('FT', 'AET', 'FT_PEN', 'FTP', 'PEN', 'FINISHED', 'ENDED')
-           and f.home_score is not null
-           and f.away_score is not null
+        with recent_finals as (
+          select f.league_id, f.season_id, max(f.starting_at) as latest_final_at
+            from public.fixtures f
+           where f.starting_at >= now() - (%s * interval '1 hour')
+             and f.starting_at <= now()
+             and upper(coalesce(f.status, f.status_code, '')) in
+                 ('FT', 'AET', 'FT_PEN', 'FTP', 'PEN', 'FINISHED', 'ENDED')
+             and f.home_score is not null
+             and f.away_score is not null
+           group by f.league_id, f.season_id
+        ), latest_snapshots as (
+          select s.league_id, s.season_id, max(s.fetched_at) as fetched_at
+            from public.official_team_standings s
+           group by s.league_id, s.season_id
+        )
+        select rf.league_id, rf.season_id
+          from recent_finals rf
+          left join latest_snapshots ls
+            on ls.league_id = rf.league_id and ls.season_id = rf.season_id
+         where ls.fetched_at is null
+            or rf.latest_final_at > ls.fetched_at
+            or rf.latest_final_at >= now() - (%s * interval '1 hour')
         """,
-        (recent_final_hours,),
+        (recent_final_hours, provider_retry_hours),
     )
     recent_scopes = {(int(row[0]), int(row[1])) for row in cur.fetchall()}
     return [target for target in targets if (target.league_id, target.season_id) in recent_scopes]
@@ -588,6 +619,8 @@ def main() -> int:
     leagues = parse_leagues(args.leagues)
     if args.recent_final_hours < 0:
         raise ValueError("--recent-final-hours must be zero or greater")
+    if args.provider_retry_hours < 0:
+        raise ValueError("--provider-retry-hours must be zero or greater")
     if args.current_only and args.all_fixture_seasons:
         raise ValueError("--current-only and --all-fixture-seasons are mutually exclusive")
     expectations = parse_expectations(args.expect_standing)
@@ -596,6 +629,7 @@ def main() -> int:
         "leagues": leagues,
         "dry_run": bool(args.dry_run),
         "recent_final_hours": int(args.recent_final_hours),
+        "provider_retry_hours": int(args.provider_retry_hours),
         "seasons": [],
     }
     conn = psycopg2.connect(database_url())
@@ -610,7 +644,12 @@ def main() -> int:
                 current_only=bool(args.current_only),
                 all_fixture_seasons=bool(args.all_fixture_seasons),
             )
-            targets = filter_targets_with_recent_finals(cur, targets, args.recent_final_hours)
+            targets = filter_targets_with_recent_finals(
+                cur,
+                targets,
+                args.recent_final_hours,
+                args.provider_retry_hours,
+            )
         conn.rollback()
         if not targets:
             if args.recent_final_hours:
