@@ -230,6 +230,11 @@ rm -f "${HISTORY_STAGE}" "${P3_STAGE}" "${HISTORY_STAGE}.sha256" "${P3_STAGE}.sh
 CHAIN
 )
 
+# The heartbeat reads the export report after the pipeline exits. Remove any
+# previous run's report before starting so an early fetch or staging failure
+# cannot be reported with stale success evidence.
+rm -f "${PIPELINE_EVIDENCE_FILE}"
+
 started_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 started_epoch="$(date -u +%s)"
 status=0

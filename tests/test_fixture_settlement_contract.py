@@ -74,6 +74,7 @@ class FixtureSettlementContractTests(unittest.TestCase):
         self.assertIn("--apply-stage", source)
         self.assertIn("validate_odds_api_market_catalog.py", source)
         self.assertIn("validate_moneyline_coverage.py", source)
+        self.assertIn('rm -f "${PIPELINE_EVIDENCE_FILE}"', source)
         self.assertEqual(source.count('--priority p3'), 1)
         self.assertNotIn("MONEYLINE_REPAIR_ATTEMPTS", source)
         self.assertNotIn("--refresh-history", source)
