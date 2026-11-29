@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from scripts.sync_odds import (
     DEFAULT_BOOKMAKERS,
+    ambiguous_shortened_player_names,
     canonicalize_bookmakers,
     fixture_window_bounds,
     fetch_league_odds_payload,
@@ -81,6 +82,29 @@ class MatchEventToFixtureRegressionTests(unittest.TestCase):
             [item["reason"] for item in unmatched],
             ["ambiguous_provider_player_label", "ambiguous_provider_player_label"],
         )
+
+    def test_rejects_short_name_when_provider_also_quotes_fuller_identity(self) -> None:
+        odds = [
+            {"label": "Ramon Lima", "hdp": "2.5", "over": "2.4"},
+            {"label": "Ramon Ramos Lima", "hdp": "2.5", "over": "6"},
+        ]
+        self.assertEqual(ambiguous_shortened_player_names(odds), {("ramon", "lima")})
+
+        session = MagicMock()
+        session.execute.return_value.fetchall.return_value = []
+        unmatched: list[dict[str, object]] = []
+        rows = parse_player_market_rows(
+            {"fixture_id": 1, "home_team_id": 10, "away_team_id": 20},
+            "player_shots",
+            odds,
+            4,
+            None,
+            session,
+            unmatched,
+        )
+
+        self.assertEqual([row["selection_key"] for row in rows], ["ramon_ramos_lima_over"])
+        self.assertEqual(unmatched[0]["reason"], "ambiguous_shortened_player_label")
 
     def test_default_bookmakers_match_the_user_facing_contract(self) -> None:
         self.assertEqual(DEFAULT_BOOKMAKERS, ["Bet365", "Paddy Power", "Unibet", "BetMGM"])
