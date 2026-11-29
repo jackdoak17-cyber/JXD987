@@ -272,7 +272,7 @@ def test_routine_target_scope_is_current_only_not_implicit_historical_backfill()
     assert cursor.params == ([9], False)
 
 
-def test_recent_final_filter_refreshes_recent_or_not_yet_caught_up_leagues() -> None:
+def test_recent_final_filter_recovers_stale_leagues_regardless_of_final_age() -> None:
     class RecentFinalCursor(RecordingCursor):
         def fetchall(self):
             return [(8, 28083)]
@@ -290,4 +290,5 @@ def test_recent_final_filter_refreshes_recent_or_not_yet_caught_up_leagues() -> 
     assert "f.home_score is not null" in cursor.query
     assert "official_team_standings" in cursor.query
     assert "rf.latest_final_at > ls.fetched_at" in cursor.query
-    assert cursor.params == (36, 6)
+    assert "f.starting_at >= now()" not in cursor.query
+    assert cursor.params == (6,)
