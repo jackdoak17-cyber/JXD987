@@ -16,7 +16,10 @@ from scripts.sync_odds import (
     load_fixture_moneyline_completeness,
     load_default_bookmakers,
     match_event_to_fixture,
+    market_parse_gap_keys,
     observed_canonical_market_keys,
+    parse_double_chance_rows,
+    parse_markets_for_fixture_extended,
     parse_player_market_rows,
     refresh_settled_history_fixtures,
     resolve_player_id,
@@ -50,6 +53,70 @@ def build_event(home_name: str, away_name: str, date_iso: str) -> dict[str, obje
 
 
 class MatchEventToFixtureRegressionTests(unittest.TestCase):
+    def test_parses_provider_compact_double_chance_keys(self) -> None:
+        rows = parse_double_chance_rows(
+            {
+                "fixture_id": 1,
+                "home_alias": team_aliases("Everton"),
+                "away_alias": team_aliases("Liverpool"),
+            },
+            2,
+            [{"12": "1.222", "1X": "2.100", "X2": "1.181"}],
+            None,
+        )
+
+        self.assertEqual(
+            {(row["selection_key"], row["price_decimal"]) for row in rows},
+            {
+                ("home_or_draw", 2.1),
+                ("away_or_draw", 1.181),
+                ("home_or_away", 1.222),
+            },
+        )
+
+    def test_extended_parser_keeps_first_half_goal_totals(self) -> None:
+        fixture = {
+            "fixture_id": 1,
+            "home_team_id": 10,
+            "away_team_id": 20,
+            "home_alias": team_aliases("Everton"),
+            "away_alias": team_aliases("Liverpool"),
+        }
+        markets = [
+            {
+                "name": "Totals HT",
+                "odds": [
+                    {"hdp": 0.5, "over": "1.300", "under": "3.450"},
+                    {"hdp": 1.5, "over": "2.350", "under": "1.575"},
+                ],
+            }
+        ]
+
+        rows = parse_markets_for_fixture_extended(
+            fixture,
+            markets,
+            "Bet365",
+            {"goals_over_under_first_half"},
+            MagicMock(),
+            [],
+        )
+
+        self.assertEqual(len(rows), 4)
+        self.assertEqual({row["market_key"] for row in rows}, {"goals_over_under_first_half"})
+        self.assertEqual(
+            {(row["selection_key"], row["line"]) for row in rows},
+            {("over", 0.5), ("under", 0.5), ("over", 1.5), ("under", 1.5)},
+        )
+
+    def test_parser_canary_rejects_observed_market_without_rows(self) -> None:
+        self.assertEqual(
+            market_parse_gap_keys(
+                {"double_chance", "goals_over_under_first_half", "player_shots"},
+                [{"market_key": "goals_over_under_first_half"}],
+            ),
+            {"double_chance"},
+        )
+
     def test_resolves_unique_provider_mononym_inside_full_player_name(self) -> None:
         candidates = [
             {

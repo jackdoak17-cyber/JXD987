@@ -167,6 +167,15 @@ DEFAULT_MARKET_ALLOWLIST = {
     "player_goalkeeper_saves",
 }
 
+# These non-player markets have deterministic selection shapes. If the
+# provider supplies the market but the parser emits no rows, publishing the
+# snapshot would silently turn a parser regression into a customer-facing
+# empty state. Treat that mismatch as an atomic-publication coverage failure.
+MARKET_PARSE_CANARY_KEYS = {
+    "double_chance",
+    "goals_over_under_first_half",
+}
+
 TEAM_MARKETS = {"team_shots", "team_shots_on_target", "team_total_goals"}
 MATCH_MARKETS = {
     "match_shots",
@@ -816,6 +825,18 @@ def observed_canonical_market_keys(
             continue
         observed.add(normalized_key)
     return observed
+
+
+def market_parse_gap_keys(
+    observed_market_keys: Set[str],
+    rows: Iterable[Dict[str, object]],
+) -> Set[str]:
+    parsed_market_keys = {
+        str(row.get("market_key") or "")
+        for row in rows
+        if row.get("market_key")
+    }
+    return (observed_market_keys & MARKET_PARSE_CANARY_KEYS) - parsed_market_keys
 
 
 def load_league_map(path: Path) -> Dict[int, List[str]]:
@@ -2683,6 +2704,42 @@ def parse_double_chance_rows(
     home_aliases = fixture.get("home_alias") or []
     away_aliases = fixture.get("away_alias") or []
     for odd in odds_list or []:
+        compact_prices: Dict[str, Optional[float]] = {
+            "home_or_draw": None,
+            "away_or_draw": None,
+            "home_or_away": None,
+        }
+        for raw_key, raw_value in odd.items():
+            compact_key = re.sub(r"[^a-z0-9]+", "", str(raw_key).strip().lower())
+            selection = {
+                "1x": "home_or_draw",
+                "x1": "home_or_draw",
+                "x2": "away_or_draw",
+                "2x": "away_or_draw",
+                "12": "home_or_away",
+                "21": "home_or_away",
+            }.get(compact_key)
+            if selection:
+                compact_prices[selection] = parse_float(raw_value)
+        if any(price is not None for price in compact_prices.values()):
+            for selection, price in compact_prices.items():
+                if price is None:
+                    continue
+                rows.append(
+                    {
+                        "fixture_id": fixture_id,
+                        "bookmaker_id": bookmaker_id,
+                        "market_key": "double_chance",
+                        "selection_key": selection,
+                        "participant_type": None,
+                        "participant_id": None,
+                        "line": None,
+                        "price_decimal": price,
+                        "price_american": decimal_to_american(price),
+                        "last_updated_at": updated_at,
+                    }
+                )
+            continue
         label = normalize_team_name(str(odd.get("label") or ""))
         price = None
         for key in ("under", "over", "price", "odd"):
@@ -2700,7 +2757,7 @@ def parse_double_chance_rows(
         elif has_draw and has_home:
             selection = "home_or_draw"
         elif has_draw and has_away:
-            selection = "draw_or_away"
+            selection = "away_or_draw"
         if not selection:
             continue
         rows.append(
@@ -2886,7 +2943,12 @@ def parse_markets_for_fixture_extended(
             )
             continue
 
-        if normalized_key in {"goals_over_under", "match_shots", "match_shots_on_target"}:
+        if normalized_key in {
+            "goals_over_under",
+            "goals_over_under_first_half",
+            "match_shots",
+            "match_shots_on_target",
+        }:
             merge_rows(
                 market_over_under_rows(
                     fixture_id,
@@ -3382,6 +3444,7 @@ def main() -> None:
     fetch_errors: List[str] = []
     fetch_warnings: List[str] = []
     coverage_gaps: List[Dict[str, object]] = []
+    market_parse_gap_by_book: Dict[Tuple[str, str], Dict[str, object]] = {}
     verified_quotes: List[Dict[str, object]] = []
     stage_writer = (
         OddsStageWriter(
@@ -3567,6 +3630,28 @@ def main() -> None:
                     session,
                     unmatched_details,
                 )
+                for missing_market_key in sorted(market_parse_gap_keys(observed_market_keys, rows)):
+                    gap_identity = (canonical_name, missing_market_key)
+                    gap = market_parse_gap_by_book.get(gap_identity)
+                    if gap is None:
+                        gap = {
+                            "kind": "market_parse_gap",
+                            "bookmaker": canonical_name,
+                            "market_key": missing_market_key,
+                            "occurrences": 0,
+                            "sample_fixture_id": fixture_id,
+                            "sample_event_id": event_id,
+                        }
+                        market_parse_gap_by_book[gap_identity] = gap
+                        coverage_gaps.append(gap)
+                        log.error(
+                            "Provider market parsed no rows: bookmaker=%s market=%s fixture=%s event=%s",
+                            canonical_name,
+                            missing_market_key,
+                            fixture_id,
+                            event_id,
+                        )
+                    gap["occurrences"] = int(gap["occurrences"]) + 1
                 if rows:
                     verified_quotes.extend(
                         observation_from_row(row, str(odds_record["observed_at"]))
@@ -3684,6 +3769,7 @@ def main() -> None:
             "errors": fetch_errors,
             "warnings": fetch_warnings,
             "coverage_gaps": coverage_gaps,
+            "market_parse_gaps": list(market_parse_gap_by_book.values()),
             "unmatched_players": len(unmatched_details),
         }
         Path(args.report_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
