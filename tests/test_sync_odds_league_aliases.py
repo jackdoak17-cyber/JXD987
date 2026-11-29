@@ -156,3 +156,27 @@ def test_coverage_gap_distinguishes_no_events_from_no_match() -> None:
     assert sync_odds.league_coverage_gap(base)["reason"] == "provider_events_but_no_fixture_matches"
     base.events_matched = 4
     assert sync_odds.league_coverage_gap(base) is None
+
+
+def test_settled_history_ignores_unrelated_live_catalogue_events() -> None:
+    result = sync_odds.LeagueResult(
+        league_id=8,
+        league_name="england-premier-league",
+        fixtures_fetched=4,
+        odds_records=[],
+        api_calls_made=1,
+        fetch_duration_seconds=0,
+        error=None,
+        events_returned=4,
+        events_matched=0,
+        alias_stats={"england-premier-league": {"events_returned": 4}},
+    )
+
+    assert sync_odds.league_coverage_gap(result) == {
+        "league_id": 8,
+        "reason": "provider_events_but_no_fixture_matches",
+        "fixtures_in_window": 4,
+        "events_returned": 4,
+        "aliases": ["england-premier-league"],
+    }
+    assert sync_odds.league_coverage_gap(result, calendar_history=True) is None

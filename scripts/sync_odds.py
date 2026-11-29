@@ -1133,7 +1133,18 @@ def estimate_api_calls_for_scope(
     return alias_count + odds_batches
 
 
-def league_coverage_gap(result: LeagueResult) -> Optional[Dict[str, object]]:
+def league_coverage_gap(
+    result: LeagueResult,
+    *,
+    calendar_history: bool = False,
+) -> Optional[Dict[str, object]]:
+    # The live events catalogue is intentionally used to discover upcoming
+    # matches. During the settled-history pre-step it can contain unrelated
+    # current events while the historical endpoint separately owns the dated
+    # fixture lookup. Treating those live events as failed historical matches
+    # blocks P3 before it can refresh the future quotes that Fixtures displays.
+    if calendar_history:
+        return None
     if result.fixtures_fetched <= 0 or result.error is not None:
         return None
     if result.events_returned == 0:
@@ -3593,7 +3604,7 @@ def main() -> None:
             )
             log.warning(message)
             fetch_warnings.append(message)
-        gap = league_coverage_gap(result)
+        gap = league_coverage_gap(result, calendar_history=calendar_history)
         if gap is not None:
             coverage_gaps.append(gap)
             log.error("Odds coverage gap: %s", gap)
