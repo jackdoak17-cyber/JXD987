@@ -109,6 +109,55 @@ class MatchEventToFixtureRegressionTests(unittest.TestCase):
             {("over", 0.5), ("under", 0.5), ("over", 1.5), ("under", 1.5)},
         )
 
+    def test_first_half_corner_totals_cannot_become_goal_totals(self) -> None:
+        fixture = {
+            "fixture_id": 1,
+            "home_team_id": 10,
+            "away_team_id": 20,
+            "home_alias": team_aliases("Celta de Vigo"),
+            "away_alias": team_aliases("Villarreal"),
+        }
+        markets = [
+            {
+                "name": "Totals HT",
+                "updatedAt": "2026-11-29T14:03:11.354Z",
+                "odds": [
+                    {"hdp": 0.5, "over": "1.35", "under": "2.95"},
+                    {"hdp": 2.5, "over": "6.40", "under": "1.08"},
+                ],
+            },
+            {
+                "name": "Corners Totals HT",
+                "updatedAt": "2026-11-29T14:03:11.354Z",
+                "odds": [
+                    {"hdp": 3.5, "over": "1.55", "under": "2.15"},
+                    {"hdp": 4.5, "over": "2.15", "under": "1.55"},
+                ],
+            },
+        ]
+
+        rows = parse_markets_for_fixture_extended(
+            fixture,
+            markets,
+            "Unibet",
+            {"goals_over_under_first_half"},
+            MagicMock(),
+            [],
+        )
+
+        self.assertEqual(
+            {(row["selection_key"], row["line"], row["price_decimal"]) for row in rows},
+            {
+                ("over", 0.5, 1.35),
+                ("under", 0.5, 2.95),
+                ("over", 2.5, 6.4),
+                ("under", 2.5, 1.08),
+            },
+        )
+        self.assertNotIn("goals_over_under_first_half", observed_canonical_market_keys(
+            [markets[1]], {"goals_over_under_first_half"},
+        ))
+
     def test_parser_canary_rejects_observed_market_without_rows(self) -> None:
         self.assertEqual(
             market_parse_gap_keys(
