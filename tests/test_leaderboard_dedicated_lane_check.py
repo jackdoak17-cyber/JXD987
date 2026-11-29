@@ -10,6 +10,7 @@ from scripts.leaderboard_dedicated_lane_check import (
     MAX_SOURCE_EVIDENCE_AGE_SECONDS,
     P95,
     validate_before,
+    validate_recovery,
     validate_resource_evidence,
 )
 
@@ -153,3 +154,33 @@ def test_dedicated_wrapper_uses_the_reviewed_three_minute_budget():
     assert '--cohort-limit 1' in wrapper
     assert '"${scope_args[@]}"' in wrapper
     assert MAX_RUN_DURATION_SECONDS == 185
+    assert "--recover-completed" in wrapper
+    assert "leaderboard_dedicated_lane_recovery.py" in wrapper
+
+
+def test_recovery_requires_a_later_green_database_interval(monkeypatch):
+    value = snapshot()
+    value["status"].update({"resource_paused": False, "resource_pause_reason": None})
+    value["status"]["resource_guard"] = {"ok": True, "breaches": []}
+
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def execute(self, *_args): return None
+        def fetchone(self):
+            return {
+                "run_id": 2663, "release_sha": RELEASE,
+                "started_at": NOW - dt.timedelta(seconds=100), "finished_at": NOW,
+                "claimed_count": 106, "succeeded_count": 106, "failed_count": 0,
+                "wal_bytes": 1, "resource_temp_bytes": 1,
+                "resource_accounting_mode": "statement_exact",
+                "resource_window_finished_at": NOW, "failure_summary": None,
+            }
+
+    class Connection:
+        def cursor(self, **_kwargs): return Cursor()
+
+    assert validate_recovery(value, Connection(), RELEASE, 2663)["mode"] == "recover"
+    value["database"]["open_rolling_reservations"] = 1
+    with pytest.raises(RuntimeError, match="open_rolling_reservations"):
+        validate_recovery(value, Connection(), RELEASE, 2663)
