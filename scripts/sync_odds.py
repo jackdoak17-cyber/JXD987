@@ -2853,6 +2853,37 @@ def parse_draw_no_bet_rows(
     return rows
 
 
+def team_total_duplicate_signatures(
+    markets: Iterable[Dict[str, object]],
+) -> Set[Tuple[str, float, float, float]]:
+    """Identify team-total rows duplicated inside a generic totals snapshot.
+
+    Some provider/bookmaker payloads concatenate Team Total Home/Away rows into
+    the generic ``Totals`` array. The same rows are also present in the explicit
+    team-total market with the same snapshot timestamp. Publishing both makes a
+    team goal price look like a match goal price. Only exact four-field matches
+    are eligible for removal so legitimate match totals fail open when there is
+    no independent, same-snapshot team-total proof.
+    """
+
+    signatures: Set[Tuple[str, float, float, float]] = set()
+    for market in markets or []:
+        market_key = resolve_market_key(str(market.get("name") or ""))
+        if market_key not in {"team_total_goals_home", "team_total_goals_away"}:
+            continue
+        updated_at = str(market.get("updatedAt") or "").strip()
+        if not updated_at:
+            continue
+        for odd in market.get("odds") or []:
+            line = parse_float(odd.get("hdp"))
+            over = parse_float(odd.get("over"))
+            under = parse_float(odd.get("under"))
+            if line is None or over is None or under is None:
+                continue
+            signatures.add((updated_at, line, over, under))
+    return signatures
+
+
 def parse_markets_for_fixture_extended(
     fixture: Dict[str, object],
     markets: List[Dict[str, object]],
@@ -2869,6 +2900,7 @@ def parse_markets_for_fixture_extended(
     fixture_id = int(fixture["fixture_id"])
     home_team_id = fixture.get("home_team_id")
     away_team_id = fixture.get("away_team_id")
+    duplicated_team_totals = team_total_duplicate_signatures(markets)
 
     def merge_rows(new_rows: List[Dict[str, object]], priority: int) -> None:
         for row in new_rows:
@@ -2919,6 +2951,18 @@ def parse_markets_for_fixture_extended(
 
         updated_at = parse_timestamp(market.get("updatedAt"))
         odds_list = market.get("odds") or []
+        if normalized_key == "goals_over_under" and market_source_key in {"totals", "goals_over_under"}:
+            raw_updated_at = str(market.get("updatedAt") or "").strip()
+            odds_list = [
+                odd
+                for odd in odds_list
+                if (
+                    raw_updated_at,
+                    parse_float(odd.get("hdp")),
+                    parse_float(odd.get("over")),
+                    parse_float(odd.get("under")),
+                ) not in duplicated_team_totals
+            ]
         priority = 0
         if normalized_key in {"goals_over_under", "goals_over_under_first_half"}:
             if "alternative_goal_line" in market_source_key or "alternate_goal_line" in market_source_key:
