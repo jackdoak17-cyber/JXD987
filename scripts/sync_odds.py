@@ -727,6 +727,33 @@ def is_ambiguous_provider_player_label(raw_name: str) -> bool:
     return bool(PLAYER_NAME_DISAMBIGUATOR_RE.search(raw_name or ""))
 
 
+def ambiguous_shortened_player_names(
+    odds_list: Iterable[Dict[str, object]],
+) -> Set[Tuple[str, ...]]:
+    """Find shortened labels that collide with a fuller label in one market.
+
+    A provider can publish both ``Ramon Lima`` and ``Ramon Ramos Lima``. The
+    first/last-only form must not inherit the longer player's database ID when
+    both prices are present, because they represent distinct selections.
+    """
+
+    token_sets = {
+        tuple(normalize_name_tokens(extract_player_name(str(odd.get("label") or odd.get("name") or ""))))
+        for odd in odds_list or []
+        if not is_ambiguous_provider_player_label(str(odd.get("label") or odd.get("name") or ""))
+    }
+    token_sets.discard(())
+    return {
+        shorter
+        for shorter in token_sets
+        for longer in token_sets
+        if len(shorter) >= 2
+        and len(longer) > len(shorter)
+        and shorter[0] == longer[0]
+        and shorter[-1] == longer[-1]
+    }
+
+
 def resolve_market_key(market_name: str) -> Optional[str]:
     key = normalize_market_key(market_name)
     mapped = MARKET_NAME_MAP.get(key)
@@ -2876,6 +2903,7 @@ def parse_player_market_rows(
     player_map = load_fixture_player_map(session, fixture_id)
     team_player_map = load_team_player_map(session, [home_team_id, away_team_id])
     fuzzy_candidates = build_fuzzy_candidates(session, [home_team_id, away_team_id])
+    ambiguous_short_names = ambiguous_shortened_player_names(odds_list)
 
     rows: List[Dict[str, object]] = []
     for odd in odds_list or []:
@@ -2893,6 +2921,17 @@ def parse_player_market_rows(
             continue
         player_name = extract_player_name(str(label))
         if not player_name:
+            continue
+        if tuple(normalize_name_tokens(player_name)) in ambiguous_short_names:
+            unmatched_details.append(
+                {
+                    "fixture_id": fixture_id,
+                    "market_key": market_key,
+                    "selection_key": normalize_slug(player_name),
+                    "raw_name": str(label),
+                    "reason": "ambiguous_shortened_player_label",
+                }
+            )
             continue
         line = parse_float(odd.get("hdp"))
         price, side_key = extract_player_market_price(market_key, bookmaker_id, odd)
