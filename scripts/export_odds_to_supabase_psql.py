@@ -54,6 +54,10 @@ DEFAULT_MARKET_ALLOWLIST = {
     "player_tackles",
     "player_goalkeeper_saves",
 }
+DEFAULT_BOOKMAKER_CONFIG_PATH = Path(
+    os.environ.get("ODDS_API_BOOKMAKER_CONFIG_PATH")
+    or Path(__file__).resolve().parent.parent / "config" / "odds_api_bookmakers.json"
+)
 LINE_MARKET_KEYS = {
     "goals_over_under",
     "goals_over_under_first_half",
@@ -93,6 +97,44 @@ def load_market_allowlist() -> Optional[set]:
         items = {normalize_market_key(item) for item in raw.split(",") if item.strip()}
         return {item for item in items if item}
     return set(DEFAULT_MARKET_ALLOWLIST)
+
+
+def load_publication_bookmaker_ids() -> List[int]:
+    """Resolve the exact bookmaker snapshot owned by this publication."""
+    try:
+        payload = json.loads(DEFAULT_BOOKMAKER_CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Unable to load bookmaker publication config: {DEFAULT_BOOKMAKER_CONFIG_PATH}"
+        ) from exc
+    items = payload.get("bookmakers") if isinstance(payload, dict) else None
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schemaVersion") != 1
+        or not isinstance(items, list)
+    ):
+        raise RuntimeError(f"Invalid bookmaker publication config: {DEFAULT_BOOKMAKER_CONFIG_PATH}")
+    configured = {
+        str(item.get("name", "")).strip().casefold(): int(item["id"])
+        for item in items
+        if isinstance(item, dict) and item.get("name") and item.get("id") is not None
+    }
+    requested = [
+        value.strip().casefold()
+        for value in (os.environ.get("ODDS_BOOKMAKERS") or "").split(",")
+        if value.strip()
+    ]
+    names = requested or list(configured)
+    unknown = [name for name in names if name not in configured]
+    if unknown:
+        raise RuntimeError(
+            "ODDS_BOOKMAKERS contains names outside the immutable publication config: "
+            + ", ".join(unknown)
+        )
+    bookmaker_ids = sorted({configured[name] for name in names})
+    if not bookmaker_ids:
+        raise RuntimeError("Bookmaker publication scope is empty")
+    return bookmaker_ids
 
 
 def redact_db_url(db_url: str) -> str:
@@ -623,6 +665,8 @@ def stage_and_upsert(
     out_path: Optional[str],
     calendar_window: bool = False,
     atomic_context=None,
+    complete_snapshot: bool = False,
+    publication_bookmaker_ids: Optional[Iterable[int]] = None,
 ) -> Dict[str, int]:
     cols = [
         "fixture_id",
@@ -665,10 +709,32 @@ def stage_and_upsert(
         f"    {league_filter}\n"
         f")"
     )
+    bookmaker_ids = sorted({int(value) for value in (publication_bookmaker_ids or [])})
+    if complete_snapshot and (not allowlist_items or not bookmaker_ids):
+        raise ValueError(
+            "Complete snapshot reconciliation requires market and bookmaker allowlists"
+        )
+    if complete_snapshot:
+        publication_scope_sql = f"""
+{fixture_window_sql}, bookmaker_scope as (
+  select unnest({sql_array(bookmaker_ids)})::integer as bookmaker_id
+), market_scope as (
+  select unnest({allowlist_array})::text as market_key
+)
+select fw.id as fixture_id, b.bookmaker_id, m.market_key
+from fixture_window fw
+cross join bookmaker_scope b
+cross join market_scope m
+where not fw.is_settled
+"""
+    else:
+        publication_scope_sql = """
+select distinct fixture_id, bookmaker_id, market_key
+from odds_outcomes_stage
+"""
     create_source_tables_sql = f"""
 create temp table odds_outcomes_scopes on commit drop as
-select distinct fixture_id, bookmaker_id, market_key
-from odds_outcomes_stage;
+{publication_scope_sql};
 create unique index on odds_outcomes_scopes (fixture_id, bookmaker_id, market_key);
 
 create temp table odds_outcomes_src on commit drop as
@@ -1628,6 +1694,7 @@ def main() -> None:
         else []
     )
     effective_leagues = sorted({*league_ids, *fixture_league_ids})
+    publication_bookmaker_ids = load_publication_bookmaker_ids()
 
     fixture_count = 0
     shot_market_threshold = float(os.environ.get("SHOT_MARKET_MIN_FIXTURE_PCT", "0.5"))
@@ -1966,6 +2033,8 @@ def main() -> None:
             out_path,
             args.calendar_window,
             atomic_context=atomic_context,
+            complete_snapshot=True,
+            publication_bookmaker_ids=publication_bookmaker_ids,
         )
         if atomic_context is not None:
             atomic_context.mark_committed()
@@ -2196,6 +2265,8 @@ def main() -> None:
         "allowlist_keys": sorted(market_allowlist) if allowlist_enabled else None,
         "allowlist_source": allowlist_source,
         "allowlist_dropped_rows": allowlist_dropped_rows,
+        "publication_bookmaker_ids": publication_bookmaker_ids,
+        "complete_snapshot_reconciliation": True,
         "dropped_by_allowlist": dropped_by_allowlist,
         "stored_by_market": stored_by_market,
         "sync_report": sync_report,

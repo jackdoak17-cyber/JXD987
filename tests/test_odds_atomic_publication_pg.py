@@ -356,6 +356,43 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         self.assertTrue((self.spool / "processed" / "p2-test.json").exists())
         self.assertFalse((self.spool / "pending" / "p2-test.json").exists())
 
+    def test_complete_snapshot_deletes_bookmaker_scope_absent_from_stage(self) -> None:
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "insert into public.odds_outcomes(fixture_id,bookmaker_id,market_key,"
+                    "selection_key,line,price_decimal,price_american,participant_type,"
+                    "participant_id,last_updated_at) values"
+                    "(1001,4,'moneyline','home',null,9.0,800,'team',11,%s)",
+                    (SOURCE_OLD,),
+                )
+
+        with patch("scripts.export_odds_to_supabase_psql.shutil.which", return_value=None):
+            counts = stage_and_upsert(
+                self.url,
+                self.csv_path,
+                "snapshot-delete-test",
+                [384],
+                0,
+                14,
+                ["moneyline"],
+                False,
+                None,
+                None,
+                True,
+                complete_snapshot=True,
+                publication_bookmaker_ids=[2, 4],
+            )
+
+        self.assertEqual(counts["deleted_existing"], 1)
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select bookmaker_id, price_decimal::text from public.odds_outcomes "
+                    "where fixture_id=1001 order by bookmaker_id"
+                )
+                self.assertEqual(cur.fetchall(), [(2, "2.5")])
+
 
 if __name__ == "__main__":
     unittest.main()
