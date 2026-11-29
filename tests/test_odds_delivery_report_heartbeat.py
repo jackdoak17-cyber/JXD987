@@ -46,6 +46,7 @@ def exporter_report(total_rows):
             committed=True,
             quote_report={"files": 0, "detail": metadata},
             release_report={"status": "noop", "detail": metadata},
+            phase_trace=SimpleNamespace(failed_phase=None, timings=[]),
         ),
         atomic_mode="delivery",
         error_stage=None,
