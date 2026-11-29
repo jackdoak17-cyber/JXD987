@@ -49,7 +49,9 @@ BOOKMAKER_NAME_TO_ID = {
     "kambi": 3,
     "paddypower": 4,
     "unibet": 5,
+    "unibetuk": 5,
     "betmgm": 8,
+    "betmgmuk": 8,
     "betfairexchange": 9,
 }
 BOOKMAKER_CANONICAL = {
@@ -57,7 +59,20 @@ BOOKMAKER_CANONICAL = {
     "kambi": "Kambi",
     "paddypower": "Paddy Power",
     "unibet": "Unibet",
+    "unibetuk": "Unibet UK",
     "betmgm": "BetMGM",
+    "betmgmuk": "BetMGM UK",
+    "betfairexchange": "Betfair Exchange",
+}
+# Only these exact provider feeds may be requested by a customer-facing sync.
+# The international Unibet and BetMGM feeds intentionally remain parseable for
+# historical artifacts, but accepting them as live request configuration would
+# silently republish non-UK prices under the UK product labels.
+REQUEST_BOOKMAKER_CANONICAL = {
+    "bet365": "Bet365",
+    "paddypower": "Paddy Power",
+    "unibetuk": "Unibet UK",
+    "betmgmuk": "BetMGM UK",
     "betfairexchange": "Betfair Exchange",
 }
 HISTORICAL_ODDS_BASE_URL = os.environ.get("ODDS_API_HISTORICAL_BASE") or "https://api.odds-api.io/v3"
@@ -431,8 +446,12 @@ def normalize_bookmaker_key(value: str) -> str:
         return "kambi"
     if "paddypower" in raw or ("paddy" in raw and "power" in raw):
         return "paddypower"
+    if "unibetuk" in raw:
+        return "unibetuk"
     if "unibet" in raw:
         return "unibet"
+    if "betmgmuk" in raw:
+        return "betmgmuk"
     if "betmgm" in raw:
         return "betmgm"
     if "betfair" in raw and "exchange" in raw:
@@ -457,7 +476,7 @@ def load_default_bookmakers() -> List[str]:
     names: List[str] = []
     seen_ids: Set[int] = set()
     seen_names: Set[str] = set()
-    known_names = set(BOOKMAKER_CANONICAL.values())
+    known_names = set(REQUEST_BOOKMAKER_CANONICAL.values())
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("id"), int) or not isinstance(item.get("name"), str):
             raise SystemExit(f"Invalid bookmaker entry in {config_path}: {item!r}")
@@ -496,7 +515,7 @@ def canonicalize_bookmakers(raw_items: Iterable[str]) -> Tuple[List[str], List[s
     seen = set()
     for item in raw_items:
         key = normalize_bookmaker_key(item)
-        name = BOOKMAKER_CANONICAL.get(key)
+        name = REQUEST_BOOKMAKER_CANONICAL.get(key)
         if not name:
             unknown.append(item)
             continue

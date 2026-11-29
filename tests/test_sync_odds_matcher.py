@@ -17,6 +17,7 @@ from scripts.sync_odds import (
     load_default_bookmakers,
     match_event_to_fixture,
     market_parse_gap_keys,
+    normalize_bookmaker_key,
     observed_canonical_market_keys,
     parse_double_chance_rows,
     parse_markets_for_fixture_extended,
@@ -393,8 +394,19 @@ class MatchEventToFixtureRegressionTests(unittest.TestCase):
         self.assertEqual(unmatched[0]["reason"], "ambiguous_shortened_player_label")
 
     def test_default_bookmakers_match_the_user_facing_contract(self) -> None:
-        self.assertEqual(DEFAULT_BOOKMAKERS, ["Bet365", "Paddy Power", "Unibet", "BetMGM"])
+        self.assertEqual(DEFAULT_BOOKMAKERS, ["Bet365", "Paddy Power", "Unibet UK", "BetMGM UK"])
         self.assertEqual(load_default_bookmakers(), DEFAULT_BOOKMAKERS)
+
+    def test_uk_feeds_remain_distinct_from_international_provider_keys(self) -> None:
+        self.assertEqual(normalize_bookmaker_key("Unibet UK"), "unibetuk")
+        self.assertEqual(normalize_bookmaker_key("Unibet"), "unibet")
+        self.assertEqual(normalize_bookmaker_key("BetMGM UK"), "betmgmuk")
+        self.assertEqual(normalize_bookmaker_key("BetMGM"), "betmgm")
+        bookmakers, unknown = canonicalize_bookmakers(
+            ["Unibet UK", "BetMGM UK", "Unibet", "BetMGM"]
+        )
+        self.assertEqual(bookmakers, ["Unibet UK", "BetMGM UK"])
+        self.assertEqual(unknown, ["Unibet", "BetMGM"])
 
     def test_matches_current_diriyah_provider_rename(self) -> None:
         fixture = build_fixture(
@@ -754,12 +766,12 @@ class MatchEventToFixtureRegressionTests(unittest.TestCase):
 
     def test_accepts_all_supported_odds_bookmakers(self) -> None:
         bookmakers, unknown = canonicalize_bookmakers(
-            ["Unibet", "BetMGM", "Betfair Exchange", "Paddy Power", "Bet365"]
+            ["Unibet UK", "BetMGM UK", "Betfair Exchange", "Paddy Power", "Bet365"]
         )
 
         self.assertEqual(
             bookmakers,
-            ["Unibet", "BetMGM", "Betfair Exchange", "Paddy Power", "Bet365"],
+            ["Unibet UK", "BetMGM UK", "Betfair Exchange", "Paddy Power", "Bet365"],
         )
         self.assertEqual(unknown, [])
 
