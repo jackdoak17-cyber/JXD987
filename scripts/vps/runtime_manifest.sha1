@@ -42,7 +42,7 @@ b7ae861e9d9d3d6009d562da213ad892440f29cb  scripts/reconcile_recent_fixtures.py
 a1b2e580c78cc5cbc26705c9144fd6b4d2d2b05b  scripts/rest_preflight.py
 2c4213e3bdc79fa0685cdb57c396d8da49059480  scripts/sync_confirmed_lineups.py
 89707d0bf6a77e27686295a5f6356a5eb23f88f5  scripts/sync_odds.py
-fb8e8ce7da318f4e47ea5fe37dbb4f07ebe76a04  scripts/sync_official_standings.py
+e456e8771ab0c45593f5348ffb2e2c89c3516965  scripts/sync_official_standings.py
 fa3c102f14664a9d38ac677ea5a967183e58dd8f  scripts/fixture_core_contract.py
 2e576c6eeecc4de803a875d1344cedad4e0ff164  scripts/vps/common.sh
 3dc8516ae3a2876b2eb66023d66e701ab026ca3d  scripts/vps/run_odds_delivery.sh
@@ -51,6 +51,7 @@ fa3c102f14664a9d38ac677ea5a967183e58dd8f  scripts/fixture_core_contract.py
 834842e2c07eb17a7fb9ccee4fc45f5ffef591c5  scripts/vps/run_p3.sh
 58bc0fd19a0f6f4652fe3595bddbc61d3a1209c5  scripts/vps/run_p3_fixture_core.sh
 ec3f0718bc348c50124cc4b60832d54942c613e0  scripts/vps/run_postmatch_settlement.sh
+3dee47e0012efa160e6d9980d13ea116aa98675a  scripts/vps/run_official_standings.sh
 4d11664b7dcf6c4fb533b1a557c65a0ddab7c019  scripts/vps/run_fixture_delivery_publisher.sh
 6be24ddcdc916264fc0fed8357622ff2885de29c  scripts/vps/run_models.sh
 b71d2898c69df480ae835c86c80c52aff2525d41  scripts/vps/run_sync.sh

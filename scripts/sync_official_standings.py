@@ -65,6 +65,15 @@ def parse_args() -> argparse.Namespace:
         help="validate every target and report all failures before returning non-zero",
     )
     parser.add_argument(
+        "--recent-final-hours",
+        type=int,
+        default=0,
+        help=(
+            "refresh only current seasons with a final fixture whose kickoff "
+            "was within this many hours; zero disables the filter"
+        ),
+    )
+    parser.add_argument(
         "--expect-standing",
         action="append",
         default=[],
@@ -169,6 +178,32 @@ def load_targets(
     if missing:
         raise RuntimeError(f"requested seasons are not available for the selected leagues: {sorted(missing)}")
     return rows
+
+
+def filter_targets_with_recent_finals(
+    cur,
+    targets: list[SeasonTarget],
+    recent_final_hours: int,
+) -> list[SeasonTarget]:
+    """Bound routine provider calls to leagues that have just finished playing."""
+
+    if recent_final_hours <= 0 or not targets:
+        return targets
+    cur.execute(
+        """
+        select distinct f.league_id, f.season_id
+          from public.fixtures f
+         where f.starting_at >= now() - (%s * interval '1 hour')
+           and f.starting_at <= now()
+           and upper(coalesce(f.status, f.status_code, '')) in
+               ('FT', 'AET', 'FT_PEN', 'FTP', 'PEN', 'FINISHED', 'ENDED')
+           and f.home_score is not null
+           and f.away_score is not null
+        """,
+        (recent_final_hours,),
+    )
+    recent_scopes = {(int(row[0]), int(row[1])) for row in cur.fetchall()}
+    return [target for target in targets if (target.league_id, target.season_id) in recent_scopes]
 
 
 def parse_expectations(values: list[str]) -> dict[tuple[int, int], tuple[int, int]]:
@@ -551,6 +586,8 @@ def main() -> int:
     args = parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     leagues = parse_leagues(args.leagues)
+    if args.recent_final_hours < 0:
+        raise ValueError("--recent-final-hours must be zero or greater")
     if args.current_only and args.all_fixture_seasons:
         raise ValueError("--current-only and --all-fixture-seasons are mutually exclusive")
     expectations = parse_expectations(args.expect_standing)
@@ -558,6 +595,7 @@ def main() -> int:
         "started_at": datetime.now(UTC).isoformat(),
         "leagues": leagues,
         "dry_run": bool(args.dry_run),
+        "recent_final_hours": int(args.recent_final_hours),
         "seasons": [],
     }
     conn = psycopg2.connect(database_url())
@@ -572,8 +610,16 @@ def main() -> int:
                 current_only=bool(args.current_only),
                 all_fixture_seasons=bool(args.all_fixture_seasons),
             )
+            targets = filter_targets_with_recent_finals(cur, targets, args.recent_final_hours)
         conn.rollback()
         if not targets:
+            if args.recent_final_hours:
+                report["status"] = "succeeded"
+                report["finished_at"] = datetime.now(UTC).isoformat()
+                report["sportmonks_calls"] = client.stats
+                write_report(args.report_out, report)
+                LOG.info("No recently final fixtures require a standings refresh")
+                return 0
             raise RuntimeError("no standings seasons matched the requested scope")
         had_failure = False
         for target in targets:
