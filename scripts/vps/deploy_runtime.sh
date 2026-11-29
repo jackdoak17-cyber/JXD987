@@ -37,6 +37,7 @@ required_runtime_entries=(
   "scripts/vps/run_odds_delivery.sh"
   "scripts/vps/run_p3.sh"
   "scripts/vps/run_postmatch_settlement.sh"
+  "scripts/vps/run_official_standings.sh"
   "scripts/vps/run_fixture_delivery_publisher.sh"
   "scripts/reconcile_stats_provider_queue.py"
   "scripts/vps/run_stats_reconciliation.sh"

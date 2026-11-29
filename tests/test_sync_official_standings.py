@@ -4,6 +4,7 @@ import pytest
 
 from scripts.sync_official_standings import (
     SeasonTarget,
+    filter_targets_with_recent_finals,
     load_targets,
     normalize_corrections,
     normalize_standings,
@@ -269,3 +270,22 @@ def test_routine_target_scope_is_current_only_not_implicit_historical_backfill()
     assert "season_rank = 1" in cursor.query
     assert "official_team_standings" not in cursor.query
     assert cursor.params == ([9], False)
+
+
+def test_recent_final_filter_refreshes_only_leagues_that_just_finished() -> None:
+    class RecentFinalCursor(RecordingCursor):
+        def fetchall(self):
+            return [(8, 28083)]
+
+    cursor = RecentFinalCursor()
+    targets = [
+        SeasonTarget(league_id=8, season_id=28083, start_date="2026-08-01"),
+        SeasonTarget(league_id=9, season_id=27903, start_date="2026-08-01"),
+    ]
+
+    selected = filter_targets_with_recent_finals(cursor, targets, 8)
+
+    assert selected == [targets[0]]
+    assert "upper(coalesce(f.status, f.status_code" in cursor.query
+    assert "f.home_score is not null" in cursor.query
+    assert cursor.params == (8,)
