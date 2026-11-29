@@ -16,6 +16,7 @@ from scripts.sync_odds import (
     load_fixture_moneyline_completeness,
     load_default_bookmakers,
     match_event_to_fixture,
+    observed_canonical_market_keys,
     parse_player_market_rows,
     refresh_settled_history_fixtures,
     resolve_market_key,
@@ -48,6 +49,19 @@ def build_event(home_name: str, away_name: str, date_iso: str) -> dict[str, obje
 
 
 class MatchEventToFixtureRegressionTests(unittest.TestCase):
+    def test_provider_snapshot_tracks_market_when_all_selections_are_rejected(self) -> None:
+        markets = [
+            {
+                "name": "Player Shots",
+                "odds": [{"label": "Ramon Lima (1)", "hdp": "2.5", "over": "15"}],
+            }
+        ]
+
+        self.assertEqual(
+            observed_canonical_market_keys(markets, {"player_shots"}),
+            {"player_shots"},
+        )
+
     def test_does_not_merge_first_card_scorer_with_player_to_be_booked(self) -> None:
         self.assertIsNone(resolve_market_key("Player Cards"))
         self.assertEqual(resolve_market_key("Player to be Booked"), "player_card")
