@@ -744,15 +744,45 @@ PLAYER_NAME_DISAMBIGUATOR_RE = re.compile(r"\(\s*\d+\s*\)\s*$")
 
 
 def is_ambiguous_provider_player_label(raw_name: str) -> bool:
-    """Reject provider-only duplicate suffixes that cannot identify a player.
+    """Return whether a label carries a provider-only numeric disambiguator.
 
     Some feeds emit two different players as e.g. ``Ramon Lima (1)`` and
-    ``Ramon Lima (2)``. Stripping those suffixes and resolving the shortened
-    label can attach both prices to one real player. There is no safe identity
-    signal in that payload, so omit it until the provider supplies a full name.
+    ``Ramon Lima (2)``. A lone suffix is not itself ambiguous: Odds-API also
+    appends ``(1)`` to otherwise unique players, and the same label can appear
+    in both the standard and no-latency feed. Ambiguity is determined across
+    the complete market by :func:`ambiguous_numbered_player_names`.
     """
 
     return bool(PLAYER_NAME_DISAMBIGUATOR_RE.search(raw_name or ""))
+
+
+def ambiguous_numbered_player_names(
+    odds_list: Iterable[Dict[str, object]],
+) -> Set[Tuple[str, ...]]:
+    """Find names carrying more than one distinct provider suffix.
+
+    Repeated ``Player (1)`` rows are the same identity observed in multiple
+    provider feeds and can be resolved against the fixture squads. A market
+    containing both ``Player (1)`` and ``Player (2)`` does not expose enough
+    identity to decide which price belongs to which real player, so both remain
+    fail-closed.
+    """
+
+    suffixes_by_name: Dict[Tuple[str, ...], Set[str]] = {}
+    for odd in odds_list or []:
+        raw_name = str(odd.get("label") or odd.get("name") or "")
+        match = PLAYER_NAME_DISAMBIGUATOR_RE.search(raw_name)
+        if not match:
+            continue
+        name_tokens = tuple(normalize_name_tokens(extract_player_name(raw_name)))
+        if not name_tokens:
+            continue
+        suffixes_by_name.setdefault(name_tokens, set()).add(match.group(0))
+    return {
+        name_tokens
+        for name_tokens, suffixes in suffixes_by_name.items()
+        if len(suffixes) > 1
+    }
 
 
 def ambiguous_shortened_player_names(
@@ -3186,11 +3216,18 @@ def parse_player_market_rows(
     team_player_map = load_team_player_map(session, [home_team_id, away_team_id])
     fuzzy_candidates = build_fuzzy_candidates(session, [home_team_id, away_team_id])
     ambiguous_short_names = ambiguous_shortened_player_names(odds_list)
+    ambiguous_numbered_names = ambiguous_numbered_player_names(odds_list)
 
     rows: List[Dict[str, object]] = []
     for odd in odds_list or []:
         label = odd.get("label") or odd.get("name") or ""
-        if is_ambiguous_provider_player_label(str(label)):
+        label_name_tokens = tuple(
+            normalize_name_tokens(extract_player_name(str(label)))
+        )
+        if (
+            is_ambiguous_provider_player_label(str(label))
+            and label_name_tokens in ambiguous_numbered_names
+        ):
             unmatched_details.append(
                 {
                     "fixture_id": fixture_id,

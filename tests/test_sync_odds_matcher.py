@@ -13,6 +13,7 @@ from scripts.sync_odds import (
     fetch_league_odds_payload,
     inspect_upstream_moneyline,
     is_ambiguous_provider_player_label,
+    ambiguous_numbered_player_names,
     load_fixture_moneyline_completeness,
     load_default_bookmakers,
     match_event_to_fixture,
@@ -343,6 +344,13 @@ class MatchEventToFixtureRegressionTests(unittest.TestCase):
         self.assertTrue(is_ambiguous_provider_player_label("Ramon Lima (1)"))
         self.assertTrue(is_ambiguous_provider_player_label("Ramon Lima (2)"))
         self.assertFalse(is_ambiguous_provider_player_label("Ramon Ramos Lima"))
+        self.assertEqual(
+            ambiguous_numbered_player_names([
+                {"label": "Ramon Lima (1)"},
+                {"label": "Ramon Lima (2)"},
+            ]),
+            {("ramon", "lima")},
+        )
 
         session = MagicMock()
         session.execute.return_value.fetchall.return_value = []
@@ -369,6 +377,49 @@ class MatchEventToFixtureRegressionTests(unittest.TestCase):
             [item["reason"] for item in unmatched],
             ["ambiguous_provider_player_label", "ambiguous_provider_player_label"],
         )
+
+    def test_accepts_repeated_single_provider_suffix_when_roster_identity_is_unique(self) -> None:
+        session = MagicMock()
+        session.execute.return_value.fetchall.return_value = []
+        unmatched: list[dict[str, object]] = []
+
+        with patch(
+            "scripts.sync_odds.load_fixture_player_map",
+            return_value={"quilindschy hartman": [(37344112, 3477)]},
+        ), patch(
+            "scripts.sync_odds.load_team_player_map",
+            return_value={"quilindschy hartman": [(37344112, 3477)]},
+        ), patch(
+            "scripts.sync_odds.build_fuzzy_candidates",
+            return_value=[{
+                "player_id": 37344112,
+                "team_id": 3477,
+                "first": "quilindschy",
+                "first_initial": "q",
+                "last": "hartman",
+                "name": "Quilindschy Hartman",
+            }],
+        ):
+            rows = parse_player_market_rows(
+                {"fixture_id": 19732608, "home_team_id": 36, "away_team_id": 3477},
+                "player_fouls_committed",
+                [
+                    {"label": "Quilindschy Hartman (1)", "hdp": "2.5", "over": "8"},
+                    {"label": "Quilindschy Hartman (1)", "hdp": "3.5", "over": "21"},
+                ],
+                2,
+                None,
+                session,
+                unmatched,
+            )
+
+        self.assertEqual(ambiguous_numbered_player_names([
+            {"label": "Quilindschy Hartman (1)"},
+            {"label": "Quilindschy Hartman (1)"},
+        ]), set())
+        self.assertEqual([row["line"] for row in rows], [2.5, 3.5])
+        self.assertEqual({row["participant_id"] for row in rows}, {37344112})
+        self.assertEqual(unmatched, [])
 
     def test_rejects_short_name_when_provider_also_quotes_fuller_identity(self) -> None:
         odds = [
