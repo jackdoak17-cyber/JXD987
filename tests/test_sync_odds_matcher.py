@@ -19,6 +19,7 @@ from scripts.sync_odds import (
     observed_canonical_market_keys,
     parse_player_market_rows,
     refresh_settled_history_fixtures,
+    resolve_player_id,
     resolve_market_key,
     team_aliases,
 )
@@ -49,6 +50,53 @@ def build_event(home_name: str, away_name: str, date_iso: str) -> dict[str, obje
 
 
 class MatchEventToFixtureRegressionTests(unittest.TestCase):
+    def test_resolves_unique_provider_mononym_inside_full_player_name(self) -> None:
+        candidates = [
+            {
+                "player_id": 11298616,
+                "team_id": 52,
+                "first_initial": "f",
+                "first": "francisco",
+                "last": "barbosa",
+                "name": "Francisco Evanilson de Lima Barbosa",
+            },
+            {
+                "player_id": 26803,
+                "team_id": 52,
+                "first_initial": "j",
+                "first": "justin",
+                "last": "kluivert",
+                "name": "Justin Kluivert",
+            },
+        ]
+
+        self.assertEqual(
+            resolve_player_id(
+                "Evanilson",
+                {},
+                {},
+                team_ids=[11, 52],
+                fuzzy_candidates=candidates,
+            ),
+            11298616,
+        )
+
+    def test_rejects_provider_mononym_shared_by_multiple_fixture_players(self) -> None:
+        candidates = [
+            {"player_id": 1, "team_id": 11, "name": "Joao Junior Silva"},
+            {"player_id": 2, "team_id": 52, "name": "Pedro Junior Santos"},
+        ]
+
+        self.assertIsNone(
+            resolve_player_id(
+                "Junior",
+                {},
+                {},
+                team_ids=[11, 52],
+                fuzzy_candidates=candidates,
+            )
+        )
+
     def test_provider_snapshot_tracks_market_when_all_selections_are_rejected(self) -> None:
         markets = [
             {

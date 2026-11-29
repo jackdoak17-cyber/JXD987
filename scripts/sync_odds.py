@@ -1957,6 +1957,28 @@ def resolve_player_id(
             if len(unique) == 1:
                 return next(iter(unique))
             continue
+    # Some providers publish a player's established mononym even when the
+    # source database only stores their full legal name (for example,
+    # ``Evanilson`` vs ``Francisco Evanilson de Lima Barbosa``). Resolve that
+    # form only when the token identifies exactly one player across the two
+    # fixture squads; common or duplicated tokens must continue to fail closed.
+    if len(raw_tokens) == 1 and len(raw_tokens[0]) >= 4:
+        mononym = raw_tokens[0]
+        mononym_matches = {
+            int(candidate["player_id"])
+            for candidate in fuzzy_candidates or []
+            if candidate.get("player_id") is not None
+            and (
+                not team_id_set
+                or (
+                    candidate.get("team_id") is not None
+                    and int(candidate["team_id"]) in team_id_set
+                )
+            )
+            and mononym in normalize_name_tokens(str(candidate.get("name") or ""))
+        }
+        if len(mononym_matches) == 1:
+            return next(iter(mononym_matches))
     if fuzzy_candidates and not saw_candidates:
         fuzzy_match = fuzzy_match_player(raw_name, fuzzy_candidates)
         if fuzzy_match:
