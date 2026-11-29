@@ -785,6 +785,28 @@ def ambiguous_numbered_player_names(
     }
 
 
+def authoritative_replacement_market_keys(
+    observed_market_keys: Iterable[str],
+    rows: Iterable[Dict[str, object]],
+    market_allowlist: Optional[Set[str]],
+    snapshot_complete: bool,
+) -> Set[str]:
+    """Return the market set replaced by one provider snapshot.
+
+    Upcoming P1/P2/P3 responses are complete snapshots for each requested
+    bookmaker. Replacing the full configured allowlist removes quotes withdrawn
+    since the prior successful run, including the case where a bookmaker or its
+    complete market family is absent. Historical/backfill reads retain their
+    merge semantics and replace only markets actually observed.
+    """
+
+    if snapshot_complete and market_allowlist:
+        return set(market_allowlist)
+    return set(observed_market_keys) | {
+        str(row.get("market_key")) for row in rows if row.get("market_key")
+    }
+
+
 def ambiguous_shortened_player_names(
     odds_list: Iterable[Dict[str, object]],
 ) -> Set[Tuple[str, ...]]:
@@ -3815,7 +3837,13 @@ def main() -> None:
                     continue
                 bookmaker_groups.setdefault(book_key, []).append(list(markets or []))
 
-            for book_key, market_lists in bookmaker_groups.items():
+            book_keys_to_process = (
+                sorted(requested_bookmaker_keys)
+                if write_owned and market_allowlist
+                else sorted(bookmaker_groups)
+            )
+            for book_key in book_keys_to_process:
+                market_lists = bookmaker_groups.get(book_key, [])
                 canonical_name = BOOKMAKER_CANONICAL.get(book_key, book_key)
                 merged_markets: List[Dict[str, object]] = []
                 for market_list in market_lists:
@@ -3867,9 +3895,12 @@ def main() -> None:
                     )
                 if not write_owned:
                     continue
-                market_keys = observed_market_keys | {
-                    str(row.get("market_key")) for row in rows if row.get("market_key")
-                }
+                market_keys = authoritative_replacement_market_keys(
+                    observed_market_keys,
+                    rows,
+                    market_allowlist,
+                    snapshot_complete=bool(write_owned and market_allowlist),
+                )
                 if not market_keys:
                     continue
                 if stage_writer is not None:

@@ -14,6 +14,7 @@ from scripts.sync_odds import (
     inspect_upstream_moneyline,
     is_ambiguous_provider_player_label,
     ambiguous_numbered_player_names,
+    authoritative_replacement_market_keys,
     load_fixture_moneyline_completeness,
     load_default_bookmakers,
     match_event_to_fixture,
@@ -385,15 +386,15 @@ class MatchEventToFixtureRegressionTests(unittest.TestCase):
 
         with patch(
             "scripts.sync_odds.load_fixture_player_map",
-            return_value={"quilindschy hartman": [(37344112, 3477)]},
+            return_value={"quilindschy hartman": [(37344112, 106)]},
         ), patch(
             "scripts.sync_odds.load_team_player_map",
-            return_value={"quilindschy hartman": [(37344112, 3477)]},
+            return_value={"quilindschy hartman": [(37344112, 106)]},
         ), patch(
             "scripts.sync_odds.build_fuzzy_candidates",
             return_value=[{
                 "player_id": 37344112,
-                "team_id": 3477,
+                "team_id": 106,
                 "first": "quilindschy",
                 "first_initial": "q",
                 "last": "hartman",
@@ -401,7 +402,7 @@ class MatchEventToFixtureRegressionTests(unittest.TestCase):
             }],
         ):
             rows = parse_player_market_rows(
-                {"fixture_id": 19732608, "home_team_id": 36, "away_team_id": 3477},
+                {"fixture_id": 19732608, "home_team_id": 528, "away_team_id": 106},
                 "player_fouls_committed",
                 [
                     {"label": "Quilindschy Hartman (1)", "hdp": "2.5", "over": "8"},
@@ -420,6 +421,36 @@ class MatchEventToFixtureRegressionTests(unittest.TestCase):
         self.assertEqual([row["line"] for row in rows], [2.5, 3.5])
         self.assertEqual({row["participant_id"] for row in rows}, {37344112})
         self.assertEqual(unmatched, [])
+
+    def test_complete_upcoming_snapshot_replaces_withdrawn_allowlisted_markets(self) -> None:
+        allowlist = {"moneyline", "player_fouls_committed", "player_tackles"}
+        self.assertEqual(
+            authoritative_replacement_market_keys(
+                {"moneyline"},
+                [{"market_key": "moneyline"}],
+                allowlist,
+                snapshot_complete=True,
+            ),
+            allowlist,
+        )
+        self.assertEqual(
+            authoritative_replacement_market_keys(
+                set(),
+                [],
+                allowlist,
+                snapshot_complete=True,
+            ),
+            allowlist,
+        )
+        self.assertEqual(
+            authoritative_replacement_market_keys(
+                {"moneyline"},
+                [],
+                allowlist,
+                snapshot_complete=False,
+            ),
+            {"moneyline"},
+        )
 
     def test_rejects_short_name_when_provider_also_quotes_fuller_identity(self) -> None:
         odds = [
