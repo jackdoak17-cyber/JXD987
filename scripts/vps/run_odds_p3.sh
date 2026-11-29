@@ -119,6 +119,8 @@ VERIFICATION_SPOOL_DIR="${ODDS_QUOTE_VERIFICATION_SPOOL_DIR:-/var/lib/odds-sync/
 mkdir -p "${VERIFICATION_SPOOL_DIR}/pending"
 HISTORY_STAGE="${ODDS_P3_STAGE_DIR}/history.ndjson.gz"
 P3_STAGE="${ODDS_P3_STAGE_DIR}/p3.ndjson.gz"
+VERIFICATION_STAGE="${ODDS_P3_STAGE_DIR}/p3-verification.json.gz"
+VERIFICATION_PENDING="${VERIFICATION_SPOOL_DIR}/pending/p3-staged-verification.json.gz"
 HISTORY_REPORT="${ODDS_P3_STAGE_DIR}/history-report.json"
 P3_REPORT="${ODDS_P3_STAGE_DIR}/p3-report.json"
 
@@ -143,6 +145,12 @@ for stage_path in "${HISTORY_STAGE}" "${P3_STAGE}"; do
     fi
   fi
 done
+if [[ -f "${VERIFICATION_STAGE}" ]]; then
+  gzip -t "${VERIFICATION_STAGE}" || stage_invalid=1
+  if [[ -n "$(find "${VERIFICATION_STAGE}" -mmin "+${ODDS_P3_STAGE_MAX_AGE_MINUTES}" -print -quit)" ]]; then
+    stage_invalid=1
+  fi
+fi
 # The stage transport permits up to eight hours of reuse, while the moneyline
 # guard accepts provider evidence for six hours by default. Reserve the full
 # remaining pipeline deadline so an interrupted publish cannot replay evidence
@@ -158,11 +166,11 @@ if [[ "${stage_invalid}" -eq 0 && -f "${P3_REPORT}" ]]; then
 fi
 if [[ "${stage_invalid}" -ne 0 ]]; then
   log_info "discarding invalid or expired P3 stages before provider fetch"
-  rm -f "${HISTORY_STAGE}" "${P3_STAGE}" "${HISTORY_STAGE}.sha256" "${P3_STAGE}.sha256"
+  rm -f "${HISTORY_STAGE}" "${P3_STAGE}" "${VERIFICATION_STAGE}" "${HISTORY_STAGE}.sha256" "${P3_STAGE}.sha256"
 fi
 
-if [[ ! -f "${HISTORY_STAGE}" || ! -f "${P3_STAGE}" || ! -f "${HISTORY_REPORT}" || ! -f "${P3_REPORT}" ]]; then
-  rm -f "${HISTORY_STAGE}" "${P3_STAGE}" "${HISTORY_STAGE}.sha256" "${P3_STAGE}.sha256" "${HISTORY_REPORT}" "${P3_REPORT}"
+if [[ ! -f "${HISTORY_STAGE}" || ! -f "${P3_STAGE}" || ! -f "${VERIFICATION_STAGE}" || ! -f "${HISTORY_REPORT}" || ! -f "${P3_REPORT}" ]]; then
+  rm -f "${HISTORY_STAGE}" "${P3_STAGE}" "${VERIFICATION_STAGE}" "${HISTORY_STAGE}.sha256" "${P3_STAGE}.sha256" "${HISTORY_REPORT}" "${P3_REPORT}"
   # Fixture-core and post-match settlement own fixture identity/status. This
   # odds-only lane consumes their canonical snapshot and stages no SQLite write.
   python scripts/sync_odds.py \
@@ -182,7 +190,7 @@ if [[ ! -f "${HISTORY_STAGE}" || ! -f "${P3_STAGE}" || ! -f "${HISTORY_REPORT}" 
     --priority p3 \
     --bookmakers "${ODDS_BOOKMAKERS}" \
     --stage-out "${P3_STAGE}" \
-    --verification-out "${VERIFICATION_SPOOL_DIR}/pending/p3-$(date -u +%Y%m%dT%H%M%S)-$$.json.gz" \
+    --verification-out "${VERIFICATION_STAGE}" \
     --report-out "${P3_REPORT}" \
     --unmatched-out "/tmp/unmatched_players_p3.json"
 else
@@ -213,7 +221,15 @@ if [[ -n "${COVERAGE_ARGS}" ]]; then
   PUBLISH_ARGS+=(--skip-coverage --skip-verification)
 fi
 printf -v PUBLISH_COMMAND '%q ' "${PUBLISH_ARGS[@]}"
-run_with_global_lock_and_retry "ODDS_ATOMIC_PUBLISH_MODE=p3 ${PUBLISH_COMMAND}"
+# Keep provider evidence private until the publisher owns the same global
+# writer lock used by website delivery. Exposing it earlier lets another
+# delivery consume observations before the matching SQLite stage is ready.
+# The stable pending name is intentionally overwritten on a retry; the atomic
+# publisher restores failed claims and the P3 overlap lock prevents two P3
+# runs from racing this handoff.
+printf -v VERIFICATION_HANDOFF_COMMAND 'cp -- %q %q && ODDS_ATOMIC_PUBLISH_MODE=p3 %s' \
+  "${VERIFICATION_STAGE}" "${VERIFICATION_PENDING}" "${PUBLISH_COMMAND}"
+run_with_global_lock_and_retry "${VERIFICATION_HANDOFF_COMMAND}"
 
 python scripts/odds_retention_psql.py \
   --days-back "${RETENTION_DAYS_BACK}" \
@@ -226,7 +242,7 @@ python scripts/odds_retention_psql.py \
 # odds, readable release odds and exact quote observations together.
 
 # Only discard resumable stages after publication and validation both succeed.
-rm -f "${HISTORY_STAGE}" "${P3_STAGE}" "${HISTORY_STAGE}.sha256" "${P3_STAGE}.sha256"
+rm -f "${HISTORY_STAGE}" "${P3_STAGE}" "${VERIFICATION_STAGE}" "${HISTORY_STAGE}.sha256" "${P3_STAGE}.sha256"
 CHAIN
 )
 
