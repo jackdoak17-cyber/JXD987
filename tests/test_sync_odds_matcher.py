@@ -215,6 +215,50 @@ class MatchEventToFixtureRegressionTests(unittest.TestCase):
             {0.5, 1.5, 2.5, 3.5},
         )
 
+    def test_non_monotonic_player_price_ladder_fails_closed(self) -> None:
+        fixture = {
+            "fixture_id": 19735105,
+            "home_team_id": 90,
+            "away_team_id": 100,
+            "home_alias": team_aliases("TSG Hoffenheim"),
+            "away_alias": team_aliases("FC Augsburg"),
+        }
+        markets = [
+            {
+                "name": "Player Shots",
+                "updatedAt": "2026-11-29T14:10:30.308Z",
+                "odds": [
+                    {"label": "Adam Hlozek", "hdp": 0.5, "over": "1.05"},
+                    {"label": "Adam Hlozek", "hdp": 1.5, "over": "1.02"},
+                    {"label": "Adam Hlozek", "hdp": 2.5, "over": "1.13"},
+                ],
+            },
+            {
+                "name": "Player Shots on Target",
+                "updatedAt": "2026-11-29T14:10:30.308Z",
+                "odds": [
+                    {"label": "Adam Hlozek", "hdp": 0.5, "over": "1.13"},
+                    {"label": "Adam Hlozek", "hdp": 1.5, "over": "1.62"},
+                    {"label": "Adam Hlozek", "hdp": 2.5, "over": "3.20"},
+                ],
+            },
+        ]
+
+        rows = parse_markets_for_fixture_extended(
+            fixture,
+            markets,
+            "Paddy Power",
+            {"player_shots", "player_shots_on_target"},
+            MagicMock(),
+            [],
+        )
+
+        self.assertFalse(any(row["market_key"] == "player_shots" for row in rows))
+        self.assertEqual(
+            {(row["line"], row["price_decimal"]) for row in rows},
+            {(0.5, 1.13), (1.5, 1.62), (2.5, 3.2)},
+        )
+
     def test_parser_canary_rejects_observed_market_without_rows(self) -> None:
         self.assertEqual(
             market_parse_gap_keys(

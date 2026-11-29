@@ -2884,6 +2884,77 @@ def team_total_duplicate_signatures(
     return signatures
 
 
+def drop_non_monotonic_price_series(
+    rows: Iterable[Dict[str, object]],
+) -> List[Dict[str, object]]:
+    """Fail closed when one bookmaker publishes an impossible price ladder.
+
+    For an over selection, increasing the required line cannot make the price
+    shorter; for an under selection, it cannot make the price longer. A fresh
+    provider snapshot can still violate that invariant, so freshness alone is
+    insufficient evidence. Drop the complete affected selection because the
+    conflicting pair does not identify which individual quote is wrong.
+    """
+
+    materialized = list(rows)
+    grouped: Dict[Tuple[object, ...], List[Tuple[float, float]]] = {}
+    for row in materialized:
+        line = parse_float(row.get("line"))
+        price = parse_float(row.get("price_decimal"))
+        selection = str(row.get("selection_key") or "")
+        if line is None or price is None:
+            continue
+        if selection == "over" or selection.endswith("_over"):
+            side = "over"
+        elif selection == "under" or selection.endswith("_under"):
+            side = "under"
+        else:
+            continue
+        key = (
+            row.get("fixture_id"),
+            row.get("bookmaker_id"),
+            row.get("market_key"),
+            selection,
+            row.get("participant_type"),
+            row.get("participant_id"),
+            side,
+        )
+        grouped.setdefault(key, []).append((line, price))
+
+    invalid: Set[Tuple[object, ...]] = set()
+    for key, ladder in grouped.items():
+        ordered = sorted(ladder)
+        side = str(key[-1])
+        for (_, prior_price), (_, next_price) in zip(ordered, ordered[1:]):
+            if (side == "over" and next_price < prior_price) or (
+                side == "under" and next_price > prior_price
+            ):
+                invalid.add(key)
+                break
+
+    if not invalid:
+        return materialized
+
+    filtered: List[Dict[str, object]] = []
+    for row in materialized:
+        selection = str(row.get("selection_key") or "")
+        side = "over" if selection == "over" or selection.endswith("_over") else (
+            "under" if selection == "under" or selection.endswith("_under") else ""
+        )
+        key = (
+            row.get("fixture_id"),
+            row.get("bookmaker_id"),
+            row.get("market_key"),
+            selection,
+            row.get("participant_type"),
+            row.get("participant_id"),
+            side,
+        )
+        if key not in invalid:
+            filtered.append(row)
+    return filtered
+
+
 def parse_markets_for_fixture_extended(
     fixture: Dict[str, object],
     markets: List[Dict[str, object]],
@@ -3076,7 +3147,7 @@ def parse_markets_for_fixture_extended(
             )
             continue
 
-    return list(row_map.values())
+    return drop_non_monotonic_price_series(row_map.values())
 
 
 def parse_player_market_rows(
