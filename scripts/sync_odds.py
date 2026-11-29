@@ -775,6 +775,17 @@ def resolve_market_key(market_name: str) -> Optional[str]:
         return mapped
     if mapped:
         return mapped
+    # The provider catalogue contains other first-half totals (for example
+    # ``Corners Totals HT``). They share the words "totals" and "HT" with
+    # first-half goal totals, but their lines and prices are a different
+    # market. Explicit supported mappings above retain player cards, fouls,
+    # tackles and shot markets; fail closed only before applying the generic
+    # first-half totals aliases below.
+    if any(token in key for token in (
+        "corner", "booking", "card", "offside", "foul", "tackle", "throw_in",
+        "goal_kick", "free_kick", "possession",
+    )):
+        return None
     if "alternative_goal_line" in key or "alternate_goal_line" in key:
         if any(token in key for token in ("ht", "1st_half", "first_half", "half_time")):
             return "goals_over_under_first_half"
