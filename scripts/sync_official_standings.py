@@ -196,23 +196,22 @@ def filter_targets_with_recent_finals(
     recent_final_hours: int,
     provider_retry_hours: int = 6,
 ) -> list[SeasonTarget]:
-    """Refresh recent leagues until their snapshot is newer than the last final.
+    """Refresh leagues until their snapshot is newer than the last final.
 
     The retry window covers the case where a standings request happens after
     kickoff but before the provider has applied the result. Outside that
-    window, an already-refreshed league is skipped while any league whose last
-    final is still newer than its canonical snapshot remains recoverable.
+    window, an already-refreshed league is skipped. A stale league remains
+    recoverable regardless of how long the scheduler or provider was offline.
     """
 
     if recent_final_hours <= 0 or not targets:
         return targets
     cur.execute(
         """
-        with recent_finals as (
+        with latest_finals as (
           select f.league_id, f.season_id, max(f.starting_at) as latest_final_at
             from public.fixtures f
-           where f.starting_at >= now() - (%s * interval '1 hour')
-             and f.starting_at <= now()
+           where f.starting_at <= now()
              and upper(coalesce(f.status, f.status_code, '')) in
                  ('FT', 'AET', 'FT_PEN', 'FTP', 'PEN', 'FINISHED', 'ENDED')
              and f.home_score is not null
@@ -224,14 +223,14 @@ def filter_targets_with_recent_finals(
            group by s.league_id, s.season_id
         )
         select rf.league_id, rf.season_id
-          from recent_finals rf
+          from latest_finals rf
           left join latest_snapshots ls
             on ls.league_id = rf.league_id and ls.season_id = rf.season_id
          where ls.fetched_at is null
             or rf.latest_final_at > ls.fetched_at
             or rf.latest_final_at >= now() - (%s * interval '1 hour')
         """,
-        (recent_final_hours, provider_retry_hours),
+        (provider_retry_hours,),
     )
     recent_scopes = {(int(row[0]), int(row[1])) for row in cur.fetchall()}
     return [target for target in targets if (target.league_id, target.season_id) in recent_scopes]
