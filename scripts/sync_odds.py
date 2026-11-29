@@ -786,6 +786,38 @@ def resolve_market_key(market_name: str) -> Optional[str]:
     return None
 
 
+def observed_canonical_market_keys(
+    markets: Iterable[Dict[str, object]],
+    market_allowlist: Optional[set],
+) -> Set[str]:
+    """Return canonical markets for which the provider supplied a snapshot.
+
+    This intentionally tracks a recognized market even when every selection in
+    it is rejected (for example, ambiguous player labels). The write path can
+    then remove quotes left behind by an older, less strict parser instead of
+    allowing invalid prices to remain indefinitely.
+    """
+
+    observed: Set[str] = set()
+    for market in markets or []:
+        market_name = str(market.get("name") or "")
+        market_source_key = normalize_market_key(market_name)
+        if "alternative_goal_line" in market_source_key or "alternate_goal_line" in market_source_key:
+            continue
+        market_key = resolve_market_key(market_name)
+        if not market_key:
+            continue
+        normalized_key = market_key
+        if market_key.endswith("_home"):
+            normalized_key = market_key.removesuffix("_home")
+        elif market_key.endswith("_away"):
+            normalized_key = market_key.removesuffix("_away")
+        if market_allowlist is not None and normalized_key not in market_allowlist:
+            continue
+        observed.add(normalized_key)
+    return observed
+
+
 def load_league_map(path: Path) -> Dict[int, List[str]]:
     if not path.exists():
         return {}
@@ -2125,7 +2157,7 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
                 market_keys = [str(key) for key in record.get("market_keys") or [] if key]
                 rows = [_stage_db_row(row) for row in record.get("rows") or []]
                 staged_row_count += len(rows)
-                if fixture_id <= 0 or bookmaker_id <= 0 or not market_keys or not rows:
+                if fixture_id <= 0 or bookmaker_id <= 0 or not market_keys:
                     raise ValueError(f"invalid odds stage operation at line {line_number}")
                 if any(int(row.get("fixture_id") or 0) != fixture_id for row in rows):
                     raise ValueError(f"mixed fixture ids in stage operation at line {line_number}")
@@ -2162,7 +2194,8 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
                         bookmaker_id,
                         market_keys,
                     )
-                upsert_outcomes(session, rows, preserve_existing=preserve_existing)
+                if rows:
+                    upsert_outcomes(session, rows, preserve_existing=preserve_existing)
                 operation_count += 1
                 row_count += len(rows)
 
@@ -3500,6 +3533,10 @@ def main() -> None:
                 merged_markets: List[Dict[str, object]] = []
                 for market_list in market_lists:
                     merged_markets.extend(market_list)
+                observed_market_keys = observed_canonical_market_keys(
+                    merged_markets,
+                    market_allowlist,
+                )
                 rows = parse_markets_for_fixture_extended(
                     fixture,
                     merged_markets,
@@ -3508,16 +3545,19 @@ def main() -> None:
                     session,
                     unmatched_details,
                 )
-                if not rows:
-                    continue
-                verified_quotes.extend(
-                    observation_from_row(row, str(odds_record["observed_at"]))
-                    for row in rows
-                    if is_verifiable_quote_row(row)
-                )
+                if rows:
+                    verified_quotes.extend(
+                        observation_from_row(row, str(odds_record["observed_at"]))
+                        for row in rows
+                        if is_verifiable_quote_row(row)
+                    )
                 if not write_owned:
                     continue
-                market_keys = {row.get("market_key") for row in rows if row.get("market_key")}
+                market_keys = observed_market_keys | {
+                    str(row.get("market_key")) for row in rows if row.get("market_key")
+                }
+                if not market_keys:
+                    continue
                 if stage_writer is not None:
                     stage_writer.write_operation(
                         fixture_id=fixture_id,
@@ -3533,9 +3573,11 @@ def main() -> None:
                             BOOKMAKER_NAME_TO_ID[book_key],
                             market_keys,
                         )
-                    upsert_outcomes(session, rows, preserve_existing=calendar_history)
+                    if rows:
+                        upsert_outcomes(session, rows, preserve_existing=calendar_history)
                 outcomes_total += len(rows)
-                bookmaker_names_saved.add(canonical_name)
+                if rows:
+                    bookmaker_names_saved.add(canonical_name)
             if stage_writer is None:
                 session.commit()
 

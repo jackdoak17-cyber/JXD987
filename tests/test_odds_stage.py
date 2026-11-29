@@ -89,6 +89,35 @@ class OddsStageTests(unittest.TestCase):
         self.assertEqual(second["operations_applied"], 1)
         self.assertEqual(self.prices(1001), [2.2])
 
+    def test_delete_only_stage_removes_quotes_rejected_by_new_parser(self) -> None:
+        self.add_fixture(1005, 12)
+        seed = Path(self.temp_dir.name) / "seed.ndjson.gz"
+        seed_writer = OddsStageWriter(seed, priority="p2", calendar_history=False)
+        seed_writer.write_operation(
+            fixture_id=1005,
+            bookmaker_id=2,
+            market_keys=["player_shots"],
+            rows=[self.row(1005, 15.0)],
+        )
+        seed_writer.complete()
+        apply_odds_stage(seed, 60)
+        self.assertEqual(self.prices(1005), [15.0])
+
+        cleanup = Path(self.temp_dir.name) / "cleanup.ndjson.gz"
+        cleanup_writer = OddsStageWriter(cleanup, priority="p2", calendar_history=False)
+        cleanup_writer.write_operation(
+            fixture_id=1005,
+            bookmaker_id=2,
+            market_keys=["player_shots"],
+            rows=[],
+        )
+        cleanup_writer.complete()
+
+        result = apply_odds_stage(cleanup, 60)
+
+        self.assertEqual(result["operations_applied"], 1)
+        self.assertEqual(self.prices(1005), [])
+
     def test_incomplete_stage_rolls_back_every_operation(self) -> None:
         self.add_fixture(1002, 48)
         stage = Path(self.temp_dir.name) / "incomplete.ndjson"
