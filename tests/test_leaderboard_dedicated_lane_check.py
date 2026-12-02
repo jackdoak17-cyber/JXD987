@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from scripts.leaderboard_dedicated_lane_check import (
+    MAX_DATABASE_WINDOW_TEMP_BYTES,
     MAX_RECOVERY_TEMP_BYTES,
     MAX_RUN_TEMP_BYTES,
     MAX_RUN_DURATION_SECONDS,
@@ -168,8 +169,13 @@ def test_dedicated_wrapper_uses_the_reviewed_three_minute_budget():
     assert wrapper.index('rm -- "$LANE_QUARANTINE"') < wrapper.index("sleep 60")
 
 
-@pytest.mark.parametrize("accounting_mode", ["statement_exact", "database_window"])
-def test_clean_runs_fit_the_reviewed_128_mib_per_run_envelope(accounting_mode):
+@pytest.mark.parametrize(("accounting_mode", "expected_temp_limit"), [
+    ("statement_exact", MAX_RUN_TEMP_BYTES),
+    ("database_window", MAX_DATABASE_WINDOW_TEMP_BYTES),
+])
+def test_clean_runs_fit_the_reviewed_per_run_envelope(
+    accounting_mode, expected_temp_limit,
+):
     class Cursor:
         def __enter__(self): return self
         def __exit__(self, *_args): return None
@@ -198,10 +204,57 @@ def test_clean_runs_fit_the_reviewed_128_mib_per_run_envelope(accounting_mode):
     assert result["ok"] is True
     assert result["per_run_limits"] == {
         "wal_bytes": MAX_RUN_WAL_BYTES,
-        "temp_bytes": MAX_RUN_TEMP_BYTES,
+        "temp_bytes": expected_temp_limit,
     }
     assert MAX_RUN_WAL_BYTES == 128 * 1024 * 1024
     assert MAX_RUN_TEMP_BYTES == 128 * 1024 * 1024
+    assert MAX_DATABASE_WINDOW_TEMP_BYTES == 384 * 1024 * 1024
+
+
+@pytest.mark.parametrize(("accounting_mode", "temp_bytes", "passes"), [
+    ("statement_exact", MAX_RUN_TEMP_BYTES, True),
+    ("statement_exact", MAX_RUN_TEMP_BYTES + 1, False),
+    ("database_window", 172_875_025, True),
+    ("database_window", MAX_DATABASE_WINDOW_TEMP_BYTES, True),
+    ("database_window", MAX_DATABASE_WINDOW_TEMP_BYTES + 1, False),
+])
+def test_temp_stop_distinguishes_exact_from_shared_database_accounting(
+    accounting_mode, temp_bytes, passes,
+):
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def execute(self, *_args): return None
+        def fetchone(self):
+            return {
+                "run_id": 2669,
+                "release_sha": RELEASE,
+                "started_at": NOW - dt.timedelta(seconds=80),
+                "finished_at": NOW,
+                "claimed_count": 50,
+                "succeeded_count": 50,
+                "failed_count": 0,
+                "wal_bytes": 2_819_144,
+                "resource_temp_bytes": temp_bytes,
+                "resource_accounting_mode": accounting_mode,
+                "resource_window_finished_at": NOW,
+                "failure_summary": None,
+            }
+
+    class Connection:
+        def cursor(self, **_kwargs): return Cursor()
+
+    if passes:
+        result = validate_after(snapshot(), Connection(), RELEASE, 2669)
+        expected = (
+            MAX_RUN_TEMP_BYTES
+            if accounting_mode == "statement_exact"
+            else MAX_DATABASE_WINDOW_TEMP_BYTES
+        )
+        assert result["per_run_limits"]["temp_bytes"] == expected
+    else:
+        with pytest.raises(RuntimeError, match="per-run WAL or temp stop"):
+            validate_after(snapshot(), Connection(), RELEASE, 2669)
 
 
 def test_recovery_requires_a_later_green_database_interval(monkeypatch):
