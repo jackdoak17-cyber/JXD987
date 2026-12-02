@@ -8,6 +8,7 @@ import pytest
 from scripts.leaderboard_dedicated_lane_check import (
     MAX_DATABASE_WINDOW_TEMP_BYTES,
     MAX_RECOVERY_TEMP_BYTES,
+    MAX_RESOURCE_EVIDENCE_AGE_SECONDS,
     MAX_RUN_TEMP_BYTES,
     MAX_RUN_DURATION_SECONDS,
     MAX_RUN_WAL_BYTES,
@@ -130,13 +131,25 @@ def write_resource_evidence(tmp_path, observed_at):
 
 
 def test_resource_evidence_preflight_accepts_a_fresh_private_observation(tmp_path):
-    path = write_resource_evidence(tmp_path, NOW - dt.timedelta(seconds=239))
+    path = write_resource_evidence(
+        tmp_path,
+        NOW - dt.timedelta(seconds=MAX_RESOURCE_EVIDENCE_AGE_SECONDS - 1),
+    )
     result = validate_resource_evidence(path, NOW)
     assert result["disk_available_bytes"] == 80 * 1024**3
 
 
+def test_resource_evidence_preflight_accepts_the_observed_cron_boundary(tmp_path):
+    assert MAX_RESOURCE_EVIDENCE_AGE_SECONDS == 4 * 60 + 30
+    path = write_resource_evidence(tmp_path, NOW - dt.timedelta(seconds=240.5))
+    assert validate_resource_evidence(path, NOW)["disk_available_bytes"] == 80 * 1024**3
+
+
 def test_resource_evidence_preflight_defers_before_the_database_ttl_gap(tmp_path):
-    path = write_resource_evidence(tmp_path, NOW - dt.timedelta(seconds=241))
+    path = write_resource_evidence(
+        tmp_path,
+        NOW - dt.timedelta(seconds=MAX_RESOURCE_EVIDENCE_AGE_SECONDS + 1),
+    )
     with pytest.raises(RuntimeError, match="not fresh enough"):
         validate_resource_evidence(path, NOW)
 
