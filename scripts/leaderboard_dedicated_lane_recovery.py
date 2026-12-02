@@ -70,12 +70,21 @@ def recover(
         raise RuntimeError("exact receipt and run identity are required")
     run = database_evidence.get("run") or {}
     binding = database_evidence.get("receipt_binding") or {}
+    allowed_failure = database_evidence.get("acknowledged_failure")
+    failure_matches = (
+        (run.get("failed_count") == 0 and run.get("failure_summary") is None)
+        or (
+            run.get("failed_count") == 1
+            and isinstance(allowed_failure, str)
+            and run.get("failure_summary") == allowed_failure
+        )
+    )
     if not (
         database_evidence.get("ok") is True
         and database_evidence.get("mode") == "recover"
         and run.get("run_id") == run_id
         and run.get("release_sha") == release_sha
-        and run.get("failed_count") == 0
+        and failure_matches
         and run.get("claimed_count") == run.get("succeeded_count")
         and run.get("resource_window_finished_at")
         and binding.get("exact") is True
@@ -98,6 +107,7 @@ def recover(
             and document.get("receipt_id") == receipt_id
             and document.get("run_id") == run_id
             and document.get("release_sha") == release_sha
+            and document.get("acknowledged_failure") == allowed_failure
             and isinstance(document.get("finished_at"), str)
         ):
             raise RuntimeError("existing recovery receipt does not match this run")
@@ -112,6 +122,7 @@ def recover(
             "release_sha": release_sha,
             "finished_at": finished_at,
             "database_recovery": database_evidence,
+            "acknowledged_failure": allowed_failure,
             "metrics_after": host_evidence,
         }
         write_private_json(receipt, document)

@@ -52,6 +52,7 @@ RESOURCE_EVIDENCE_FILE = os.environ.get(
     "/var/lib/oddssearch/leaderboard-shadow-resource.json",
 )
 SOURCE_P95_BREACH = "source_ingestion_processing_p95_regressed_gt_10pct"
+ROLLING_TEMP_BREACH = "rolling_temp_bytes_limit"
 
 
 def parse_league_ids(value: str) -> tuple[int, ...]:
@@ -349,10 +350,15 @@ def classify_resource_evidence(
 def enforce_resource_guard(
     conn, require_external: bool, *, allow_source_p95_yellow: bool = False,
 ) -> dict[str, Any]:
+    guard_function = (
+        "enforce_dedicated_lane_resource_guard_v1"
+        if allow_source_p95_yellow
+        else "enforce_resource_guard"
+    )
     with conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
-                "select leaderboard_shadow_v1.enforce_resource_guard(%s) as evidence",
+                f"select leaderboard_shadow_v1.{guard_function}(%s) as evidence",
                 (require_external,),
             )
             evidence = cur.fetchone()["evidence"]

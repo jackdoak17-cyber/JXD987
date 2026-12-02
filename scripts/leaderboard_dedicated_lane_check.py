@@ -17,6 +17,9 @@ from psycopg2.extras import RealDictCursor
 
 
 P95 = "source_ingestion_processing_p95_regressed_gt_10pct"
+RETIRED_ROLLING_TEMP_FAILURE = (
+    "leaderboard shadow resource guard paused processing: rolling_temp_bytes_limit"
+)
 MIB = 1024 * 1024
 MAX_RESOURCE_EVIDENCE_AGE_SECONDS = 4 * 60
 MAX_RUN_DURATION_SECONDS = 185
@@ -156,6 +159,7 @@ def validate_before(
 def validate_after(
     snapshot: dict, connection, release_sha: str, run_id: int,
     *, max_temp_bytes: int = MAX_RUN_TEMP_BYTES,
+    allowed_failure_summary: str | None = None,
 ) -> dict:
     with connection.cursor(cursor_factory=RealDictCursor) as cursor:
         cursor.execute("""
@@ -172,7 +176,12 @@ def validate_after(
     duration = (run["finished_at"] - run["started_at"]).total_seconds()
     if duration > MAX_RUN_DURATION_SECONDS:
         raise RuntimeError("dedicated-lane run exceeded its bounded duration")
-    if run["failed_count"] != 0 or run["failure_summary"] is not None:
+    allowed_failure = (
+        allowed_failure_summary is not None
+        and run["failed_count"] == 1
+        and run["failure_summary"] == allowed_failure_summary
+    )
+    if (run["failed_count"] != 0 or run["failure_summary"] is not None) and not allowed_failure:
         raise RuntimeError("dedicated-lane run recorded a failure")
     if run["claimed_count"] != run["succeeded_count"]:
         raise RuntimeError("dedicated-lane run did not acknowledge every claimed item")
@@ -193,6 +202,7 @@ def validate_after(
             "wal_bytes": MAX_RUN_WAL_BYTES,
             "temp_bytes": max_temp_bytes,
         },
+        "acknowledged_failure": run["failure_summary"] if allowed_failure else None,
         **snapshot,
     }
 
@@ -210,6 +220,7 @@ def validate_recovery(
     result = validate_after(
         snapshot, connection, release_sha, run_id,
         max_temp_bytes=MAX_RECOVERY_TEMP_BYTES,
+        allowed_failure_summary=RETIRED_ROLLING_TEMP_FAILURE,
     )
     with connection.cursor(cursor_factory=RealDictCursor) as cursor:
         cursor.execute("""

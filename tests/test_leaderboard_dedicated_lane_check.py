@@ -12,6 +12,7 @@ from scripts.leaderboard_dedicated_lane_check import (
     MAX_RUN_WAL_BYTES,
     MAX_SOURCE_EVIDENCE_AGE_SECONDS,
     P95,
+    RETIRED_ROLLING_TEMP_FAILURE,
     validate_after,
     validate_before,
     validate_recovery,
@@ -152,8 +153,8 @@ def test_dedicated_wrapper_uses_the_reviewed_three_minute_budget():
     )
     assert "PUBLISHER_WORK_RESERVE_SECONDS=195" in wrapper
     assert "PUBLISHER_WINDOW_END_SECONDS=900" in wrapper
-    assert "--fixture-limit 75 --max-seconds 180" in wrapper
-    assert "--capture-limit 75 --cohort-limit 8 --job-limit 75" in wrapper
+    assert "--fixture-limit 50 --max-seconds 180" in wrapper
+    assert "--capture-limit 50 --cohort-limit 8 --job-limit 50" in wrapper
     assert '--league-ids "8,9,82,301,384,564"' in wrapper
     assert "LEADERBOARD_DEDICATED_LANE_COHORT" in wrapper
     assert '--cohort-limit 1' in wrapper
@@ -303,4 +304,46 @@ def test_recovery_has_a_separate_bounded_temp_ceiling_for_committed_work():
     with pytest.raises(RuntimeError, match="per-run WAL or temp stop"):
         validate_recovery(
             value, Connection(MAX_RECOVERY_TEMP_BYTES + 1), RELEASE, 2667, receipt_id,
+        )
+
+
+def test_recovery_acknowledges_only_the_retired_rolling_temp_control_failure():
+    value = snapshot()
+    value["status"].update({"resource_paused": False, "resource_pause_reason": None})
+    value["status"]["resource_guard"] = {"ok": True, "breaches": []}
+
+    class Cursor:
+        def __init__(self, failure_summary): self.failure_summary = failure_summary
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def execute(self, *_args): return None
+        def fetchone(self):
+            return {
+                "run_id": 2668, "release_sha": RELEASE,
+                "started_at": dt.datetime(2026, 12, 2, 21, 23, 8, tzinfo=dt.timezone.utc),
+                "finished_at": dt.datetime(2026, 12, 2, 21, 24, 30, tzinfo=dt.timezone.utc),
+                "claimed_count": 75, "succeeded_count": 75, "failed_count": 1,
+                "wal_bytes": 1_185_224, "resource_temp_bytes": 170_962_446,
+                "resource_accounting_mode": "database_window",
+                "resource_window_finished_at": NOW,
+                "failure_summary": self.failure_summary,
+            }
+        def fetchall(self):
+            return [{
+                "run_id": 2668, "release_sha": RELEASE,
+                "started_at": dt.datetime(2026, 12, 2, 21, 23, 8, tzinfo=dt.timezone.utc),
+            }]
+
+    class Connection:
+        def __init__(self, failure_summary): self.failure_summary = failure_summary
+        def cursor(self, **_kwargs): return Cursor(self.failure_summary)
+
+    receipt_id = "20261202T212306Z-ed34688beffb81ca"
+    result = validate_recovery(
+        value, Connection(RETIRED_ROLLING_TEMP_FAILURE), RELEASE, 2668, receipt_id,
+    )
+    assert result["acknowledged_failure"] == RETIRED_ROLLING_TEMP_FAILURE
+    with pytest.raises(RuntimeError, match="recorded a failure"):
+        validate_recovery(
+            value, Connection("some other failure"), RELEASE, 2668, receipt_id,
         )
