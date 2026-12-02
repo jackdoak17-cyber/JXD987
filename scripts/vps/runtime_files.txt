@@ -24,6 +24,7 @@ scripts/leaderboard_shadow_capture.py
 scripts/leaderboard_shadow_worker.py
 scripts/leaderboard_resource_meter.py
 scripts/leaderboard_dedicated_lane_check.py
+scripts/leaderboard_dedicated_lane_recovery.py
 scripts/leaderboard_finite_trial_supervisor.py
 scripts/leaderboard_hosted_boundary.py
 scripts/leaderboard_restricted_runtime.py

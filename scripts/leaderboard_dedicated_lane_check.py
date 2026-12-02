@@ -181,13 +181,63 @@ def validate_after(snapshot: dict, connection, release_sha: str, run_id: int) ->
     }
 
 
+def validate_recovery(
+    snapshot: dict, connection, release_sha: str, run_id: int, receipt_id: str,
+) -> dict:
+    """Prove a completed run can be acknowledged without reopening work."""
+    match = re.fullmatch(r"(\d{8}T\d{6}Z)-[0-9a-f]{16}", receipt_id)
+    if not match:
+        raise RuntimeError("dedicated-lane recovery requires a valid receipt identity")
+    receipt_started_at = dt.datetime.strptime(
+        match.group(1), "%Y%m%dT%H%M%SZ"
+    ).replace(tzinfo=dt.timezone.utc)
+    result = validate_after(snapshot, connection, release_sha, run_id)
+    with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+        cursor.execute("""
+            select run_id,release_sha,started_at
+            from leaderboard_shadow_v1.worker_runs
+            where release_sha=%s
+              and started_at >= %s - interval '1 second'
+              and started_at <= %s + interval '30 seconds'
+            order by started_at,run_id
+        """, (release_sha, receipt_started_at, receipt_started_at))
+        candidates = list(cursor.fetchall())
+    if len(candidates) != 1 or candidates[0]["run_id"] != run_id:
+        raise RuntimeError("receipt is not uniquely bound to the requested worker run")
+    database = snapshot["database"]
+    status = snapshot["status"]
+    for field in ("open_runs", "open_windows", "open_trial_reservations", "open_rolling_reservations"):
+        if database[field] != 0:
+            raise RuntimeError(f"dedicated-lane recovery found nonzero {field}")
+    guard = status.get("resource_guard", {})
+    if not (
+        guard.get("ok") is True
+        and guard.get("breaches") == []
+        and status.get("resource_paused") is False
+        and status.get("resource_pause_reason") is None
+    ):
+        raise RuntimeError("dedicated-lane recovery requires a later green database interval")
+    result["mode"] = "recover"
+    result["receipt_binding"] = {
+        "exact": True,
+        "receipt_id": receipt_id,
+        "run_id": run_id,
+        "receipt_started_at": receipt_started_at,
+        "run_started_at": candidates[0]["started_at"],
+    }
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("before", "after"))
+    parser.add_argument("mode", choices=("before", "after", "recover"))
     parser.add_argument("--run-id", type=int)
+    parser.add_argument("--receipt-id")
     args = parser.parse_args()
-    if (args.mode == "after") != (args.run_id is not None):
-        parser.error("after mode requires --run-id and before mode rejects it")
+    if (args.mode in {"after", "recover"}) != (args.run_id is not None):
+        parser.error("after/recover modes require --run-id and before mode rejects it")
+    if (args.mode == "recover") != (args.receipt_id is not None):
+        parser.error("recover mode requires --receipt-id and other modes reject it")
     release_sha = os.environ.get("LEADERBOARD_SHADOW_RELEASE_SHA", "")
     previous_release_sha = os.environ.get("LEADERBOARD_DEDICATED_LANE_PREVIOUS_RELEASE_SHA")
     if not re.fullmatch(r"[0-9a-f]{40}", release_sha):
@@ -208,8 +258,13 @@ def main() -> int:
         application_name="oddssearch-leaderboard-dedicated-lane-check",
     ) as connection:
         snapshot = database_snapshot(connection)
-        result = (validate_before(snapshot, release_sha, previous_release_sha) if args.mode == "before"
-                  else validate_after(snapshot, connection, release_sha, args.run_id))
+        result = (
+            validate_before(snapshot, release_sha, previous_release_sha)
+            if args.mode == "before"
+            else validate_recovery(snapshot, connection, release_sha, args.run_id, args.receipt_id)
+            if args.mode == "recover"
+            else validate_after(snapshot, connection, release_sha, args.run_id)
+        )
     print(json.dumps(safe(result), sort_keys=True, default=str))
     return 0
 

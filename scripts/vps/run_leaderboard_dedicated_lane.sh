@@ -10,6 +10,7 @@ require_no_cron_transition
 require_runtime_manifest_entries_or_exit "$0" \
   "scripts/leaderboard_resource_meter.py" \
   "scripts/leaderboard_dedicated_lane_check.py" \
+  "scripts/leaderboard_dedicated_lane_recovery.py" \
   "scripts/leaderboard_shadow_worker.py"
 
 ENV_FILE="${LEADERBOARD_SHADOW_ENV_FILE:-/etc/oddssearch/leaderboard-shadow.env}"
@@ -26,6 +27,21 @@ PUBLISHER_WINDOW_START_SECONDS=120
 # reservation still requires release before the next live publisher tick.
 PUBLISHER_WINDOW_END_SECONDS=900
 PUBLISHER_WORK_RESERVE_SECONDS=195
+
+recovery_mode=false
+recovery_receipt_id=""
+recovery_run_id=""
+if [[ $# -gt 0 ]]; then
+  if [[ $# -ne 3 || $1 != "--recover-completed" ||
+        ! $2 =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$ ||
+        ! $3 =~ ^[1-9][0-9]*$ ]]; then
+    echo "usage: $0 [--recover-completed RECEIPT_ID RUN_ID]" >&2
+    exit 2
+  fi
+  recovery_mode=true
+  recovery_receipt_id="$2"
+  recovery_run_id="$3"
+fi
 
 [[ $(id -u) == 0 ]] || { echo "dedicated lane requires root" >&2; exit 1; }
 [[ -r "$ENV_FILE" && -r "$PLATFORM_ENV_FILE" ]] || {
@@ -69,8 +85,12 @@ if has_quarantine_marker "$TRIAL_WORKER_LOCK"; then
   echo "dedicated lane blocked by quarantine" >&2
   exit 1
 fi
-if [[ -e "$LANE_QUARANTINE" || -L "$LANE_QUARANTINE" ]]; then
+if [[ $recovery_mode == false && ( -e "$LANE_QUARANTINE" || -L "$LANE_QUARANTINE" ) ]]; then
   echo "dedicated lane retained its quarantine after an incomplete run" >&2
+  exit 1
+fi
+if [[ $recovery_mode == true && ! -f "$LANE_QUARANTINE" ]]; then
+  echo "dedicated lane recovery requires its retained quarantine" >&2
   exit 1
 fi
 
@@ -118,6 +138,28 @@ receipt="$RECEIPT_DIRECTORY/$receipt_id.json"
 work="$(mktemp -d "$STATE_DIRECTORY/.run.XXXXXX")"
 cleanup() { rm -r -- "$work" 2>/dev/null || true; }
 trap cleanup EXIT
+
+if [[ $recovery_mode == true ]]; then
+  recover_completed_run() {
+    "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_resource_meter.py" \
+      --state "$METRICS_STATE" --mode post >"$work/metrics-recovery.json"
+    "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" recover \
+      --run-id "$recovery_run_id" --receipt-id "$recovery_receipt_id" \
+      >"$work/database-recovery.json"
+    "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_recovery.py" \
+      --quarantine "$LANE_QUARANTINE" \
+      --receipt "$RECEIPT_DIRECTORY/$recovery_receipt_id.json" \
+      --last-run "$LAST_RUN_STATE" \
+      --receipt-id "$recovery_receipt_id" \
+      --run-id "$recovery_run_id" \
+      --release-sha "$LEADERBOARD_SHADOW_RELEASE_SHA" \
+      --database-evidence "$work/database-recovery.json" \
+      --host-evidence "$work/metrics-recovery.json"
+  }
+  run_with_database_heavy_lock 0 recover_completed_run
+  echo "dedicated leaderboard lane RECOVERED receipt=$recovery_receipt_id run_id=$recovery_run_id"
+  exit 0
+fi
 
 publisher_window_available
 meter_status=0
@@ -168,6 +210,22 @@ if type(run_id) is not int or run_id <= 0: raise SystemExit(1)
 print(run_id)
 PY
 )"
+python3 - "$LANE_QUARANTINE" "$receipt_id" "$run_id" "$LEADERBOARD_SHADOW_RELEASE_SHA" <<'PY'
+import json,os,pathlib,sys,tempfile
+marker,receipt_id,run_id,release_sha=sys.argv[1:]
+target=pathlib.Path(marker)
+current=json.loads(target.read_text(encoding='utf-8'))
+if current != {'receipt_id':receipt_id,'state':'worker_started'}: raise SystemExit(1)
+value={'receipt_id':receipt_id,'state':'worker_completed','run_id':int(run_id),'release_sha':release_sha}
+fd,temp=tempfile.mkstemp(prefix='.'+target.name+'.',dir=target.parent)
+os.fchmod(fd,0o600)
+with os.fdopen(fd,'w') as stream:
+  json.dump(value,stream,sort_keys=True);stream.write('\n');stream.flush();os.fsync(stream.fileno())
+os.replace(temp,target)
+directory=os.open(target.parent,os.O_RDONLY|os.O_DIRECTORY)
+try: os.fsync(directory)
+finally: os.close(directory)
+PY
 "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" after \
   --run-id "$run_id" >"$work/database-after.json"
 
