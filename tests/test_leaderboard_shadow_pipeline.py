@@ -20,6 +20,7 @@ from scripts.leaderboard_shadow_capture import capture_fixture_ids
 from scripts.leaderboard_shadow_worker import (
     MAX_FIXTURES_PER_RUN,
     MAX_SECONDS_PER_RUN,
+    LEADERBOARD_LAUNCH_LEAGUE_IDS,
     RESOURCE_GUARD_FIXTURE_INTERVAL,
     SAFETY_CHECK_RESERVE_SECONDS,
     PREFLIGHT_STATEMENT_TIMEOUT_MS,
@@ -35,6 +36,7 @@ from scripts.leaderboard_shadow_worker import (
     finish_worker_run_with_resource_check,
     load_external_resource_evidence,
     pending_cohorts,
+    parse_league_ids,
     process_generation_job,
     process_dirty_claim,
     process_capture_queue,
@@ -529,6 +531,26 @@ def test_dirty_claim_can_be_bounded_to_recorded_or_current_cohort():
     assert params[:5] == (27, 27, 25654, 27, 25654)
 
 
+def test_dirty_claim_can_be_pinned_to_the_six_launch_leagues():
+    cursor = ClaimCursor()
+    claim_dirty(
+        FakeConnection(cursor),
+        "worker",
+        league_ids=LEADERBOARD_LAUNCH_LEAGUE_IDS,
+    )
+    query, params = cursor.executed[0]
+    assert "recorded.league_id = any(%s::integer[])" in query
+    assert "current_fixture.league_id = any(%s::integer[])" in query
+    assert params[5:8] == tuple([list(LEADERBOARD_LAUNCH_LEAGUE_IDS)] * 3)
+
+
+def test_launch_league_csv_is_deterministic_and_rejects_invalid_scope():
+    assert parse_league_ids("8,9,82,301,384,564,8") == LEADERBOARD_LAUNCH_LEAGUE_IDS
+    for value in ("", "8,,9", "8,league", "0,8", "-1,8"):
+        with pytest.raises(Exception):
+            parse_league_ids(value)
+
+
 def test_unscoped_dirty_claim_preserves_global_queue_ordering():
     cursor = ClaimCursor()
     claim_dirty(FakeConnection(cursor), "worker")
@@ -961,15 +983,11 @@ def test_failed_worker_finalizer_uses_only_the_database_fallback(monkeypatch):
     assert calls == ["timeouts", "mark", "fallback"]
 
 
-def test_resource_guard_checkpoints_an_active_run_before_enforcement():
+def test_resource_guard_reads_the_durable_totals_without_checkpointing():
     class GuardCursor(FakeCursor):
         def __init__(self):
             super().__init__()
-            self.rows = iter([
-                {"active_run_id": 73},
-                ({"ok": True},),
-                {"evidence": {"ok": True, "breaches": []}},
-            ])
+            self.rows = iter([{"evidence": {"ok": True, "breaches": []}}])
 
         def fetchone(self):
             return next(self.rows)
@@ -978,9 +996,9 @@ def test_resource_guard_checkpoints_an_active_run_before_enforcement():
     evidence = worker_module.enforce_resource_guard(FakeConnection(cursor), False)
 
     assert evidence == {"ok": True, "breaches": []}
-    assert "checkpoint_worker_resource_window" in cursor.executed[1][0]
-    assert cursor.executed[1][1] == (73,)
-    assert "enforce_resource_guard" in cursor.executed[2][0]
+    assert len(cursor.executed) == 1
+    assert "enforce_resource_guard" in cursor.executed[0][0]
+    assert not any("checkpoint_worker_resource_window" in query for query, _ in cursor.executed)
 
 
 def test_dedicated_lane_accepts_only_the_single_source_p95_warning():
@@ -1187,6 +1205,23 @@ def test_pending_cohorts_can_select_one_exact_target_without_changing_dirty_guar
     assert "fixture_capture_queue queue" in query
     with pytest.raises(ValueError, match="league and season together"):
         pending_cohorts(FakeConnection(cursor), 1, 271, None)
+
+
+def test_pending_cohorts_can_be_pinned_to_the_six_launch_leagues():
+    cursor = CohortCursor()
+    pending_cohorts(
+        FakeConnection(cursor),
+        6,
+        league_ids=LEADERBOARD_LAUNCH_LEAGUE_IDS,
+    )
+    query, params = cursor.executed[0]
+    assert "cursor.league_id = any(%s::integer[])" in query
+    assert params == (list(LEADERBOARD_LAUNCH_LEAGUE_IDS), 6)
+    with pytest.raises(ValueError, match="cannot combine"):
+        pending_cohorts(
+            FakeConnection(cursor), 1, 8, 28083,
+            league_ids=LEADERBOARD_LAUNCH_LEAGUE_IDS,
+        )
 
 
 def test_worker_and_capture_hooks_are_pinned_in_the_vps_runtime_manifest():
