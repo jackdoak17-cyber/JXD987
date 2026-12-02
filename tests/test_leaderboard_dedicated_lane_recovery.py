@@ -115,3 +115,18 @@ def test_recovery_rejects_adjacent_successful_run_evidence(tmp_path):
             database_evidence=database, host_evidence=host,
         )
     assert quarantine.exists()
+
+
+def test_recovery_records_an_exact_acknowledged_control_failure(tmp_path):
+    quarantine, receipt, last_run, _ = run(tmp_path)
+    database, host = evidence()
+    failure = "leaderboard shadow resource guard paused processing: rolling_temp_bytes_limit"
+    database["run"].update({"failed_count": 1, "failure_summary": failure})
+    database["acknowledged_failure"] = failure
+    document = recover(
+        quarantine=quarantine, receipt=receipt, last_run=last_run,
+        receipt_id=RECEIPT, run_id=2663, release_sha=RELEASE,
+        database_evidence=database, host_evidence=host,
+    )
+    assert document["acknowledged_failure"] == failure
+    assert not quarantine.exists()

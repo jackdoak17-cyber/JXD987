@@ -1001,6 +1001,28 @@ def test_resource_guard_reads_the_durable_totals_without_checkpointing():
     assert not any("checkpoint_worker_resource_window" in query for query, _ in cursor.executed)
 
 
+def test_dedicated_lane_uses_the_scoped_guard_that_makes_rolling_temp_advisory():
+    class GuardCursor(FakeCursor):
+        def __init__(self):
+            super().__init__()
+            self.rows = iter([{"evidence": {"ok": True, "breaches": [], "warnings": [
+                worker_module.ROLLING_TEMP_BREACH,
+            ]}}])
+
+        def fetchone(self):
+            return next(self.rows)
+
+    cursor = GuardCursor()
+    evidence = worker_module.enforce_resource_guard(
+        FakeConnection(cursor), True, allow_source_p95_yellow=True,
+    )
+
+    assert evidence["ok"] is True
+    assert evidence["warnings"] == [worker_module.ROLLING_TEMP_BREACH]
+    assert "enforce_dedicated_lane_resource_guard_v1" in cursor.executed[0][0]
+    assert "enforce_resource_guard(%s)" not in cursor.executed[0][0]
+
+
 def test_dedicated_lane_accepts_only_the_single_source_p95_warning():
     evidence = {
         "ok": False,
