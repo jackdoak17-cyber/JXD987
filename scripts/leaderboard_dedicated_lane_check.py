@@ -21,7 +21,12 @@ RETIRED_ROLLING_TEMP_FAILURE = (
     "leaderboard shadow resource guard paused processing: rolling_temp_bytes_limit"
 )
 MIB = 1024 * 1024
-MAX_RESOURCE_EVIDENCE_AGE_SECONDS = 4 * 60
+# The provider advances this disk observation about every six minutes.  The
+# two-minute host poll and one-minute lane cron can meet at the exact four-
+# minute boundary after source reconciliation releases the database lane.
+# Keep a 30-second scheduling margin while still leaving 30 seconds before
+# refresh_external_resource_evidence_v2's unchanged five-minute hard limit.
+MAX_RESOURCE_EVIDENCE_AGE_SECONDS = 4 * 60 + 30
 MAX_RUN_DURATION_SECONDS = 185
 MAX_RUN_WAL_BYTES = 128 * MIB
 # Exact statement attribution can use the tight steady-state ceiling. The
