@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from scripts.leaderboard_dedicated_lane_check import (
+    MAX_RECOVERY_TEMP_BYTES,
     MAX_RUN_TEMP_BYTES,
     MAX_RUN_DURATION_SECONDS,
     MAX_RUN_WAL_BYTES,
@@ -151,8 +152,8 @@ def test_dedicated_wrapper_uses_the_reviewed_three_minute_budget():
     )
     assert "PUBLISHER_WORK_RESERVE_SECONDS=195" in wrapper
     assert "PUBLISHER_WINDOW_END_SECONDS=900" in wrapper
-    assert "--fixture-limit 250 --max-seconds 180" in wrapper
-    assert "--capture-limit 250 --cohort-limit 8 --job-limit 250" in wrapper
+    assert "--fixture-limit 75 --max-seconds 180" in wrapper
+    assert "--capture-limit 75 --cohort-limit 8 --job-limit 75" in wrapper
     assert '--league-ids "8,9,82,301,384,564"' in wrapper
     assert "LEADERBOARD_DEDICATED_LANE_COHORT" in wrapper
     assert '--cohort-limit 1' in wrapper
@@ -258,4 +259,48 @@ def test_recovery_requires_a_later_green_database_interval(monkeypatch):
     with pytest.raises(RuntimeError, match="open_rolling_reservations"):
         validate_recovery(
             value, Connection(), RELEASE, 2663, "20261128T215304Z-e38c5ac5babc4dfd",
+        )
+
+
+def test_recovery_has_a_separate_bounded_temp_ceiling_for_committed_work():
+    value = snapshot()
+    value["status"].update({"resource_paused": False, "resource_pause_reason": None})
+    value["status"]["resource_guard"] = {"ok": True, "breaches": []}
+
+    class Cursor:
+        def __init__(self, temp_bytes):
+            self.temp_bytes = temp_bytes
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def execute(self, *_args): return None
+        def fetchone(self):
+            return {
+                "run_id": 2667, "release_sha": RELEASE,
+                "started_at": dt.datetime(2026, 12, 2, 21, 8, 11, tzinfo=dt.timezone.utc),
+                "finished_at": dt.datetime(2026, 12, 2, 21, 9, 59, tzinfo=dt.timezone.utc),
+                "claimed_count": 250, "succeeded_count": 250, "failed_count": 0,
+                "wal_bytes": 7_243_592, "resource_temp_bytes": self.temp_bytes,
+                "resource_accounting_mode": "database_window",
+                "resource_window_finished_at": NOW, "failure_summary": None,
+            }
+        def fetchall(self):
+            return [{
+                "run_id": 2667, "release_sha": RELEASE,
+                "started_at": dt.datetime(2026, 12, 2, 21, 8, 11, tzinfo=dt.timezone.utc),
+            }]
+
+    class Connection:
+        def __init__(self, temp_bytes): self.temp_bytes = temp_bytes
+        def cursor(self, **_kwargs): return Cursor(self.temp_bytes)
+
+    receipt_id = "20261202T210809Z-2caf8069c1d5b42b"
+    committed_temp_bytes = 341_584_690
+    result = validate_recovery(
+        value, Connection(committed_temp_bytes), RELEASE, 2667, receipt_id,
+    )
+    assert result["per_run_limits"]["temp_bytes"] == MAX_RECOVERY_TEMP_BYTES
+    assert MAX_RECOVERY_TEMP_BYTES == 384 * 1024 * 1024
+    with pytest.raises(RuntimeError, match="per-run WAL or temp stop"):
+        validate_recovery(
+            value, Connection(MAX_RECOVERY_TEMP_BYTES + 1), RELEASE, 2667, receipt_id,
         )

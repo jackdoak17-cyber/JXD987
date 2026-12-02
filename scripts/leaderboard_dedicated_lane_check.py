@@ -22,6 +22,11 @@ MAX_RESOURCE_EVIDENCE_AGE_SECONDS = 4 * 60
 MAX_RUN_DURATION_SECONDS = 185
 MAX_RUN_WAL_BYTES = 128 * MIB
 MAX_RUN_TEMP_BYTES = 128 * MIB
+# Recovery acknowledges work that is already durably committed; it never
+# reopens or repeats that work. Keep its one-time temp ceiling separate from
+# the much smaller steady-state admission ceiling so a completed catch-up run
+# can be proved and unfenced without weakening future run checks.
+MAX_RECOVERY_TEMP_BYTES = 384 * MIB
 SUCCESS_ACCOUNTING_MODES = frozenset({"statement_exact", "database_window"})
 # Start only after the current source-import cycle has completed. A longer TTL
 # lets the lane begin while the next cycle is still running, which guarantees
@@ -148,7 +153,10 @@ def validate_before(
     }
 
 
-def validate_after(snapshot: dict, connection, release_sha: str, run_id: int) -> dict:
+def validate_after(
+    snapshot: dict, connection, release_sha: str, run_id: int,
+    *, max_temp_bytes: int = MAX_RUN_TEMP_BYTES,
+) -> dict:
     with connection.cursor(cursor_factory=RealDictCursor) as cursor:
         cursor.execute("""
             select run_id,release_sha,started_at,finished_at,claimed_count,succeeded_count,
@@ -171,7 +179,7 @@ def validate_after(snapshot: dict, connection, release_sha: str, run_id: int) ->
     if run["resource_accounting_mode"] not in SUCCESS_ACCOUNTING_MODES:
         raise RuntimeError("dedicated-lane run used unapproved resource accounting")
     if (int(run["wal_bytes"] or 0) > MAX_RUN_WAL_BYTES
-            or int(run["resource_temp_bytes"] or 0) > MAX_RUN_TEMP_BYTES):
+            or int(run["resource_temp_bytes"] or 0) > max_temp_bytes):
         raise RuntimeError("dedicated-lane run exceeded its per-run WAL or temp stop")
     database = snapshot["database"]
     if database["open_runs"] or database["open_windows"]:
@@ -183,7 +191,7 @@ def validate_after(snapshot: dict, connection, release_sha: str, run_id: int) ->
         "duration_seconds": duration,
         "per_run_limits": {
             "wal_bytes": MAX_RUN_WAL_BYTES,
-            "temp_bytes": MAX_RUN_TEMP_BYTES,
+            "temp_bytes": max_temp_bytes,
         },
         **snapshot,
     }
@@ -199,7 +207,10 @@ def validate_recovery(
     receipt_started_at = dt.datetime.strptime(
         match.group(1), "%Y%m%dT%H%M%SZ"
     ).replace(tzinfo=dt.timezone.utc)
-    result = validate_after(snapshot, connection, release_sha, run_id)
+    result = validate_after(
+        snapshot, connection, release_sha, run_id,
+        max_temp_bytes=MAX_RECOVERY_TEMP_BYTES,
+    )
     with connection.cursor(cursor_factory=RealDictCursor) as cursor:
         cursor.execute("""
             select run_id,release_sha,started_at
