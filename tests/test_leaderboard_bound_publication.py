@@ -220,11 +220,8 @@ def test_rolling_opt_in_checks_schema_then_uses_admitted_binding(
     result = worker.run_rolling_worker(conn, rolling_args(required), "owner")
     assert result["generations"] == {"cohorts": 1, "jobs": 1, "published": published}
     assert (result["fence"], result["run_id"]) == (FENCE, RUN_ID)
-    assert warm_calls == (["warm"] if published else [])
-    assert result["reader_cache_warm"] == (
-        {"league_count": 1, "row_count": 1, "generation_key": "warm"}
-        if published else None
-    )
+    assert warm_calls == []
+    assert result["reader_cache_warm"] is None
     publications = [(query, params) for query, params in conn.queries
                     if query in {LEGACY_SQL, BOUND_SQL}]
     assert publications == [

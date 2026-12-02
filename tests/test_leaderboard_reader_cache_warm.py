@@ -77,8 +77,7 @@ def test_cache_warm_fails_closed_on_incomplete_evidence(row):
         worker.warm_current_player_last_n_reader(conn)
 
 
-def test_normal_run_once_warms_after_publication_before_final_resource_check():
-    """The dedicated lane invokes main's normal run-once branch, not rolling-once."""
+def test_normal_run_once_does_not_make_publication_depend_on_cache_warming():
 
     tree = ast.parse(inspect.getsource(worker.main))
     calls = sorted(
@@ -88,19 +87,7 @@ def test_normal_run_once_warms_after_publication_before_final_resource_check():
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
         ]
     )
-    warm_index = next(
-        line for line, name in calls if name == "warm_current_player_last_n_reader"
-    )
-    finish_index = next(
-        line for line, name in calls if name == "finish_worker_run_with_resource_check"
-    )
-
-    assert warm_index < finish_index
+    assert all(name != "warm_current_player_last_n_reader" for _, name in calls)
+    assert any(name == "finish_worker_run_with_resource_check" for _, name in calls)
     source = inspect.getsource(worker.main)
-    assert 'if generations["published"]:' in source
-    assert 'guard_check(conn, require_external)' in source[
-        source.index('if generations["published"]:'):source.index(
-            "finish_worker_run_with_resource_check"
-        )
-    ]
     assert '"reader_cache_warm": reader_cache_warm' in source

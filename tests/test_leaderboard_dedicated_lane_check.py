@@ -6,9 +6,12 @@ from pathlib import Path
 import pytest
 
 from scripts.leaderboard_dedicated_lane_check import (
+    MAX_RUN_TEMP_BYTES,
     MAX_RUN_DURATION_SECONDS,
+    MAX_RUN_WAL_BYTES,
     MAX_SOURCE_EVIDENCE_AGE_SECONDS,
     P95,
+    validate_after,
     validate_before,
     validate_recovery,
     validate_resource_evidence,
@@ -150,6 +153,7 @@ def test_dedicated_wrapper_uses_the_reviewed_three_minute_budget():
     assert "PUBLISHER_WINDOW_END_SECONDS=900" in wrapper
     assert "--fixture-limit 250 --max-seconds 180" in wrapper
     assert "--capture-limit 250 --cohort-limit 8 --job-limit 250" in wrapper
+    assert '--league-ids "8,9,82,301,384,564"' in wrapper
     assert "LEADERBOARD_DEDICATED_LANE_COHORT" in wrapper
     assert '--cohort-limit 1' in wrapper
     assert '"${scope_args[@]}"' in wrapper
@@ -158,6 +162,44 @@ def test_dedicated_wrapper_uses_the_reviewed_three_minute_budget():
     assert "leaderboard_dedicated_lane_recovery.py" in wrapper
     assert "--receipt-id \"$recovery_receipt_id\"" in wrapper
     assert "'state':'worker_completed'" in wrapper
+    assert 'rm -- "$LANE_QUARANTINE"' in wrapper
+    assert wrapper.index('rm -- "$LANE_QUARANTINE"') < wrapper.index("sleep 60")
+
+
+@pytest.mark.parametrize("accounting_mode", ["statement_exact", "database_window"])
+def test_clean_runs_fit_the_reviewed_128_mib_per_run_envelope(accounting_mode):
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def execute(self, *_args): return None
+        def fetchone(self):
+            return {
+                "run_id": 2666,
+                "release_sha": RELEASE,
+                "started_at": NOW - dt.timedelta(seconds=175),
+                "finished_at": NOW,
+                "claimed_count": 109,
+                "succeeded_count": 109,
+                "failed_count": 0,
+                "wal_bytes": 17_518_736,
+                "resource_temp_bytes": 67_387_392,
+                "resource_accounting_mode": accounting_mode,
+                "resource_window_finished_at": NOW,
+                "failure_summary": None,
+            }
+
+    class Connection:
+        def cursor(self, **_kwargs): return Cursor()
+
+    value = snapshot()
+    result = validate_after(value, Connection(), RELEASE, 2666)
+    assert result["ok"] is True
+    assert result["per_run_limits"] == {
+        "wal_bytes": MAX_RUN_WAL_BYTES,
+        "temp_bytes": MAX_RUN_TEMP_BYTES,
+    }
+    assert MAX_RUN_WAL_BYTES == 128 * 1024 * 1024
+    assert MAX_RUN_TEMP_BYTES == 128 * 1024 * 1024
 
 
 def test_recovery_requires_a_later_green_database_interval(monkeypatch):

@@ -34,6 +34,7 @@ DATABASE_URL = os.environ.get("SUPABASE_DB_URL_SESSION") or os.environ.get("SUPA
 RELEASE_SHA = os.environ.get("LEADERBOARD_SHADOW_RELEASE_SHA", "development")
 MAX_FIXTURES_PER_RUN = 250
 MAX_SECONDS_PER_RUN = 180.0
+LEADERBOARD_LAUNCH_LEAGUE_IDS = (8, 9, 82, 301, 384, 564)
 LOCK_TIMEOUT_MS = 2_000
 PREFLIGHT_STATEMENT_TIMEOUT_MS = 5_000
 READER_CACHE_WARM_TIMEOUT_MS = 15_000
@@ -51,6 +52,20 @@ RESOURCE_EVIDENCE_FILE = os.environ.get(
     "/var/lib/oddssearch/leaderboard-shadow-resource.json",
 )
 SOURCE_P95_BREACH = "source_ingestion_processing_p95_regressed_gt_10pct"
+
+
+def parse_league_ids(value: str) -> tuple[int, ...]:
+    """Parse a deterministic, non-empty CSV league scope for production work."""
+
+    raw = [item.strip() for item in value.split(",")]
+    if not raw or any(not item or not item.isdigit() for item in raw):
+        raise argparse.ArgumentTypeError("league-ids must be a comma-separated list of positive integers")
+    league_ids = tuple(dict.fromkeys(int(item) for item in raw))
+    if any(league_id <= 0 for league_id in league_ids):
+        raise argparse.ArgumentTypeError("league-ids must contain only positive integers")
+    if len(league_ids) > 32:
+        raise argparse.ArgumentTypeError("league-ids exceeds the bounded scope of 32 leagues")
+    return league_ids
 
 
 @dataclass(frozen=True)
@@ -336,17 +351,6 @@ def enforce_resource_guard(
 ) -> dict[str, Any]:
     with conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(
-                "select nullif(current_setting('oddssearch.worker_run_id',true),'')::bigint "
-                "as active_run_id"
-            )
-            active_run_id = cur.fetchone()["active_run_id"]
-            if active_run_id is not None:
-                cur.execute(
-                    "select leaderboard_shadow_v1.checkpoint_worker_resource_window(%s,false)",
-                    (active_run_id,),
-                )
-                cur.fetchone()
             cur.execute(
                 "select leaderboard_shadow_v1.enforce_resource_guard(%s) as evidence",
                 (require_external,),
@@ -693,8 +697,13 @@ def claim_dirty(
     lease_seconds: int = 60,
     league_id: int | None = None,
     season_id: int | None = None,
+    league_ids: tuple[int, ...] | None = None,
     audit_run_id: int | None = None,
 ) -> DirtyClaim | None:
+    if (league_id is None) != (season_id is None):
+        raise ValueError("capture cohort scope requires league and season together")
+    if league_id is not None and league_ids is not None:
+        raise ValueError("capture scope cannot combine an exact cohort with league-ids")
     token = f"{worker_id}:{uuid.uuid4().hex}"
     with conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -713,6 +722,11 @@ def claim_dirty(
                       %s::bigint is null
                       or (recorded.league_id, recorded.season_id)=(%s,%s)
                       or (current_fixture.league_id, current_fixture.season_id)=(%s,%s)
+                    )
+                    and (
+                      %s::integer[] is null
+                      or recorded.league_id = any(%s::integer[])
+                      or current_fixture.league_id = any(%s::integer[])
                     )
                   order by queue.last_dirty_at, queue.fixture_id
                   for update of queue skip locked
@@ -735,6 +749,9 @@ def claim_dirty(
                     season_id,
                     league_id,
                     season_id,
+                    list(league_ids) if league_ids is not None else None,
+                    list(league_ids) if league_ids is not None else None,
+                    list(league_ids) if league_ids is not None else None,
                     token,
                     lease_seconds,
                 ),
@@ -810,6 +827,7 @@ def process_capture_queue(
     require_external: bool,
     league_id: int | None = None,
     season_id: int | None = None,
+    league_ids: tuple[int, ...] | None = None,
     guard_check: Callable[[Any, bool], dict[str, Any]] | None = None,
     progress: dict[str, int] | None = None,
     audit_run_id: int | None = None,
@@ -834,6 +852,7 @@ def process_capture_queue(
             worker_id,
             league_id=league_id,
             season_id=season_id,
+            league_ids=league_ids,
             **({"audit_run_id": audit_run_id} if audit_run_id is not None else {}),
         )
         if claim is None:
@@ -868,14 +887,23 @@ def process_capture_queue(
 
 def pending_cohorts(
     conn, limit: int, league_id: int | None = None, season_id: int | None = None,
+    league_ids: tuple[int, ...] | None = None,
 ) -> list[tuple[int, int]]:
     if (league_id is None) != (season_id is None):
         raise ValueError("cohort scope requires league and season together")
+    if league_id is not None and league_ids is not None:
+        raise ValueError("cohort scope cannot combine an exact cohort with league-ids")
     scope_clause = (
         "and (cursor.league_id,cursor.season_id)=(%s,%s)"
         if league_id is not None else ""
     )
-    params = (league_id, season_id, limit) if league_id is not None else (limit,)
+    league_scope_clause = "and cursor.league_id = any(%s::integer[])" if league_ids is not None else ""
+    if league_id is not None:
+        params = (league_id, season_id, limit)
+    elif league_ids is not None:
+        params = (list(league_ids), limit)
+    else:
+        params = (limit,)
     with conn.cursor() as cur:
         cur.execute(
             f"""
@@ -885,6 +913,7 @@ def pending_cohorts(
               using (league_id, season_id)
             where cursor.committed_version > coalesce(publication.published_cursor, 0)
               {scope_clause}
+              {league_scope_clause}
               -- A queued fixture may invalidate an older journal event after a
               -- snapshot-contract upgrade or a cohort transfer.  Defer both
               -- its recorded and current cohorts until capture acknowledges
@@ -1178,16 +1207,21 @@ def process_generations(
     progress: dict[str, int] | None = None,
     max_materialized_jobs: int | None = None,
     league_id: int | None = None, season_id: int | None = None,
+    league_ids: tuple[int, ...] | None = None,
     publication_binding: tuple[int, int] | None = None,
 ) -> dict[str, int]:
     if (league_id is None) != (season_id is None):
         raise ValueError("generation scope requires league and season together")
+    if league_id is not None and league_ids is not None:
+        raise ValueError("generation scope cannot combine an exact cohort with league-ids")
     result = progress if progress is not None else {"cohorts": 0, "jobs": 0, "published": 0}
     guard_check = guard_check or enforce_resource_guard
-    cohorts = (
-        pending_cohorts(conn, cohort_limit, league_id, season_id)
-        if league_id is not None else pending_cohorts(conn, cohort_limit)
-    )
+    if league_id is not None:
+        cohorts = pending_cohorts(conn, cohort_limit, league_id, season_id)
+    elif league_ids is not None:
+        cohorts = pending_cohorts(conn, cohort_limit, league_ids=league_ids)
+    else:
+        cohorts = pending_cohorts(conn, cohort_limit)
     for cohort_league_id, cohort_season_id in cohorts:
         if not budget.available():
             break
@@ -1327,7 +1361,9 @@ def enqueue_backfill(conn, league_id: int, season_id: int, batch_size: int) -> i
     return enqueued
 
 
-def backfill_cohorts(conn, limit: int) -> list[tuple[int, int]]:
+def backfill_cohorts(
+    conn, limit: int, league_ids: tuple[int, ...] | None = None,
+) -> list[tuple[int, int]]:
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -1340,11 +1376,16 @@ def backfill_cohorts(conn, limit: int) -> list[tuple[int, int]]:
               on checkpoint.league_id=fixture.league_id
              and checkpoint.season_id=fixture.season_id
             where checkpoint.status is distinct from 'complete'
+              and (%s::integer[] is null or fixture.league_id = any(%s::integer[]))
             group by fixture.league_id, fixture.season_id
             order by 1, 2
             limit %s
             """,
-            (limit,),
+            (
+                list(league_ids) if league_ids is not None else None,
+                list(league_ids) if league_ids is not None else None,
+                limit,
+            ),
         )
         return [(int(row[0]), int(row[1])) for row in cur.fetchall()]
 
@@ -1788,12 +1829,10 @@ def run_rolling_worker(conn, args, worker_id: str) -> dict[str, Any]:
                     else None
                 ),
             )
+        # Reader warming is deliberately outside the publication transaction.
+        # Publishing a verified generation must not be made to fail because a
+        # representative customer read is cold or slow.
         reader_cache_warm = None
-        if generations["published"]:
-            reader_cache_warm = warm_current_player_last_n_reader(conn)
-            # The warm is part of the admitted read workload. Recheck the full
-            # resource policy after it, before the rolling window can settle.
-            check_rolling_guard(conn, False)
         check_rolling_guard(conn, False)
         apply_recovery_timeouts(conn)
         with conn:
@@ -1908,6 +1947,7 @@ def main() -> int:
     parser.add_argument("--job-limit", type=int, default=MAX_FIXTURES_PER_RUN)
     parser.add_argument("--league-id", type=int)
     parser.add_argument("--season-id", type=int)
+    parser.add_argument("--league-ids", type=parse_league_ids)
     parser.add_argument("--batch-size", type=int, default=250)
     parser.add_argument("--allow-source-p95-yellow", action="store_true")
     parser.add_argument("--trial-policy-id")
@@ -1923,6 +1963,8 @@ def main() -> int:
         parser.error("production isolated test flag requires a bound worker command")
     if (args.league_id is None) != (args.season_id is None):
         parser.error("league-id and season-id must be supplied together")
+    if args.league_ids is not None and args.league_id is not None:
+        parser.error("league-ids cannot be combined with league-id/season-id")
     if args.production_restricted and (
         args.command != "rolling-once" or not args.restricted_worker or not args.require_bound_publication
         or args.production_trial_isolated_test or args.isolated_test_override or args.league_id is None
@@ -2028,7 +2070,7 @@ def main() -> int:
                     parser.error("backfill requires --league-id and --season-id")
                 cohorts = [(args.league_id, args.season_id)]
             else:
-                cohorts = backfill_cohorts(conn, args.cohort_limit)
+                cohorts = backfill_cohorts(conn, args.cohort_limit, args.league_ids)
             counts = []
             for league_id, season_id in cohorts:
                 if not budget.available():
@@ -2065,20 +2107,18 @@ def main() -> int:
                 require_external,
                 league_id=args.league_id,
                 season_id=args.season_id,
+                league_ids=args.league_ids,
                 guard_check=guard_check,
             )
             generations = process_generations(
                 conn, worker_id, args.cohort_limit, args.job_limit, budget, require_external,
                 guard_check=guard_check,
                 league_id=args.league_id, season_id=args.season_id,
+                league_ids=args.league_ids,
             )
+            # Publication success is independent from optional cache warming.
+            # Customer reads populate the shared buffer naturally.
             reader_cache_warm = None
-            if generations["published"]:
-                reader_cache_warm = warm_current_player_last_n_reader(conn)
-                # The dedicated production lane uses run-once. Keep the warm
-                # inside that admitted workload and recheck the complete
-                # resource policy before the durable run can settle.
-                guard_check(conn, require_external)
             claimed = capture["claimed"] + generations["jobs"]
             succeeded = capture["acknowledged"] + generations["jobs"]
             failed = capture["failed"]

@@ -65,7 +65,7 @@ require_default_trial_lock_paths_or_exit
 [[ "$LEADERBOARD_SHADOW_RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
 export LEADERBOARD_DEDICATED_LANE_RELEASE_SHA="$LEADERBOARD_SHADOW_RELEASE_SHA"
 
-scope_args=()
+scope_args=(--league-ids "8,9,82,301,384,564")
 if [[ -n ${LEADERBOARD_DEDICATED_LANE_COHORT:-} ]]; then
   if [[ ! $LEADERBOARD_DEDICATED_LANE_COHORT =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
     echo "dedicated lane cohort scope must be league/season" >&2
@@ -229,27 +229,27 @@ PY
 "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" after \
   --run-id "$run_id" >"$work/database-after.json"
 
-# The shared heavy lock is already released. This wait obtains a genuine
-# post-run host interval without delaying the source importer or publisher.
-sleep 60
-"$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_resource_meter.py" \
-  --state "$METRICS_STATE" --mode post >"$work/metrics-after.json"
-
+# Persist the exact successful database result before releasing the fence.
+# Host telemetry is useful evidence, but it cannot turn a fully committed,
+# fully acknowledged database run into an "incomplete" run.
 python3 - "$receipt_id" "$run_id" "$work" "$receipt" "$LAST_RUN_STATE" <<'PY'
 import datetime,json,os,pathlib,sys,tempfile
 receipt_id,run_id,work,receipt,last=sys.argv[1:]
 work=pathlib.Path(work)
+finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00','Z')
 value={
   'ok':True,'receipt_id':receipt_id,'run_id':int(run_id),
-  'finished_at':datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00','Z'),
+  'finished_at':finished_at,
+  'state':'database_verified',
   'metrics_before':json.loads((work/'metrics-before.json').read_text()),
   'database_before':json.loads((work/'database-before.json').read_text()),
   'worker':json.loads((work/'worker.json').read_text()),
   'database_after':json.loads((work/'database-after.json').read_text()),
-  'metrics_after':json.loads((work/'metrics-after.json').read_text()),
+  'metrics_after':None,
+  'telemetry_status':'pending',
 }
 for target,document in ((pathlib.Path(receipt),value),(pathlib.Path(last),{
-    'receipt_id':receipt_id,'run_id':int(run_id),'finished_at':value['finished_at']})):
+    'receipt_id':receipt_id,'run_id':int(run_id),'finished_at':finished_at})):
   fd,temp=tempfile.mkstemp(prefix='.'+target.name+'.',dir=target.parent)
   os.fchmod(fd,0o600)
   with os.fdopen(fd,'w') as stream:
@@ -260,9 +260,37 @@ for target,document in ((pathlib.Path(receipt),value),(pathlib.Path(last),{
   finally: os.close(directory)
 PY
 
-# Removal is the final acknowledgement. If it fails, the lane stays fenced
-# even though the database run itself completed successfully.
+# Removal acknowledges the already verified database run. Only open, failed,
+# or unverifiable work retains quarantine.
 rm -- "$LANE_QUARANTINE"
 sync "$STATE_DIRECTORY"
+
+# The shared heavy lock is already released. Collect a genuine post-run host
+# interval as best-effort telemetry without re-fencing the database result.
+sleep 60
+telemetry_status=0
+set +e
+"$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_resource_meter.py" \
+  --state "$METRICS_STATE" --mode post >"$work/metrics-after.json" 2>"$work/metrics-after.err"
+telemetry_status=$?
+set -e
+python3 - "$receipt" "$work/metrics-after.json" "$telemetry_status" <<'PY'
+import json,os,pathlib,sys,tempfile
+receipt,metrics,status=sys.argv[1:]
+target=pathlib.Path(receipt)
+value=json.loads(target.read_text(encoding='utf-8'))
+status=int(status)
+value['state']='complete'
+value['telemetry_status']='captured' if status == 0 else 'unavailable'
+value['metrics_after']=json.loads(pathlib.Path(metrics).read_text()) if status == 0 else None
+fd,temp=tempfile.mkstemp(prefix='.'+target.name+'.',dir=target.parent)
+os.fchmod(fd,0o600)
+with os.fdopen(fd,'w') as stream:
+  json.dump(value,stream,sort_keys=True);stream.write('\n');stream.flush();os.fsync(stream.fileno())
+os.replace(temp,target)
+directory=os.open(target.parent,os.O_RDONLY|os.O_DIRECTORY)
+try: os.fsync(directory)
+finally: os.close(directory)
+PY
 
 echo "dedicated leaderboard lane PASS receipt=$receipt run_id=$run_id"

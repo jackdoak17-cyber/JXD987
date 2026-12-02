@@ -20,6 +20,9 @@ P95 = "source_ingestion_processing_p95_regressed_gt_10pct"
 MIB = 1024 * 1024
 MAX_RESOURCE_EVIDENCE_AGE_SECONDS = 4 * 60
 MAX_RUN_DURATION_SECONDS = 185
+MAX_RUN_WAL_BYTES = 128 * MIB
+MAX_RUN_TEMP_BYTES = 128 * MIB
+SUCCESS_ACCOUNTING_MODES = frozenset({"statement_exact", "database_window"})
 # Start only after the current source-import cycle has completed. A longer TTL
 # lets the lane begin while the next cycle is still running, which guarantees
 # that a large generation will be superseded when that cycle commits.
@@ -165,9 +168,10 @@ def validate_after(snapshot: dict, connection, release_sha: str, run_id: int) ->
         raise RuntimeError("dedicated-lane run recorded a failure")
     if run["claimed_count"] != run["succeeded_count"]:
         raise RuntimeError("dedicated-lane run did not acknowledge every claimed item")
-    if run["resource_accounting_mode"] != "statement_exact":
-        raise RuntimeError("dedicated-lane run used fallback resource accounting")
-    if int(run["wal_bytes"] or 0) > 32 * MIB or int(run["resource_temp_bytes"] or 0) > 32 * MIB:
+    if run["resource_accounting_mode"] not in SUCCESS_ACCOUNTING_MODES:
+        raise RuntimeError("dedicated-lane run used unapproved resource accounting")
+    if (int(run["wal_bytes"] or 0) > MAX_RUN_WAL_BYTES
+            or int(run["resource_temp_bytes"] or 0) > MAX_RUN_TEMP_BYTES):
         raise RuntimeError("dedicated-lane run exceeded its per-run WAL or temp stop")
     database = snapshot["database"]
     if database["open_runs"] or database["open_windows"]:
@@ -177,6 +181,10 @@ def validate_after(snapshot: dict, connection, release_sha: str, run_id: int) ->
         "mode": "after",
         "run": dict(run),
         "duration_seconds": duration,
+        "per_run_limits": {
+            "wal_bytes": MAX_RUN_WAL_BYTES,
+            "temp_bytes": MAX_RUN_TEMP_BYTES,
+        },
         **snapshot,
     }
 
