@@ -14,10 +14,11 @@ import sys
 import uuid
 
 
-WORKER = b"run_leaderboard_shadow_worker.sh"
+WORKER = b"run_leaderboard_dedicated_lane.sh"
 SOURCE = b"run_stats_reconciliation.sh"
 LINE = re.compile(rb"((?:[^\s#]+[ \t]+){5}cd )(/[a-zA-Z0-9_./-]+)"
-                  rb" && \2/scripts/vps/(run_stats_reconciliation\.sh|run_leaderboard_shadow_worker\.sh)"
+                  rb" && LEADERBOARD_SHADOW_ENV_FILE=/etc/oddssearch/leaderboard-dedicated-lane\.env"
+                  rb" \2/scripts/vps/(run_leaderboard_dedicated_lane\.sh)"
                   rb"([ \t][^\r\n]*\n|\n)")
 SOURCE_LINE = re.compile(
     rb"((?:[^\s#]+[ \t]+){5}cd )(/[a-zA-Z0-9_./-]+)"
@@ -218,7 +219,7 @@ def verify_endpoint(root):
         if (not path.is_file() or path.resolve(strict=True) != path
                 or hashlib.sha1(path.read_bytes()).hexdigest() != match[1]):
             raise ValueError("release manifest bytes differ")
-    required = {Path(name) for name in ("scripts/vps/run_leaderboard_shadow_worker.sh",
+    required = {Path(name) for name in ("scripts/vps/run_leaderboard_dedicated_lane.sh",
                "scripts/vps/run_stats_reconciliation.sh", "scripts/vps/common.sh",
                "scripts/leaderboard_shadow_worker.py", "scripts/reconcile_stats_provider_queue.py")}
     if not required.issubset(found):
@@ -311,13 +312,13 @@ def check_processes(source_root, proc_root=Path("/proc")):
         for arg in args[:4]:
             if arg in ("-c", "-m"):
                 break  # Do not mistake arbitrary shell text for a script argv.
-            if Path(arg).name in ("run_leaderboard_shadow_worker.sh", "leaderboard_shadow_worker.py",
+            if Path(arg).name in ("run_leaderboard_dedicated_lane.sh", "leaderboard_shadow_worker.py",
                                   "run_stats_reconciliation.sh", "reconcile_stats_provider_queue.py"):
                 script = (Path(arg) if Path(arg).is_absolute() else Path(cwd) / arg).resolve()
                 break
         if script is None:
             continue
-        if script.name in ("run_leaderboard_shadow_worker.sh", "leaderboard_shadow_worker.py"):
+        if script.name in ("run_leaderboard_dedicated_lane.sh", "leaderboard_shadow_worker.py"):
             raise ValueError("shadow worker process remains active")
         if str(script) not in (expected_source_wrapper, expected_source_child) or cwd != os.fsdecode(source_root):
             raise ValueError("source supervisor or child path/cwd differs")
