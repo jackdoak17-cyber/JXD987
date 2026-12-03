@@ -207,8 +207,17 @@ def validate_after(
         if run["resource_accounting_mode"] == "statement_exact"
         else MAX_DATABASE_WINDOW_TEMP_BYTES
     )
+    shared_zero_work_temp = (
+        run["resource_accounting_mode"] == "database_window"
+        and run["claimed_count"] == 0
+        and run["succeeded_count"] == 0
+        and run["failed_count"] == 0
+        and run["failure_summary"] is None
+    )
+    temp_limit_enforced = not shared_zero_work_temp
     if (int(run["wal_bytes"] or 0) > MAX_RUN_WAL_BYTES
-            or int(run["resource_temp_bytes"] or 0) > effective_temp_limit):
+            or (temp_limit_enforced
+                and int(run["resource_temp_bytes"] or 0) > effective_temp_limit)):
         raise RuntimeError("dedicated-lane run exceeded its per-run WAL or temp stop")
     database = snapshot["database"]
     if database["open_runs"] or database["open_windows"]:
@@ -221,7 +230,9 @@ def validate_after(
         "per_run_limits": {
             "wal_bytes": MAX_RUN_WAL_BYTES,
             "temp_bytes": effective_temp_limit,
+            "temp_enforced": temp_limit_enforced,
         },
+        "shared_database_temp_unattributed": shared_zero_work_temp,
         "acknowledged_failure": run["failure_summary"] if allowed_failure else None,
         **snapshot,
     }
@@ -229,6 +240,7 @@ def validate_after(
 
 def validate_recovery(
     snapshot: dict, connection, release_sha: str, run_id: int, receipt_id: str,
+    previous_release_sha: str | None = None,
 ) -> dict:
     """Prove a completed run can be acknowledged without reopening work."""
     match = re.fullmatch(r"(\d{8}T\d{6}Z)-[0-9a-f]{16}", receipt_id)
@@ -237,8 +249,17 @@ def validate_recovery(
     receipt_started_at = dt.datetime.strptime(
         match.group(1), "%Y%m%dT%H%M%SZ"
     ).replace(tzinfo=dt.timezone.utc)
+    with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+        cursor.execute(
+            "select release_sha from leaderboard_shadow_v1.worker_runs where run_id=%s",
+            (run_id,),
+        )
+        identity = cursor.fetchone()
+    if not identity or identity["release_sha"] not in {release_sha, previous_release_sha}:
+        raise RuntimeError("dedicated-lane recovery release is outside the exact transition pair")
+    run_release_sha = identity["release_sha"]
     result = validate_after(
-        snapshot, connection, release_sha, run_id,
+        snapshot, connection, run_release_sha, run_id,
         max_temp_bytes=MAX_RECOVERY_TEMP_BYTES,
         allowed_failure_summary=RETIRED_ROLLING_TEMP_FAILURE,
     )
@@ -250,7 +271,7 @@ def validate_recovery(
               and started_at >= %s - interval '1 second'
               and started_at <= %s + interval '30 seconds'
             order by started_at,run_id
-        """, (release_sha, receipt_started_at, receipt_started_at))
+        """, (run_release_sha, receipt_started_at, receipt_started_at))
         candidates = list(cursor.fetchall())
     if len(candidates) != 1 or candidates[0]["run_id"] != run_id:
         raise RuntimeError("receipt is not uniquely bound to the requested worker run")
@@ -274,6 +295,7 @@ def validate_recovery(
         "run_id": run_id,
         "receipt_started_at": receipt_started_at,
         "run_started_at": candidates[0]["started_at"],
+        "release_sha": run_release_sha,
     }
     return result
 
@@ -311,7 +333,10 @@ def main() -> int:
         result = (
             validate_before(snapshot, release_sha, previous_release_sha)
             if args.mode == "before"
-            else validate_recovery(snapshot, connection, release_sha, args.run_id, args.receipt_id)
+            else validate_recovery(
+                snapshot, connection, release_sha, args.run_id, args.receipt_id,
+                previous_release_sha,
+            )
             if args.mode == "recover"
             else validate_after(snapshot, connection, release_sha, args.run_id)
         )
