@@ -177,6 +177,7 @@ def test_dedicated_wrapper_uses_the_reviewed_three_minute_budget():
     assert "--recover-completed" in wrapper
     assert "leaderboard_dedicated_lane_recovery.py" in wrapper
     assert "--receipt-id \"$recovery_receipt_id\"" in wrapper
+    assert '--release-sha "$recovery_release_sha"' in wrapper
     assert "'state':'worker_completed'" in wrapper
     assert 'rm -- "$LANE_QUARANTINE"' in wrapper
     assert wrapper.index('rm -- "$LANE_QUARANTINE"') < wrapper.index("sleep 60")
@@ -218,6 +219,7 @@ def test_clean_runs_fit_the_reviewed_per_run_envelope(
     assert result["per_run_limits"] == {
         "wal_bytes": MAX_RUN_WAL_BYTES,
         "temp_bytes": expected_temp_limit,
+        "temp_enforced": True,
     }
     assert MAX_RUN_WAL_BYTES == 128 * 1024 * 1024
     assert MAX_RUN_TEMP_BYTES == 128 * 1024 * 1024
@@ -270,6 +272,41 @@ def test_temp_stop_distinguishes_exact_from_shared_database_accounting(
             validate_after(snapshot(), Connection(), RELEASE, 2669)
 
 
+@pytest.mark.parametrize(("accounting_mode", "claimed_count", "passes"), [
+    ("database_window", 0, True),
+    ("database_window", 1, False),
+    ("statement_exact", 0, False),
+])
+def test_only_shared_database_window_temp_is_unattributed_for_zero_work(
+    accounting_mode, claimed_count, passes,
+):
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def execute(self, *_args): return None
+        def fetchone(self):
+            return {
+                "run_id": 2695, "release_sha": RELEASE,
+                "started_at": NOW - dt.timedelta(seconds=72), "finished_at": NOW,
+                "claimed_count": claimed_count, "succeeded_count": claimed_count,
+                "failed_count": 0, "wal_bytes": 1_315_008,
+                "resource_temp_bytes": MAX_DATABASE_WINDOW_TEMP_BYTES + 200_000_000,
+                "resource_accounting_mode": accounting_mode,
+                "resource_window_finished_at": NOW, "failure_summary": None,
+            }
+
+    class Connection:
+        def cursor(self, **_kwargs): return Cursor()
+
+    if passes:
+        result = validate_after(snapshot(), Connection(), RELEASE, 2695)
+        assert result["shared_database_temp_unattributed"] is True
+        assert result["per_run_limits"]["temp_enforced"] is False
+    else:
+        with pytest.raises(RuntimeError, match="per-run WAL or temp stop"):
+            validate_after(snapshot(), Connection(), RELEASE, 2695)
+
+
 def test_recovery_requires_a_later_green_database_interval(monkeypatch):
     value = snapshot()
     value["status"].update({"resource_paused": False, "resource_pause_reason": None})
@@ -303,6 +340,19 @@ def test_recovery_requires_a_later_green_database_interval(monkeypatch):
     )
     assert result["mode"] == "recover"
     assert result["receipt_binding"]["run_id"] == 2663
+
+    new_release = "b" * 40
+    transitioned = validate_recovery(
+        value, Connection(), new_release, 2663,
+        "20261128T215304Z-e38c5ac5babc4dfd", RELEASE,
+    )
+    assert transitioned["run"]["release_sha"] == RELEASE
+    assert transitioned["receipt_binding"]["release_sha"] == RELEASE
+    with pytest.raises(RuntimeError, match="outside the exact transition pair"):
+        validate_recovery(
+            value, Connection(), new_release, 2663,
+            "20261128T215304Z-e38c5ac5babc4dfd",
+        )
 
     class AdjacentCursor(Cursor):
         def fetchall(self):

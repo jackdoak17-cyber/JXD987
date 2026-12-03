@@ -146,13 +146,22 @@ if [[ $recovery_mode == true ]]; then
     "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" recover \
       --run-id "$recovery_run_id" --receipt-id "$recovery_receipt_id" \
       >"$work/database-recovery.json"
+    recovery_release_sha="$(python3 - "$work/database-recovery.json" <<'PY'
+import json,re,sys
+value=json.load(open(sys.argv[1],encoding='utf-8'))
+release_sha=(value.get('run') or {}).get('release_sha')
+if not isinstance(release_sha,str) or not re.fullmatch(r'[0-9a-f]{40}',release_sha):
+    raise SystemExit(1)
+print(release_sha)
+PY
+)"
     "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_recovery.py" \
       --quarantine "$LANE_QUARANTINE" \
       --receipt "$RECEIPT_DIRECTORY/$recovery_receipt_id.json" \
       --last-run "$LAST_RUN_STATE" \
       --receipt-id "$recovery_receipt_id" \
       --run-id "$recovery_run_id" \
-      --release-sha "$LEADERBOARD_SHADOW_RELEASE_SHA" \
+      --release-sha "$recovery_release_sha" \
       --database-evidence "$work/database-recovery.json" \
       --host-evidence "$work/metrics-recovery.json"
   }
