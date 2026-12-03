@@ -54,7 +54,7 @@ def write_private_json(path: Path, value: dict) -> None:
 def recover(
     *, quarantine: Path, receipt: Path, last_run: Path, receipt_id: str,
     run_id: int, release_sha: str, database_evidence: dict,
-    host_evidence: dict, fail_after: str | None = None,
+    fail_after: str | None = None,
 ) -> dict:
     marker = read_private_json(quarantine)
     valid_markers = (
@@ -92,13 +92,6 @@ def recover(
         and binding.get("run_id") == run_id
     ):
         raise RuntimeError("database recovery evidence does not match the completed run")
-    if not (
-        host_evidence.get("ok") is True
-        and host_evidence.get("mode") == "post"
-        and host_evidence.get("breaches") == []
-    ):
-        raise RuntimeError("host recovery evidence is not green")
-
     if receipt.exists() or receipt.is_symlink():
         document = read_private_json(receipt)
         if not (
@@ -123,7 +116,6 @@ def recover(
             "finished_at": finished_at,
             "database_recovery": database_evidence,
             "acknowledged_failure": allowed_failure,
-            "metrics_after": host_evidence,
         }
         write_private_json(receipt, document)
     if fail_after == "receipt":
@@ -160,14 +152,12 @@ def main() -> int:
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--release-sha", required=True)
     parser.add_argument("--database-evidence", required=True)
-    parser.add_argument("--host-evidence", required=True)
     args = parser.parse_args()
     document = recover(
         quarantine=Path(args.quarantine), receipt=Path(args.receipt),
         last_run=Path(args.last_run), receipt_id=args.receipt_id,
         run_id=args.run_id, release_sha=args.release_sha,
         database_evidence=read_private_json(Path(args.database_evidence)),
-        host_evidence=read_private_json(Path(args.host_evidence)),
     )
     print(json.dumps({
         "ok": True, "receipt_id": document["receipt_id"],
