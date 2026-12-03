@@ -49,7 +49,7 @@ def fixture():
         path.mkdir()
     runtime_names = ("scripts/vps/run_stats_reconciliation.sh", "scripts/vps/common.sh",
                      "scripts/reconcile_stats_provider_queue.py",
-                     "scripts/vps/run_leaderboard_shadow_worker.sh", "scripts/leaderboard_shadow_worker.py")
+                     "scripts/vps/run_leaderboard_dedicated_lane.sh", "scripts/leaderboard_shadow_worker.py")
     for relative in runtime_names:
         for release in (old, new, source):
             target = release / relative
@@ -62,8 +62,16 @@ def fixture():
             f"{hashlib.sha1((release / name).read_bytes()).hexdigest()}  {name}\n"
             for name in runtime_names
         ))
-    worker_old = f"1-4 * * * * cd {old} && {old}/scripts/vps/run_leaderboard_shadow_worker.sh\n".encode()
-    worker_new = f"1-4 * * * * cd {new} && {new}/scripts/vps/run_leaderboard_shadow_worker.sh\n".encode()
+    worker_old = (
+        f"1-4 * * * * cd {old} && "
+        "LEADERBOARD_SHADOW_ENV_FILE=/etc/oddssearch/leaderboard-dedicated-lane.env "
+        f"{old}/scripts/vps/run_leaderboard_dedicated_lane.sh\n"
+    ).encode()
+    worker_new = (
+        f"1-4 * * * * cd {new} && "
+        "LEADERBOARD_SHADOW_ENV_FILE=/etc/oddssearch/leaderboard-dedicated-lane.env "
+        f"{new}/scripts/vps/run_leaderboard_dedicated_lane.sh\n"
+    ).encode()
     source_line = (
         f'*/5 * * * * cd {source} && '
         'STATS_TX_URL="$(cat /etc/oddssearch/stats-export-transaction.url)" && '
@@ -185,7 +193,7 @@ rejects("duplicate source entry rejected", lambda p,o,n,s,b,t,f,x: f.write_bytes
 rejects("wrong release target rejected", lambda p,o,n,s,b,t,f,x: f.write_bytes(t.replace(os.fsencode(n), os.fsencode(o))))
 rejects("pin inode mismatch rejected", lambda p,o,n,s,b,t,f,x: p.pins.write_text(p.pins.read_text().replace(str(p.worker.stat().st_ino), "0")))
 rejects("changed source runtime bytes rejected", lambda p,o,n,s,b,t,f,x: (p.cert.parent.parent / "source-release/scripts/vps/common.sh").write_text("changed source bytes\n"))
-rejects("unattested target wrapper rejected", lambda p,o,n,s,b,t,f,x: (n / "scripts/vps/run_leaderboard_shadow_worker.sh").write_text("changed target bytes\n"))
+rejects("unattested target wrapper rejected", lambda p,o,n,s,b,t,f,x: (n / "scripts/vps/run_leaderboard_dedicated_lane.sh").write_text("changed target bytes\n"))
 
 
 def unattested_package(paths, old, new, source, source_line, worker_old, worker_new,
