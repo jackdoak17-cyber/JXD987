@@ -16,37 +16,34 @@ def private_json(path, value):
 
 
 def evidence():
-    return (
-        {
-            "ok": True,
-            "mode": "recover",
-            "run": {
-                "run_id": 2663,
-                "release_sha": RELEASE,
-                "claimed_count": 106,
-                "succeeded_count": 106,
-                "failed_count": 0,
-                "resource_window_finished_at": "2026-11-28T21:56:05Z",
-            },
-            "receipt_binding": {
-                "exact": True,
-                "receipt_id": RECEIPT,
-                "run_id": 2663,
-            },
+    return {
+        "ok": True,
+        "mode": "recover",
+        "run": {
+            "run_id": 2663,
+            "release_sha": RELEASE,
+            "claimed_count": 106,
+            "succeeded_count": 106,
+            "failed_count": 0,
+            "resource_window_finished_at": "2026-11-28T21:56:05Z",
         },
-        {"ok": True, "mode": "post", "breaches": []},
-    )
+        "receipt_binding": {
+            "exact": True,
+            "receipt_id": RECEIPT,
+            "run_id": 2663,
+        },
+    }
 
 
 def run(tmp_path, fail_after=None):
     quarantine = tmp_path / "quarantine.json"
     private_json(quarantine, {"receipt_id": RECEIPT, "state": "worker_started"})
-    database, host = evidence()
+    database = evidence()
     return quarantine, tmp_path / "receipt.json", tmp_path / "last-run.json", lambda: recover(
         quarantine=quarantine, receipt=tmp_path / "receipt.json",
         last_run=tmp_path / "last-run.json", receipt_id=RECEIPT,
         run_id=2663, release_sha=RELEASE, database_evidence=database,
-        host_evidence=host, fail_after=fail_after,
+        fail_after=fail_after,
     )
 
 
@@ -80,11 +77,11 @@ def test_crash_and_retry_keeps_the_fence_then_recovers(tmp_path, stage):
     receipt_bytes = receipt.read_bytes()
     if stage == "last_run":
         assert last_run.exists()
-    database, host = evidence()
+    database = evidence()
     recover(
         quarantine=quarantine, receipt=receipt, last_run=last_run,
         receipt_id=RECEIPT, run_id=2663, release_sha=RELEASE,
-        database_evidence=database, host_evidence=host,
+        database_evidence=database,
     )
     assert not quarantine.exists()
     assert receipt.read_bytes() == receipt_bytes
@@ -92,41 +89,41 @@ def test_crash_and_retry_keeps_the_fence_then_recovers(tmp_path, stage):
 
 def test_recovery_rejects_changed_identity_or_incomplete_work(tmp_path):
     quarantine, receipt, last_run, _ = run(tmp_path)
-    database, host = evidence()
+    database = evidence()
     database["run"]["succeeded_count"] = 105
     with pytest.raises(RuntimeError, match="does not match"):
         recover(
             quarantine=quarantine, receipt=receipt, last_run=last_run,
             receipt_id=RECEIPT, run_id=2663, release_sha=RELEASE,
-            database_evidence=database, host_evidence=host,
+            database_evidence=database,
         )
     assert quarantine.exists()
 
 
 def test_recovery_rejects_adjacent_successful_run_evidence(tmp_path):
     quarantine, receipt, last_run, _ = run(tmp_path)
-    database, host = evidence()
+    database = evidence()
     database["run"]["run_id"] = 2662
     database["receipt_binding"]["run_id"] = 2662
     with pytest.raises(RuntimeError, match="does not match"):
         recover(
             quarantine=quarantine, receipt=receipt, last_run=last_run,
             receipt_id=RECEIPT, run_id=2663, release_sha=RELEASE,
-            database_evidence=database, host_evidence=host,
+            database_evidence=database,
         )
     assert quarantine.exists()
 
 
 def test_recovery_records_an_exact_acknowledged_control_failure(tmp_path):
     quarantine, receipt, last_run, _ = run(tmp_path)
-    database, host = evidence()
+    database = evidence()
     failure = "leaderboard shadow resource guard paused processing: rolling_temp_bytes_limit"
     database["run"].update({"failed_count": 1, "failure_summary": failure})
     database["acknowledged_failure"] = failure
     document = recover(
         quarantine=quarantine, receipt=receipt, last_run=last_run,
         receipt_id=RECEIPT, run_id=2663, release_sha=RELEASE,
-        database_evidence=database, host_evidence=host,
+        database_evidence=database,
     )
     assert document["acknowledged_failure"] == failure
     assert not quarantine.exists()

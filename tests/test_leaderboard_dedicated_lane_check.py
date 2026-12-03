@@ -161,12 +161,18 @@ def test_resource_evidence_preflight_rejects_an_untrusted_file(tmp_path):
         validate_resource_evidence(path, NOW)
 
 
-def test_dedicated_wrapper_uses_the_reviewed_three_minute_budget():
+def test_dedicated_wrapper_uses_the_steady_two_lock_scheduler():
     wrapper = (Path(__file__).parents[1] / "scripts/vps/run_leaderboard_dedicated_lane.sh").read_text(
         encoding="utf-8"
     )
-    assert "PUBLISHER_WORK_RESERVE_SECONDS=195" in wrapper
-    assert "PUBLISHER_WINDOW_END_SECONDS=900" in wrapper
+    assert "PUBLISHER_WINDOW" not in wrapper
+    assert "publisher_window_available" not in wrapper
+    assert "leaderboard_resource_meter.py" not in wrapper
+    assert "sleep 60" not in wrapper
+    assert "fixture_core_reservation" not in wrapper
+    assert "canonical_lock" not in wrapper
+    assert 'flock -n 9' in wrapper
+    assert 'run_with_database_heavy_lock 0 run_one' in wrapper
     assert "--fixture-limit 50 --max-seconds 180" in wrapper
     assert "--capture-limit 50 --cohort-limit 8 --job-limit 50" in wrapper
     assert '--league-ids "8,9,82,301,384,564"' in wrapper
@@ -180,7 +186,9 @@ def test_dedicated_wrapper_uses_the_reviewed_three_minute_budget():
     assert '--release-sha "$recovery_release_sha"' in wrapper
     assert "'state':'worker_completed'" in wrapper
     assert 'rm -- "$LANE_QUARANTINE"' in wrapper
-    assert wrapper.index('rm -- "$LANE_QUARANTINE"') < wrapper.index("sleep 60")
+    assert wrapper.index('rm -- "$LANE_QUARANTINE"') < wrapper.index(
+        'echo "dedicated leaderboard lane PASS'
+    )
 
 
 @pytest.mark.parametrize(("accounting_mode", "expected_temp_limit"), [
