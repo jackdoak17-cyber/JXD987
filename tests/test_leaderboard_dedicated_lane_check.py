@@ -12,7 +12,6 @@ from scripts.leaderboard_dedicated_lane_check import (
     MAX_RUN_TEMP_BYTES,
     MAX_RUN_DURATION_SECONDS,
     MAX_RUN_WAL_BYTES,
-    MAX_SOURCE_EVIDENCE_AGE_SECONDS,
     P95,
     RETIRED_ROLLING_TEMP_FAILURE,
     validate_after,
@@ -102,22 +101,23 @@ def test_preflight_fails_closed_on_each_changed_condition(section, field, value,
         validate_before(value_snapshot, RELEASE)
 
 
-def test_preflight_rejects_stale_source_evidence():
+def test_preflight_keeps_a_completed_matching_source_cycle_valid_for_backlog_drain():
     value = snapshot()
-    value["source"]["latest_observed_at"] = NOW - dt.timedelta(
-        seconds=MAX_SOURCE_EVIDENCE_AGE_SECONDS + 1
-    )
-    with pytest.raises(RuntimeError, match="stale"):
-        validate_before(value, RELEASE)
-
-
-def test_preflight_reserves_the_lane_for_a_just_completed_source_cycle():
-    assert MAX_SOURCE_EVIDENCE_AGE_SECONDS == 5 * 60
-    value = snapshot()
-    value["source"]["latest_observed_at"] = dt.datetime.now(dt.timezone.utc) - dt.timedelta(
-        seconds=MAX_SOURCE_EVIDENCE_AGE_SECONDS - 5
-    )
+    value["source"]["latest_observed_at"] = NOW - dt.timedelta(hours=2)
     assert validate_before(value, RELEASE)["ok"] is True
+
+
+def test_preflight_accepts_a_successful_zero_work_cycle_when_backlog_can_remain():
+    value = snapshot()
+    value["source"]["latest_work_units"] = 0
+    assert validate_before(value, RELEASE)["ok"] is True
+
+
+def test_preflight_rejects_a_source_timestamp_in_the_future():
+    value = snapshot()
+    value["source"]["latest_observed_at"] = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=1)
+    with pytest.raises(RuntimeError, match="in the future"):
+        validate_before(value, RELEASE)
 
 
 def write_resource_evidence(tmp_path, observed_at):

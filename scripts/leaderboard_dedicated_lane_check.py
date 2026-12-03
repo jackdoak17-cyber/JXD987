@@ -42,10 +42,6 @@ MAX_DATABASE_WINDOW_TEMP_BYTES = 384 * MIB
 # fallback while remaining separate from the tighter exact-attribution stop.
 MAX_RECOVERY_TEMP_BYTES = 384 * MIB
 SUCCESS_ACCOUNTING_MODES = frozenset({"statement_exact", "database_window"})
-# Start only after the current source-import cycle has completed. A longer TTL
-# lets the lane begin while the next cycle is still running, which guarantees
-# that a large generation will be superseded when that cycle commits.
-MAX_SOURCE_EVIDENCE_AGE_SECONDS = 5 * 60
 
 
 def safe(value):
@@ -142,10 +138,16 @@ def validate_before(
         raise RuntimeError("pipeline state is outside the green-or-p95 lane envelope")
     if source.get("latest_status") != "success" or source.get("latest_release_id") != source.get("release_id"):
         raise RuntimeError("latest source cycle is not a successful matching release")
-    if source.get("sample_count", 0) < 20 or source.get("latest_work_units", 0) < 1:
+    if source.get("sample_count", 0) < 20:
         raise RuntimeError("source evidence is undersampled")
-    if not 0 <= source_age <= MAX_SOURCE_EVIDENCE_AGE_SECONDS:
-        raise RuntimeError("latest source cycle is stale")
+    # A completed matching source cycle remains valid admission evidence. Its
+    # age is not a concurrency control: the canonical/heavy locks and active
+    # database checks below prevent overlap, while the independent disk
+    # observation has its own strict freshness limit. Expiring this success
+    # after five minutes could strand freshly accepted fixtures until another
+    # source batch happened to do work, violating the 15-minute publish target.
+    if source_age < 0:
+        raise RuntimeError("latest source cycle is in the future")
     if (database["database_name"], database["database_user"], database["network_connection"]) != (
         "postgres", "postgres", True,
     ):
