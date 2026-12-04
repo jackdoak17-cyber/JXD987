@@ -683,13 +683,17 @@ def flush_assignment_batch(
         fixture_assignments = [
             row for row in dedup_assignments.values() if row["fixture_id"] == fixture_id
         ]
+        main_assignments = [
+            row for row in fixture_assignments
+            if row["is_primary"] or row["role"] in ("main", "referee")
+        ]
         record_fixture_state(
             state_conn,
             fixture_id,
-            status="assigned",
-            assignment_count=len(fixture_assignments),
+            status="assigned" if main_assignments else "no_assignment",
+            assignment_count=len(main_assignments),
             response_hash_value=response_hash_value,
-            retry_after=timedelta(hours=max(1, resync_hours)),
+            retry_after=timedelta(hours=max(1, resync_hours)) if main_assignments else timedelta(hours=2),
         )
         state_updates += 1
 

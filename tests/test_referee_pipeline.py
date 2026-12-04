@@ -3,6 +3,7 @@ import subprocess
 from pathlib import Path
 
 import scripts.hydrate_referee_history as history
+import scripts.sync_fixture_referees as assignments
 import scripts.sync_fixture_referee_stats as stats
 from scripts.sync_fixture_referees import (
     ProviderRateLimited,
@@ -100,6 +101,51 @@ def test_fixture_referee_payload_maps_primary_and_supporting_officials():
 def test_relation_payload_without_referees_is_empty_and_retryable():
     assert extract_referee_items({"data": {"id": 19722197, "referees": []}}) == []
     assert extract_referee_items({"data": {"id": 19722197}}) == []
+
+
+def test_supporting_only_payload_stays_provider_pending_and_retries_soon(monkeypatch):
+    states = []
+    monkeypatch.setattr(assignments, "upsert_referees", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(assignments, "insert_placeholder_referees", lambda *args: 0)
+    monkeypatch.setattr(assignments, "reconcile_assignments", lambda *args: (3, 0))
+    monkeypatch.setattr(assignments, "cleanup_legacy_assignment_ids", lambda *args: 0)
+    monkeypatch.setattr(assignments, "record_fixture_state", lambda *args, **kwargs: states.append(kwargs))
+    payload = {"data": {"id": 19728930, "referees": [
+        {"fixture_id": 19728930, "referee_id": 12099, "type_id": 7},
+        {"fixture_id": 19728930, "referee_id": 63297, "type_id": 8},
+        {"fixture_id": 19728930, "referee_id": 20117, "type_id": 9},
+    ]}}
+    rows = [normalize_assignment(19728930, item) for item in extract_referee_items(payload)]
+    assignments.flush_assignment_batch(
+        object(), object(), profiles=[], assignments=rows,
+        response_hashes={19728930: payload_hash(payload)},
+        valid_country_ids=None, resync_hours=12,
+    )
+    assert states == [{
+        "status": "no_assignment", "assignment_count": 0,
+        "response_hash_value": payload_hash(payload),
+        "retry_after": assignments.timedelta(hours=2),
+    }]
+
+
+def test_main_assignment_still_records_assigned(monkeypatch):
+    states = []
+    monkeypatch.setattr(assignments, "upsert_referees", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(assignments, "insert_placeholder_referees", lambda *args: 0)
+    monkeypatch.setattr(assignments, "reconcile_assignments", lambda *args: (2, 0))
+    monkeypatch.setattr(assignments, "cleanup_legacy_assignment_ids", lambda *args: 0)
+    monkeypatch.setattr(assignments, "record_fixture_state", lambda *args, **kwargs: states.append(kwargs))
+    rows = [
+        {"fixture_id": 1, "referee_id": 2, "role": "main", "is_primary": True},
+        {"fixture_id": 1, "referee_id": 3, "role": "assistant_1", "is_primary": False},
+    ]
+    assignments.flush_assignment_batch(
+        object(), object(), profiles=[], assignments=rows,
+        response_hashes={1: "verified"}, valid_country_ids=None, resync_hours=12,
+    )
+    assert states[0]["status"] == "assigned"
+    assert states[0]["assignment_count"] == 1
+    assert states[0]["retry_after"] == assignments.timedelta(hours=12)
 
 
 def test_payload_hash_is_stable_for_key_order():
