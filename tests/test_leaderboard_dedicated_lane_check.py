@@ -320,6 +320,7 @@ def test_clean_runs_fit_the_reviewed_per_run_envelope(
     assert result["ok"] is True
     assert result["per_run_limits"] == {
         "wal_bytes": MAX_RUN_WAL_BYTES,
+        "wal_enforced": True,
         "temp_bytes": expected_temp_limit,
         "temp_enforced": True,
     }
@@ -407,6 +408,42 @@ def test_only_shared_database_window_temp_is_unattributed_for_zero_work(
     else:
         with pytest.raises(RuntimeError, match="per-run WAL or temp stop"):
             validate_after(snapshot(), Connection(), RELEASE, 2695)
+
+
+@pytest.mark.parametrize(("accounting_mode", "claimed_count", "passes"), [
+    ("database_window", 0, True),
+    ("database_window", 1, False),
+    ("statement_exact", 0, False),
+])
+def test_zero_claim_database_window_does_not_quarantine_on_shared_wal(
+    accounting_mode, claimed_count, passes,
+):
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def execute(self, *_args): return None
+        def fetchone(self):
+            return {
+                "run_id": 2855, "release_sha": RELEASE,
+                "started_at": NOW - dt.timedelta(seconds=80), "finished_at": NOW,
+                "claimed_count": claimed_count, "succeeded_count": claimed_count,
+                "failed_count": 0, "wal_bytes": 244_769_728,
+                "resource_temp_bytes": 170_128_272,
+                "resource_accounting_mode": accounting_mode,
+                "resource_window_finished_at": NOW, "failure_summary": None,
+            }
+
+    class Connection:
+        def cursor(self, **_kwargs): return Cursor()
+
+    if passes:
+        result = validate_after(snapshot(), Connection(), RELEASE, 2855)
+        assert result["shared_database_wal_unattributed"] is True
+        assert result["per_run_limits"]["wal_enforced"] is False
+        assert result["per_run_limits"]["temp_enforced"] is False
+    else:
+        with pytest.raises(RuntimeError, match="per-run WAL or temp stop"):
+            validate_after(snapshot(), Connection(), RELEASE, 2855)
 
 
 def test_recovery_requires_a_later_green_database_interval(monkeypatch):
