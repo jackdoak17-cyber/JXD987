@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import sqlite3
 
+import pytest
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -19,6 +21,7 @@ from scripts.postmatch_fixture_detail_delivery import (
     is_non_competitive_provider_assessment,
     source_engine,
     source_ready,
+    publish_delivery_status,
     stable_provider_sparse_assessment,
     TRACKED_TEAM_STAT_TYPES,
 )
@@ -195,6 +198,70 @@ def test_provider_revision_hash_is_stable_for_collection_order() -> None:
     second["lineups"] = list(reversed(second["lineups"]))
     assert provider_payload_hash(first) != provider_payload_hash(second)
     assert normalized_provider_hash(first) == normalized_provider_hash(second)
+
+
+@pytest.mark.parametrize(
+    ("ledger_status", "normalized_hash", "expected_serving_status"),
+    [
+        ("running", "accepted-hash", "provider_sparse"),
+        ("failed", "accepted-hash", "provider_sparse"),
+        ("provider_pending", "accepted-hash", "provider_sparse"),
+        ("running", "changed-hash", "running"),
+    ],
+)
+def test_accepted_fixture_stays_readable_during_unchanged_recheck_and_retry(
+    ledger_status: str, normalized_hash: str, expected_serving_status: str,
+) -> None:
+    source = sqlite3.connect(":memory:")
+    source.row_factory = sqlite3.Row
+    source.execute("create table fixtures (id integer primary key, league_id integer, season_id integer)")
+    source.execute("insert into fixtures values (9001, 8, 28083)")
+    ensure_ledger(source)
+    source.execute(
+        "insert into fixture_detail_deliveries "
+        "(fixture_id,league_id,season_id,status,first_seen_at,updated_at,"
+        "provider_finished,accepted_snapshot_id,last_normalized_hash) "
+        "values (9001,8,28083,?,'2026-12-03T00:00:00Z',"
+        "'2026-12-04T16:24:51Z',1,292236,?)",
+        (ledger_status, normalized_hash),
+    )
+
+    class TargetCursor:
+        def __init__(self) -> None:
+            self.projected_status: str | None = None
+            self.previous: tuple[str] | None = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql: str, params: tuple) -> None:
+            if "select existing.status" in sql.lower():
+                self.previous = ("provider_sparse",) if params[-1] == "accepted-hash" else None
+            elif "insert into public.fixture_detail_delivery_status" in sql.lower():
+                self.projected_status = params[3]
+
+        def fetchone(self):
+            return self.previous
+
+    class TargetConnection:
+        def __init__(self) -> None:
+            self.cursor_instance = TargetCursor()
+
+        def cursor(self):
+            return self.cursor_instance
+
+        def commit(self) -> None:
+            pass
+
+        def rollback(self) -> None:
+            pass
+
+    target = TargetConnection()
+    publish_delivery_status("unused", source, 9001, target_conn=target)
+    assert target.cursor_instance.projected_status == expected_serving_status
 
 
 def test_player_stat_parser_preserves_decimal_ratings() -> None:

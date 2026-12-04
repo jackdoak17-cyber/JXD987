@@ -1615,6 +1615,33 @@ def publish_delivery_status(
     target = target_conn or psycopg2.connect(target_url, connect_timeout=20)
     try:
         with target.cursor() as cur:
+            if (
+                values[3] not in {"verified", "provider_sparse"}
+                and row["accepted_snapshot_id"] is not None
+                and row["last_normalized_hash"] is not None
+            ):
+                # A recheck of unchanged accepted facts can move the retry
+                # ledger through running/pending/failed. Keep those facts
+                # readable; a changed normalized payload keeps its fence.
+                cur.execute(
+                    """
+                    select existing.status
+                      from public.fixture_detail_delivery_status existing
+                      join public.fixture_detail_snapshots accepted
+                        on accepted.id = existing.accepted_snapshot_id
+                       and accepted.fixture_id = existing.fixture_id
+                     where existing.fixture_id = %s
+                       and existing.accepted_snapshot_id = %s
+                       and existing.status in ('verified', 'provider_sparse')
+                       and accepted.quality_status = 'accepted'
+                       and accepted.normalized_hash = %s
+                     for update of existing
+                    """,
+                    (fixture_id, row["accepted_snapshot_id"], row["last_normalized_hash"]),
+                )
+                accepted_status = cur.fetchone()
+                if accepted_status is not None:
+                    values = values[:3] + (accepted_status[0],) + values[4:]
             cur.execute(
                 f"""
                 insert into public.{TARGET_STATUS_TABLE} (
