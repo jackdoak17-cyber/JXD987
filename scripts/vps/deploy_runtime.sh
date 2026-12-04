@@ -38,6 +38,7 @@ required_runtime_entries=(
   "scripts/vps/run_postmatch_settlement.sh"
   "scripts/vps/run_fixture_delivery_publisher.sh"
   "scripts/reconcile_stats_provider_queue.py"
+  "scripts/postmatch_fixture_detail_delivery.py"
   "scripts/vps/run_stats_reconciliation.sh"
   "scripts/leaderboard_shadow_capture.py"
   "scripts/leaderboard_shadow_worker.py"
@@ -62,6 +63,14 @@ for required_entry in "${required_runtime_entries[@]}"; do
     exit 1
   fi
 done
+
+# Verify the combined detail-retry contracts before any VPS
+# write. A preflight-only invocation stops before manifest generation or sync.
+python3 -m pytest -q "${REPO_ROOT}/tests/test_postmatch_fixture_detail_delivery.py"
+python3 -m pytest -q "${REPO_ROOT}/tests/test_reconcile_stats_provider_queue.py"
+if [[ "${RUNTIME_RELEASE_PREFLIGHT_ONLY:-0}" == "1" ]]; then
+  exit 0
+fi
 
 "${SCRIPT_DIR}/update_runtime_manifest.sh"
 
