@@ -141,9 +141,13 @@ def fetch_fixture_referee_metrics(
           select fr.referee_id
           from public.fixture_referees fr
           where fr.fixture_id = f.id
+            and (
+              lower(coalesce(fr.role, '')) in ('main', 'referee')
+              or (fr.is_primary = true and lower(coalesce(fr.role, '')) in ('', 'unknown'))
+            )
           order by
-            fr.is_primary desc,
             case when lower(coalesce(fr.role, '')) in ('main', 'referee') then 0 else 1 end,
+            fr.is_primary desc,
             fr.updated_at desc
           limit 1
         ) pick on true
@@ -174,8 +178,8 @@ def fetch_fixture_referee_metrics(
               )
              where recent_assignment.referee_id = candidate.referee_id
                and (
-                 recent_assignment.is_primary = true
-                 or lower(coalesce(recent_assignment.role, '')) in ('main', 'referee')
+                 lower(coalesce(recent_assignment.role, '')) in ('main', 'referee')
+                 or (recent_assignment.is_primary = true and lower(coalesce(recent_assignment.role, '')) in ('', 'unknown'))
                )
            )
         order by candidate.fixture_starting_at asc
@@ -192,7 +196,10 @@ def fetch_fixture_referee_metrics(
         from target t
         join public.fixture_referees frh
           on frh.referee_id = t.referee_id
-         and (frh.is_primary = true or lower(coalesce(frh.role, '')) in ('main', 'referee'))
+         and (
+           lower(coalesce(frh.role, '')) in ('main', 'referee')
+           or (frh.is_primary = true and lower(coalesce(frh.role, '')) in ('', 'unknown'))
+         )
         join public.fixtures h
           on h.id = frh.fixture_id
          and h.starting_at < t.fixture_starting_at
