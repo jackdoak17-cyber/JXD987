@@ -155,10 +155,13 @@ def validate_before(
         "postgres", "postgres", True,
     ):
         raise RuntimeError("database identity changed")
+    if database["total_connections"] > int(database["max_connections"] * .90):
+        raise RuntimeError("database connection admission exceeded 90 percent")
+    admission_warnings = []
     if database["total_connections"] > int(database["max_connections"] * .75):
-        raise RuntimeError("database connection admission exceeded 75 percent")
+        admission_warnings.append("database_connections_above_75_percent")
     if database["active_connections"] > 10:
-        raise RuntimeError("active database sessions exceed the lane admission limit")
+        admission_warnings.append("active_database_sessions_above_10")
     for field in ("idle_in_transaction", "lock_waiters", "open_runs", "open_windows",
                   "open_trial_reservations", "open_rolling_reservations"):
         if database[field] != 0:
@@ -167,6 +170,7 @@ def validate_before(
         "ok": True,
         "mode": "before",
         "resource_envelope": "green" if green else "source_p95_yellow",
+        "admission_warnings": admission_warnings,
         "source_age_seconds": round(source_age, 3),
         **snapshot,
     }

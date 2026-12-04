@@ -99,8 +99,7 @@ def test_preflight_accepts_only_the_exact_reviewed_previous_release_for_first_ru
 @pytest.mark.parametrize(("section", "field", "value", "message"), [
     ("status", "resource_pause_reason", "rolling_wal_bytes_limit", "green-or-p95"),
     ("status", "worker_enabled", False, "green-or-p95"),
-    ("database", "total_connections", 68, "75 percent"),
-    ("database", "active_connections", 11, "active database"),
+    ("database", "total_connections", 82, "90 percent"),
     ("database", "lock_waiters", 1, "lock_waiters"),
     ("source", "latest_status", "failure", "latest source cycle"),
 ])
@@ -109,6 +108,18 @@ def test_preflight_fails_closed_on_each_changed_condition(section, field, value,
     value_snapshot[section][field] = value
     with pytest.raises(RuntimeError, match=message):
         validate_before(value_snapshot, RELEASE)
+
+
+def test_broad_connection_and_activity_signals_warn_without_stalling_the_lane():
+    value = snapshot()
+    value["database"]["total_connections"] = 68
+    value["database"]["active_connections"] = 11
+    result = validate_before(value, RELEASE)
+    assert result["ok"] is True
+    assert result["admission_warnings"] == [
+        "database_connections_above_75_percent",
+        "active_database_sessions_above_10",
+    ]
 
 
 def test_preflight_defers_when_the_latest_source_cycle_is_stale():
