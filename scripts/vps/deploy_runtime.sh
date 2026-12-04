@@ -69,7 +69,7 @@ done
 # The runtime archive includes the dedicated leaderboard checker. Reject a
 # candidate that fails its incident regression before any VPS write.
 python3 -m pytest -q "${REPO_ROOT}/tests/test_leaderboard_dedicated_lane_check.py"
-python3 -m pytest -q "${REPO_ROOT}/tests/test_postmatch_fixture_detail_delivery.py::test_accepted_fixture_stays_readable_during_unchanged_recheck_and_retry"
+python3 -m pytest -q "${REPO_ROOT}/tests/test_postmatch_fixture_detail_delivery.py"
 if [[ "${RUNTIME_RELEASE_PREFLIGHT_ONLY:-0}" == "1" ]]; then
   exit 0
 fi
