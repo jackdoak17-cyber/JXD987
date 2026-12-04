@@ -81,6 +81,8 @@ the function. The generic v3 probe returned 224 omitted fixtures in 138 ms;
 the complete set-based comparison took approximately 1.1 seconds on a warm
 read. It found material Goals projections in 1/40 Premier League fixtures,
 3/60 La Liga fixtures, and 0/29, 0/29, 0/34, 0/32 in the other four leagues.
+An independent read-only canonical-snapshot oracle then inspected all 224
+fixtures and returned exactly the same per-league material-change counts.
 The earlier per-fixture snapshot design took 6.7 seconds for the same
 candidate set and is no longer used by v4. These measurements do not prove
 the uninstalled v4 function's end-to-end latency or every statistic/window;
