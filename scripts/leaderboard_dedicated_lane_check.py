@@ -37,6 +37,10 @@ MAX_RESOURCE_EVIDENCE_AGE_SECONDS = 4 * 60 + 30
 MAX_SOURCE_ADMISSION_AGE_SECONDS = 14 * 60 + 30
 MAX_RUN_DURATION_SECONDS = 185
 MAX_RUN_WAL_BYTES = 128 * MIB
+# A database-window fallback includes WAL from unrelated sessions. Keep the
+# exact-statement stop at 128 MiB, but allow one bounded shared window up to
+# 256 MiB. The rolling 5 GiB WAL guard still applies to every lane run.
+MAX_DATABASE_WINDOW_WAL_BYTES = 256 * MIB
 # Exact statement attribution can use the tight steady-state ceiling. The
 # database-window fallback is deliberately shared: it includes temporary I/O
 # from every database session during the worker window, not just this lane.
@@ -213,6 +217,11 @@ def validate_after(
         if run["resource_accounting_mode"] == "statement_exact"
         else MAX_DATABASE_WINDOW_TEMP_BYTES
     )
+    effective_wal_limit = (
+        MAX_RUN_WAL_BYTES
+        if run["resource_accounting_mode"] == "statement_exact"
+        else MAX_DATABASE_WINDOW_WAL_BYTES
+    )
     shared_zero_claim_database_window = (
         run["resource_accounting_mode"] == "database_window"
         and run["claimed_count"] == 0
@@ -227,7 +236,7 @@ def validate_after(
     # per-run stops.
     wal_limit_enforced = not shared_zero_claim_database_window
     temp_limit_enforced = not shared_zero_claim_database_window
-    if ((wal_limit_enforced and int(run["wal_bytes"] or 0) > MAX_RUN_WAL_BYTES)
+    if ((wal_limit_enforced and int(run["wal_bytes"] or 0) > effective_wal_limit)
             or (temp_limit_enforced
                 and int(run["resource_temp_bytes"] or 0) > effective_temp_limit)):
         raise RuntimeError("dedicated-lane run exceeded its per-run WAL or temp stop")
@@ -240,7 +249,7 @@ def validate_after(
         "run": dict(run),
         "duration_seconds": duration,
         "per_run_limits": {
-            "wal_bytes": MAX_RUN_WAL_BYTES,
+            "wal_bytes": effective_wal_limit,
             "wal_enforced": wal_limit_enforced,
             "temp_bytes": effective_temp_limit,
             "temp_enforced": temp_limit_enforced,
