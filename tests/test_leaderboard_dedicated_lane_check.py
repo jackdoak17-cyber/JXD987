@@ -21,6 +21,7 @@ from scripts.leaderboard_dedicated_lane_check import (
     validate_before,
     validate_recovery,
     validate_not_admitted,
+    validate_project_binding,
     validate_resource_evidence,
 )
 
@@ -221,6 +222,23 @@ def test_pre_admission_recovery_requires_no_open_database_work():
     value["database"]["open_windows"] = 1
     with pytest.raises(RuntimeError, match="open_windows"):
         validate_not_admitted(value, receipt_id)
+    value = snapshot()
+    value["database"]["database_name"] = "other"
+    with pytest.raises(RuntimeError, match="identity changed"):
+        validate_not_admitted(value, receipt_id)
+
+
+def test_recovery_binds_the_api_and_database_to_one_project():
+    project = "cxgnnelmgoagopngjosv"
+    validate_project_binding(
+        f"postgresql://postgres.{project}:secret@pooler.supabase.com:5432/postgres",
+        f"https://{project}.supabase.co",
+    )
+    with pytest.raises(RuntimeError, match="project binding changed"):
+        validate_project_binding(
+            "postgresql://postgres.otherproject123456:secret@pooler.supabase.com/postgres",
+            f"https://{project}.supabase.co",
+        )
 
 
 def test_dedicated_wrapper_uses_the_steady_two_lock_scheduler():

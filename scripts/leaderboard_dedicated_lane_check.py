@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+from urllib.parse import urlparse
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -336,6 +337,9 @@ def discover_recovery_run(
 def validate_not_admitted(snapshot: dict, receipt_id: str) -> dict:
     """A marker with no database run has no work or resource window to settle."""
     database = snapshot["database"]
+    if (database["database_name"],database["database_user"],
+            database["network_connection"]) != ("postgres","postgres",True):
+        raise RuntimeError("pre-admission recovery database identity changed")
     for field in (
         "open_runs", "open_windows", "open_trial_reservations",
         "open_rolling_reservations",
@@ -348,6 +352,19 @@ def validate_not_admitted(snapshot: dict, receipt_id: str) -> dict:
         "receipt_binding": {"exact": True, "receipt_id": receipt_id, "run_id": None},
         "database": database,
     }
+
+
+def validate_project_binding(dsn: str, api_url: str) -> None:
+    """Do not clear a local fence against a different hosted project."""
+    api = urlparse(api_url)
+    database = urlparse(dsn)
+    project_ref = (api.hostname or "").split(".")[0]
+    if not (
+        re.fullmatch(r"[a-z0-9]{20}", project_ref)
+        and (project_ref in (database.hostname or "")
+             or project_ref in (database.username or ""))
+    ):
+        raise RuntimeError("dedicated-lane database project binding changed")
 
 
 def main() -> int:
@@ -369,6 +386,8 @@ def main() -> int:
     dsn = os.environ.get("SUPABASE_DB_URL_SESSION") or os.environ.get("SUPABASE_DB_URL")
     if not dsn:
         raise RuntimeError("database URL is required")
+    if args.mode in {"recover", "recover-auto"}:
+        validate_project_binding(dsn, os.environ.get("SUPABASE_URL", ""))
     if args.mode in {"before", "recover"}:
         resource_evidence = os.environ.get("LEADERBOARD_SHADOW_RESOURCE_EVIDENCE_FILE", "")
         if not resource_evidence:

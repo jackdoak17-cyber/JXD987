@@ -21,7 +21,9 @@ release, resource, receipt, and file-identity checks. If there is no run at
 all and no open work or resource reservation, a `worker_started` marker can
 instead receive a durable `no_run_admitted` receipt. This path leaves the
 previous `last-run.json` intact and ends the slot. The following cron slot may
-retry admission. Multiple runs, a `worker_completed` marker without its run,
+retry admission. The API project reference must match the database connection,
+and the database name, role, and network identity must match the reviewed lane.
+Multiple runs, a `worker_completed` marker without its run,
 or any uncertain database state remain fenced. No marker is removed on an
 uncertain commit.
 
