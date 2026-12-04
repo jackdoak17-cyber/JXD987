@@ -173,7 +173,7 @@ def test_recent_due_pending_cohorts_rotate_without_displacing_new_finals(
 
     assert 19778790 in seen_due
     assert 19746531 in seen_due
-    assert len(queries) == 12 * 6  # Same six bounded candidate reads per batch.
+    assert len(queries) == 12 * 7  # Six existing lanes plus one bounded live-cohort read.
 
     pending_ids[:] = [3871]
     pending_recent = False
@@ -190,6 +190,70 @@ def test_recent_due_pending_cohorts_rotate_without_displacing_new_finals(
     batch = queue.cohort_limited_fixture_ids(candidates, metadata, 2)[:20]
     assert pending_ids[0] in batch  # A breached SLA cannot wait for the next rotation.
     assert new_ids[0] in batch
+
+
+def test_six_recent_finished_cohorts_get_a_bounded_confirmation_turn(monkeypatch) -> None:
+    """Two-cohort batches must reach six due live cohorts in three safe windows."""
+    live_ids = [8101, 9101, 8201, 30101, 38401, 56401]
+    original_live_ids = live_ids.copy()
+    new_ids = [70001 + index for index in range(60)]
+    recovery_ids = [80001]
+    metadata = {fixture_id: (league, 28000, None, 0, 0) for fixture_id, league in zip(
+        live_ids, [8, 9, 82, 301, 384, 564], strict=True,
+    )}
+    metadata.update({fixture_id: (567, 28001, None, 0, 0) for fixture_id in new_ids})
+    metadata[recovery_ids[0]] = (387, 28002, None, 0, 0)
+
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, statement, params):
+            if "row_number() over" in statement:
+                ids = live_ids
+            elif "d.fixture_id is null" in statement:
+                ids = new_ids
+            elif "d.status in ('failed', 'export_failed'" in statement:
+                ids = recovery_ids
+            elif "d.status = 'provider_pending'" in statement:
+                ids = live_ids
+            else:
+                ids = []
+            self.rows = [(fixture_id, True) for fixture_id in ids[:params[-1]]]
+
+        def fetchall(self):
+            return self.rows
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def cursor(self):
+            return Cursor()
+
+    monkeypatch.setattr(postmatch.psycopg2, "connect", lambda *args, **kwargs: Connection())
+    start = datetime.fromtimestamp(900 * 1000, tz=timezone.utc)
+    served: set[int] = set()
+    for turn in range(3):
+        monkeypatch.setattr(postmatch, "utc_now", lambda turn=turn: start + timedelta(minutes=15 * turn))
+        candidates = postmatch.candidate_target_fixture_ids("postgres://target", [8, 9, 82, 301, 384, 564, 567], 100)
+        batch = queue.cohort_limited_fixture_ids(candidates, metadata, 2)[:20]
+        assert len(batch) <= 20
+        assert len({metadata[fixture_id][:2] for fixture_id in batch}) <= 2
+        served.update(set(batch) & set(live_ids))
+        live_ids[:] = [fixture_id for fixture_id in live_ids if fixture_id not in served]
+    assert len(served) == 6
+    live_ids[:] = original_live_ids
+    monkeypatch.setattr(postmatch, "utc_now", lambda: start + timedelta(minutes=60))
+    background = postmatch.candidate_target_fixture_ids("postgres://target", [8, 9, 82, 301, 384, 564, 567], 100)
+    batch = queue.cohort_limited_fixture_ids(background, metadata, 2)[:20]
+    assert new_ids[0] in batch  # Every fifth window preserves background progress.
 
 
 def test_target_selection_requeues_legacy_accepted_rows_for_v2_evidence(
@@ -235,7 +299,7 @@ def test_target_selection_requeues_legacy_accepted_rows_for_v2_evidence(
     assert any("d.status = 'excluded'" in query for query in queries)
     assert any("d.next_attempt_at <= now()" in query for query in queries)
     assert any("d.status = 'provider_pending'" in query for query in queries)
-    pending_query = next(query for query in queries if "d.status = 'provider_pending'" in query)
+    pending_query = next(query for query in queries if "d.status = 'provider_pending'" in query and "when f.starting_at" in query)
     assert "d.stable_fetch_count = 1" in pending_query
     assert "now() - interval '15 minutes'" in pending_query
     assert "d.first_seen_at <= now() - interval '24 hours'" in pending_query
