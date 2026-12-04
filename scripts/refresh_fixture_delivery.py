@@ -1053,6 +1053,7 @@ def reconcile_duplicate_fixtures(
     for row in rows:
         key = (
             row.get("league_id"),
+            row.get("season_id"),
             row.get("starting_at"),
             row.get("home_team_id"),
             row.get("away_team_id"),
@@ -1069,22 +1070,50 @@ def reconcile_duplicate_fixtures(
             tuple(row.get(field) for field in FIXTURE_IDENTITY_FIELDS)
             for row in candidates
         }
-        if len(signatures) != 1:
-            raise RuntimeError(
-                f"conflicting duplicate fixtures in {scope}: key={key!r} "
-                f"fixture_ids={sorted(int(row['id']) for row in candidates)}"
-            )
-
-        def rank(row: dict[str, Any]) -> tuple[datetime, int]:
+        def source_time(row: dict[str, Any]) -> datetime | None:
             value = row.get("source_updated_at")
             if isinstance(value, str):
                 value = datetime.fromisoformat(value.replace("Z", "+00:00"))
             if not isinstance(value, datetime):
-                value = datetime.min.replace(tzinfo=UTC)
-            elif value.tzinfo is None:
-                value = value.replace(tzinfo=UTC)
-            else:
-                value = value.astimezone(UTC)
+                return None
+            return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+        # A provider can replace an unscored scheduled identity with a new ID
+        # for the same match. Accept only a later, scored full-time successor;
+        # all other conflicting duplicate states still fail closed.
+        if len(signatures) != 1:
+            pending = [
+                row for row in candidates
+                if row.get("status") == row.get("status_code") == "NS"
+            ]
+            finished = [
+                row for row in candidates
+                if row.get("status") == row.get("status_code") == "FT"
+            ]
+            valid_progression = (
+                len(candidates) == len(pending) + len(finished) == 2
+                and len(pending) == len(finished) == 1
+                and all(
+                    pending[0].get(field) is None
+                    for field in ("home_score", "away_score", "home_ht_score", "away_ht_score")
+                )
+                and all(
+                    isinstance(finished[0].get(field), int)
+                    and finished[0][field] >= 0
+                    for field in ("home_score", "away_score")
+                )
+                and source_time(pending[0]) is not None
+                and source_time(finished[0]) is not None
+                and source_time(finished[0]) > source_time(pending[0])
+            )
+            if not valid_progression:
+                raise RuntimeError(
+                    f"conflicting duplicate fixtures in {scope}: key={key!r} "
+                    f"fixture_ids={sorted(int(row['id']) for row in candidates)}"
+                )
+
+        def rank(row: dict[str, Any]) -> tuple[datetime, int]:
+            value = source_time(row) or datetime.min.replace(tzinfo=UTC)
             return value, int(row["id"])
 
         winner = max(candidates, key=rank)
