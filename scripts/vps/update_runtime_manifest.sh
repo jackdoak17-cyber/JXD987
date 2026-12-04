@@ -25,7 +25,7 @@ hash_file() {
   exit 1
 }
 
-tmp_manifest="$(mktemp)"
+tmp_manifest="$(mktemp "${SCRIPT_DIR}/runtime_manifest.sha1.XXXXXX")"
 trap 'rm -f "${tmp_manifest}"' EXIT
 
 while IFS= read -r relpath || [[ -n "${relpath}" ]]; do

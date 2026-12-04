@@ -70,6 +70,7 @@ done
 # candidate that fails its incident regression before any VPS write.
 python3 -m pytest -q "${REPO_ROOT}/tests/test_leaderboard_dedicated_lane_check.py"
 python3 -m pytest -q "${REPO_ROOT}/tests/test_postmatch_fixture_detail_delivery.py"
+python3 -m pytest -q "${REPO_ROOT}/tests/test_reconcile_stats_provider_queue.py"
 if [[ "${RUNTIME_RELEASE_PREFLIGHT_ONLY:-0}" == "1" ]]; then
   exit 0
 fi

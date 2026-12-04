@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from scripts import reconcile_stats_provider_queue as queue
 from scripts import postmatch_fixture_detail_delivery as postmatch
@@ -100,6 +100,96 @@ def test_candidate_lanes_put_retries_before_a_later_cohort_cap() -> None:
         list(range(1, 9)),
         [101, 102],
     ) == [101, 1, 2, 3, 4, 102, 5, 6, 7, 8]
+
+
+def test_recent_due_pending_cohorts_rotate_without_displacing_new_finals(
+    monkeypatch,
+) -> None:
+    """The live 20-fixture/two-cohort cap must not bury due retries forever."""
+    new_ids = list(range(5000, 5080))
+    recovery_ids = [6000]
+    pending_ids = [3871, 821, 4441, 19778790, 721, 19746531]
+    revalidation_ids = list(range(7000, 7100))
+    pending_recent = True
+    urgent_pending = False
+    queries: list[str] = []
+    metadata = {fixture_id: (567, 28479, None, 0, 0) for fixture_id in new_ids}
+    metadata.update({fixture_id: (9, 27903, None, 0, 0) for fixture_id in recovery_ids + revalidation_ids})
+    metadata.update({fixture_id: (league, 28000, None, 0, 0) for fixture_id, league in zip(
+        pending_ids, [387, 82, 444, 944, 72, 600], strict=True,
+    )})
+
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, statement, params):
+            queries.append(statement)
+            limit = params[-1]
+            if "d.fixture_id is null" in statement:
+                ids = new_ids
+            elif "d.status in ('failed', 'export_failed'" in statement:
+                ids = recovery_ids
+            elif "d.status = 'provider_pending'" in statement:
+                ids = pending_ids if "when f.starting_at" in statement or urgent_pending else []
+            else:
+                ids = revalidation_ids
+            self.rows = [(fixture_id, pending_recent) for fixture_id in ids[:limit]]
+
+        def fetchall(self):
+            return self.rows
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def cursor(self):
+            return Cursor()
+
+    monkeypatch.setattr(postmatch.psycopg2, "connect", lambda *args, **kwargs: Connection())
+    start = datetime(2026, 12, 4, 20, 30, tzinfo=timezone.utc)
+    seen_due: set[int] = set()
+    for turn in range(12):
+        # Alternate recovery and pending windows. Every pending window must
+        # advance the oldest due fixture while a new final retains its slot.
+        monkeypatch.setattr(postmatch, "utc_now", lambda turn=turn: start + timedelta(minutes=15 * turn))
+        candidates = postmatch.candidate_target_fixture_ids("postgres://target", [9, 567, 600, 944], 100)
+        batch = queue.cohort_limited_fixture_ids(candidates, metadata, 2)[:20]
+        assert len(batch) <= 20
+        assert len({metadata[fixture_id][:2] for fixture_id in batch}) <= 2
+        assert new_ids[0] in batch
+        if turn % 2 == 0:
+            assert pending_ids[0] in batch
+            seen_due.update(set(batch).intersection(pending_ids))
+            pending_ids[:] = [fixture_id for fixture_id in pending_ids if fixture_id not in batch]
+        else:
+            assert recovery_ids[0] in batch
+
+    assert 19778790 in seen_due
+    assert 19746531 in seen_due
+    assert len(queries) == 12 * 6  # Same six bounded candidate reads per batch.
+
+    pending_ids[:] = [3871]
+    pending_recent = False
+    monkeypatch.setattr(postmatch, "utc_now", lambda: start)
+    candidates = postmatch.candidate_target_fixture_ids("postgres://target", [9, 567, 387], 100)
+    batch = queue.cohort_limited_fixture_ids(candidates, metadata, 2)[:20]
+    assert recovery_ids[0] in batch
+    assert pending_ids[0] not in batch
+
+    pending_recent = True
+    urgent_pending = True
+    monkeypatch.setattr(postmatch, "utc_now", lambda: start + timedelta(minutes=15))
+    candidates = postmatch.candidate_target_fixture_ids("postgres://target", [9, 567, 387], 100)
+    batch = queue.cohort_limited_fixture_ids(candidates, metadata, 2)[:20]
+    assert pending_ids[0] in batch  # A breached SLA cannot wait for the next rotation.
+    assert new_ids[0] in batch
 
 
 def test_target_selection_requeues_legacy_accepted_rows_for_v2_evidence(
