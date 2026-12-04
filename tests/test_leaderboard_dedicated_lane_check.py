@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from scripts.leaderboard_dedicated_lane_check import (
+    MAX_DATABASE_WINDOW_WAL_BYTES,
     MAX_DATABASE_WINDOW_TEMP_BYTES,
     MAX_RECOVERY_TEMP_BYTES,
     MAX_RESOURCE_EVIDENCE_AGE_SECONDS,
@@ -285,12 +286,12 @@ def test_dedicated_wrapper_uses_the_steady_two_lock_scheduler():
     )
 
 
-@pytest.mark.parametrize(("accounting_mode", "expected_temp_limit"), [
-    ("statement_exact", MAX_RUN_TEMP_BYTES),
-    ("database_window", MAX_DATABASE_WINDOW_TEMP_BYTES),
+@pytest.mark.parametrize(("accounting_mode", "expected_wal_limit", "expected_temp_limit"), [
+    ("statement_exact", MAX_RUN_WAL_BYTES, MAX_RUN_TEMP_BYTES),
+    ("database_window", MAX_DATABASE_WINDOW_WAL_BYTES, MAX_DATABASE_WINDOW_TEMP_BYTES),
 ])
 def test_clean_runs_fit_the_reviewed_per_run_envelope(
-    accounting_mode, expected_temp_limit,
+    accounting_mode, expected_wal_limit, expected_temp_limit,
 ):
     class Cursor:
         def __enter__(self): return self
@@ -319,14 +320,48 @@ def test_clean_runs_fit_the_reviewed_per_run_envelope(
     result = validate_after(value, Connection(), RELEASE, 2666)
     assert result["ok"] is True
     assert result["per_run_limits"] == {
-        "wal_bytes": MAX_RUN_WAL_BYTES,
+        "wal_bytes": expected_wal_limit,
         "wal_enforced": True,
         "temp_bytes": expected_temp_limit,
         "temp_enforced": True,
     }
     assert MAX_RUN_WAL_BYTES == 128 * 1024 * 1024
+    assert MAX_DATABASE_WINDOW_WAL_BYTES == 256 * 1024 * 1024
     assert MAX_RUN_TEMP_BYTES == 128 * 1024 * 1024
     assert MAX_DATABASE_WINDOW_TEMP_BYTES == 384 * 1024 * 1024
+
+
+@pytest.mark.parametrize(("accounting_mode", "wal_bytes", "passes"), [
+    ("database_window", 244_309_040, True),  # Production run 3051; all 14 claims completed.
+    ("database_window", MAX_DATABASE_WINDOW_WAL_BYTES + 1, False),
+    ("statement_exact", 244_309_040, False),
+])
+def test_shared_window_wal_stop_distinguishes_database_from_exact_attribution(
+    accounting_mode, wal_bytes, passes,
+):
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def execute(self, *_args): return None
+        def fetchone(self):
+            return {
+                "run_id": 3051, "release_sha": RELEASE,
+                "started_at": NOW - dt.timedelta(seconds=104), "finished_at": NOW,
+                "claimed_count": 14, "succeeded_count": 14, "failed_count": 0,
+                "wal_bytes": wal_bytes, "resource_temp_bytes": 146_738_890,
+                "resource_accounting_mode": accounting_mode,
+                "resource_window_finished_at": NOW, "failure_summary": None,
+            }
+
+    class Connection:
+        def cursor(self, **_kwargs): return Cursor()
+
+    if passes:
+        result = validate_after(snapshot(), Connection(), RELEASE, 3051)
+        assert result["per_run_limits"]["wal_bytes"] == MAX_DATABASE_WINDOW_WAL_BYTES
+    else:
+        with pytest.raises(RuntimeError, match="per-run WAL or temp stop"):
+            validate_after(snapshot(), Connection(), RELEASE, 3051)
 
 
 @pytest.mark.parametrize(("accounting_mode", "temp_bytes", "passes"), [
@@ -427,7 +462,7 @@ def test_zero_claim_database_window_does_not_quarantine_on_shared_wal(
                 "run_id": 2855, "release_sha": RELEASE,
                 "started_at": NOW - dt.timedelta(seconds=80), "finished_at": NOW,
                 "claimed_count": claimed_count, "succeeded_count": claimed_count,
-                "failed_count": 0, "wal_bytes": 244_769_728,
+                "failed_count": 0, "wal_bytes": MAX_DATABASE_WINDOW_WAL_BYTES + 1,
                 "resource_temp_bytes": 170_128_272,
                 "resource_accounting_mode": accounting_mode,
                 "resource_window_finished_at": NOW, "failure_summary": None,
