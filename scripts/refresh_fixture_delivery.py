@@ -757,9 +757,10 @@ def record_verified_noop(
         """
         update public.fixture_delivery_releases
            set health_checked_at = now(),
-               pin_expires_at = %s,
+               pin_expires_at = greatest(pin_expires_at, %s),
                metadata = coalesce(metadata, '{}'::jsonb) || %s::jsonb
          where id = %s and status = 'published'
+        returning pin_expires_at
         """,
         (
             pin_expires_at,
@@ -773,6 +774,7 @@ def record_verified_noop(
     )
     if cur.rowcount != 1:
         raise RuntimeError(f"current fixture delivery release {release_id} is not published")
+    retained_pin_expires_at = cur.fetchone()[0]
     report.update({
         "release_id": release_id,
         "published": False,
@@ -780,7 +782,7 @@ def record_verified_noop(
         "projection_rows_written": 0,
         "projection_rows_verified": projection_counts,
         "source_freshness": source_freshness,
-        "pin_expires_at": pin_expires_at.isoformat(),
+        "pin_expires_at": retained_pin_expires_at.isoformat(),
         "semantic_projection_fingerprint": fingerprint,
     })
 
