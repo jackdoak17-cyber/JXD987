@@ -57,6 +57,92 @@ def build_event(home_name: str, away_name: str, date_iso: str) -> dict[str, obje
 
 
 class MatchEventToFixtureRegressionTests(unittest.TestCase):
+    def test_fixture_display_name_recovers_retained_rahim_quote_without_changing_price(self) -> None:
+        # The deployed matcher sees the name variant but rejects its first name:
+        # the authoritative player record begins with "Abdel".
+        self.assertIsNone(resolve_player_id(
+            "Rahim Alhassane", {}, {"rahimalhassane": [(37550824, 8513)]},
+            team_ids=[8513, 8686],
+            fuzzy_candidates=[{"player_id": 37550824, "team_id": 8513,
+                               "first": "abdel", "first_initial": "a",
+                               "last": "bonkano", "name": "Abdel Rahim Alhassane Bonkano"}],
+        ))
+        player_rows = [
+            (37550824, 8513, "Abdel Rahim Alhassane Bonkano", "A. Alhassane Bonkan", None),
+        ]
+        session = MagicMock()
+
+        def execute(statement, params):
+            query = str(statement)
+            if "fixture_players" in query:
+                rows = []
+            elif "display_name" in query:
+                rows = [(37550824, "Rahim Alhassane")]
+            else:
+                rows = player_rows
+            return SimpleNamespace(fetchall=lambda: rows)
+
+        session.execute.side_effect = execute
+        unmatched: list[dict[str, object]] = []
+        rows = parse_player_market_rows(
+            {"fixture_id": 19713487, "home_team_id": 8513, "away_team_id": 8686},
+            "player_shots_on_target",
+            [
+                {"label": "Rahim Alhassane", "hdp": "0.5", "over": "3.6"},
+                {"label": "Rahim Alhassane", "hdp": "1.5", "over": "18"},
+            ],
+            4,
+            datetime(2026, 12, 4, 19, 13, 8, tzinfo=timezone.utc),
+            session,
+            unmatched,
+        )
+        self.assertEqual([row["participant_id"] for row in rows], [37550824, 37550824])
+        self.assertEqual([row["line"] for row in rows], [0.5, 1.5])
+        self.assertEqual([row["price_decimal"] for row in rows], [3.6, 18.0])
+        self.assertEqual([row["selection_key"] for row in rows], ["rahim_alhassane_over"] * 2)
+        self.assertEqual(unmatched, [])
+
+    def test_display_name_fallback_rejects_ambiguity_and_wrong_team(self) -> None:
+        for display_rows in (
+            [(1, "Rahim Alhassane"), (2, "Rahim Alhassane")],
+            [(3, "Rahim Alhassane")],  # This player belongs to another team.
+        ):
+            with self.subTest(display_rows=display_rows):
+                session = MagicMock()
+                def execute(statement, params):
+                    if "display_name" not in str(statement):
+                        return SimpleNamespace(fetchall=lambda: [])
+                    self.assertEqual(params["team_ids"], [8513, 8686])
+                    rows = display_rows if display_rows[0][0] != 3 else []
+                    return SimpleNamespace(fetchall=lambda: rows)
+
+                session.execute.side_effect = execute
+                unmatched: list[dict[str, object]] = []
+                rows = parse_player_market_rows(
+                    {"fixture_id": 19713487, "home_team_id": 8513, "away_team_id": 8686},
+                    "player_shots_on_target",
+                    [{"label": "Rahim Alhassane", "hdp": "0.5", "over": "3.6"}],
+                    4, None, session, unmatched,
+                )
+                self.assertIsNone(rows[0]["participant_id"])
+                self.assertEqual(len(unmatched), 1)
+
+    def test_existing_resolved_player_id_does_not_consult_display_name_fallback(self) -> None:
+        session = MagicMock()
+        session.execute.side_effect = lambda statement, params: SimpleNamespace(
+            fetchall=lambda: [(84495, 8513, "Jens Odgaard", None, None)]
+            if "select id, team_id, name" in str(statement) else []
+        )
+        rows = parse_player_market_rows(
+            {"fixture_id": 19713487, "home_team_id": 8513, "away_team_id": 8686},
+            "player_shots_on_target",
+            [{"label": "Jens Odgaard", "hdp": "0.5", "over": "1.67"}],
+            4, None, session, [],
+        )
+        self.assertEqual(rows[0]["participant_id"], 84495)
+        self.assertEqual(rows[0]["price_decimal"], 1.67)
+        self.assertFalse(any("display_name" in str(call.args[0]) for call in session.execute.call_args_list))
+
     def test_parses_provider_compact_double_chance_keys(self) -> None:
         rows = parse_double_chance_rows(
             {
