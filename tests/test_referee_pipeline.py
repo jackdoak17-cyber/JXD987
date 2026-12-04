@@ -148,6 +148,14 @@ def test_main_assignment_still_records_assigned(monkeypatch):
     assert states[0]["retry_after"] == assignments.timedelta(hours=12)
 
 
+def test_provider_pending_state_clears_a_previous_supporting_only_count():
+    conn = _MutationConnection()
+    assignments.record_fixture_state(conn, 19728930, status="no_assignment", assignment_count=0)
+    assert "assignment_count = excluded.assignment_count" in conn.cursor_value.sql
+    assert conn.cursor_value.params[3] == 0
+    assert conn.commits == 1
+
+
 def test_payload_hash_is_stable_for_key_order():
     assert payload_hash({"b": 2, "a": 1}) == payload_hash({"a": 1, "b": 2})
 

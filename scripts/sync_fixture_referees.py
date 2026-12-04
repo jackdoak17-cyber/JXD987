@@ -295,12 +295,7 @@ def record_fixture_state(
                 then public.fixture_referee_sync_state.attempt_count
               else excluded.attempt_count
             end,
-            assignment_count = case
-              when excluded.status = 'no_assignment'
-                and excluded.assignment_count = 0
-                then public.fixture_referee_sync_state.assignment_count
-              else excluded.assignment_count
-            end,
+            assignment_count = excluded.assignment_count,
             response_hash = coalesce(excluded.response_hash, public.fixture_referee_sync_state.response_hash),
             last_error = excluded.last_error,
             updated_at = now()
