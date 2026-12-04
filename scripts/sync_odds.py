@@ -1914,6 +1914,23 @@ def load_team_player_map(session, team_ids: Iterable[int]) -> Dict[str, List[Tup
     return mapping
 
 
+def load_fixture_display_name_map(session, team_ids: Iterable[int]) -> Dict[str, Set[int]]:
+    """Exact display names only, confined to the two teams in this fixture."""
+    ids = [int(x) for x in team_ids if x]
+    if not ids:
+        return {}
+    stmt = text(
+        "select id, display_name from players where team_id in :team_ids "
+        "and display_name is not null"
+    ).bindparams(bindparam("team_ids", expanding=True))
+    mapping: Dict[str, Set[int]] = {}
+    for player_id, display_name in session.execute(stmt, {"team_ids": ids}).fetchall():
+        normalized = normalize_name(str(display_name))
+        if normalized:
+            mapping.setdefault(normalized, set()).add(int(player_id))
+    return mapping
+
+
 def fetch_team_player_counts(session, team_ids: Iterable[int]) -> Dict[int, int]:
     ids = [int(x) for x in team_ids if x]
     if not ids:
@@ -3239,6 +3256,7 @@ def parse_player_market_rows(
     fuzzy_candidates = build_fuzzy_candidates(session, [home_team_id, away_team_id])
     ambiguous_short_names = ambiguous_shortened_player_names(odds_list)
     ambiguous_numbered_names = ambiguous_numbered_player_names(odds_list)
+    display_name_map: Optional[Dict[str, Set[int]]] = None
 
     rows: List[Dict[str, object]] = []
     for odd in odds_list or []:
@@ -3285,6 +3303,14 @@ def parse_player_market_rows(
             team_ids=[home_team_id, away_team_id],
             fuzzy_candidates=fuzzy_candidates,
         )
+        if player_id is None:
+            if display_name_map is None:
+                display_name_map = load_fixture_display_name_map(
+                    session, [home_team_id, away_team_id]
+                )
+            display_matches = display_name_map.get(normalize_name(player_name), set())
+            if len(display_matches) == 1:
+                player_id = next(iter(display_matches))
         selection_slug = normalize_slug(player_name)
         if market_key == "player_to_score_or_assist":
             label_lower = str(label).lower()
