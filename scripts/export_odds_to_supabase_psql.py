@@ -21,6 +21,7 @@ import urllib.parse
 import tempfile
 import time
 import re
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -53,6 +54,10 @@ DEFAULT_MARKET_ALLOWLIST = {
     "player_tackles",
     "player_goalkeeper_saves",
 }
+DEFAULT_BOOKMAKER_CONFIG_PATH = Path(
+    os.environ.get("ODDS_API_BOOKMAKER_CONFIG_PATH")
+    or Path(__file__).resolve().parent.parent / "config" / "odds_api_bookmakers.json"
+)
 LINE_MARKET_KEYS = {
     "goals_over_under",
     "goals_over_under_first_half",
@@ -92,6 +97,44 @@ def load_market_allowlist() -> Optional[set]:
         items = {normalize_market_key(item) for item in raw.split(",") if item.strip()}
         return {item for item in items if item}
     return set(DEFAULT_MARKET_ALLOWLIST)
+
+
+def load_publication_bookmaker_ids() -> List[int]:
+    """Resolve the exact bookmaker snapshot owned by this publication."""
+    try:
+        payload = json.loads(DEFAULT_BOOKMAKER_CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Unable to load bookmaker publication config: {DEFAULT_BOOKMAKER_CONFIG_PATH}"
+        ) from exc
+    items = payload.get("bookmakers") if isinstance(payload, dict) else None
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schemaVersion") != 1
+        or not isinstance(items, list)
+    ):
+        raise RuntimeError(f"Invalid bookmaker publication config: {DEFAULT_BOOKMAKER_CONFIG_PATH}")
+    configured = {
+        str(item.get("name", "")).strip().casefold(): int(item["id"])
+        for item in items
+        if isinstance(item, dict) and item.get("name") and item.get("id") is not None
+    }
+    requested = [
+        value.strip().casefold()
+        for value in (os.environ.get("ODDS_BOOKMAKERS") or "").split(",")
+        if value.strip()
+    ]
+    names = requested or list(configured)
+    unknown = [name for name in names if name not in configured]
+    if unknown:
+        raise RuntimeError(
+            "ODDS_BOOKMAKERS contains names outside the immutable publication config: "
+            + ", ".join(unknown)
+        )
+    bookmaker_ids = sorted({configured[name] for name in names})
+    if not bookmaker_ids:
+        raise RuntimeError("Bookmaker publication scope is empty")
+    return bookmaker_ids
 
 
 def redact_db_url(db_url: str) -> str:
@@ -621,6 +664,9 @@ def stage_and_upsert(
     err_path: Optional[str],
     out_path: Optional[str],
     calendar_window: bool = False,
+    atomic_context=None,
+    complete_snapshot: bool = False,
+    publication_bookmaker_ids: Optional[Iterable[int]] = None,
 ) -> Dict[str, int]:
     cols = [
         "fixture_id",
@@ -663,10 +709,32 @@ def stage_and_upsert(
         f"    {league_filter}\n"
         f")"
     )
+    bookmaker_ids = sorted({int(value) for value in (publication_bookmaker_ids or [])})
+    if complete_snapshot and (not allowlist_items or not bookmaker_ids):
+        raise ValueError(
+            "Complete snapshot reconciliation requires market and bookmaker allowlists"
+        )
+    if complete_snapshot:
+        publication_scope_sql = f"""
+{fixture_window_sql}, bookmaker_scope as (
+  select unnest({sql_array(bookmaker_ids)})::integer as bookmaker_id
+), market_scope as (
+  select unnest({allowlist_array})::text as market_key
+)
+select fw.id as fixture_id, b.bookmaker_id, m.market_key
+from fixture_window fw
+cross join bookmaker_scope b
+cross join market_scope m
+where not fw.is_settled
+"""
+    else:
+        publication_scope_sql = """
+select distinct fixture_id, bookmaker_id, market_key
+from odds_outcomes_stage
+"""
     create_source_tables_sql = f"""
 create temp table odds_outcomes_scopes on commit drop as
-select distinct fixture_id, bookmaker_id, market_key
-from odds_outcomes_stage;
+{publication_scope_sql};
 create unique index on odds_outcomes_scopes (fixture_id, bookmaker_id, market_key);
 
 create temp table odds_outcomes_src on commit drop as
@@ -696,6 +764,55 @@ analyze odds_outcomes_src;
 {fixture_window_sql}, src as (
   select * from odds_outcomes_src
 )
+"""
+    change_counts_sql = f"""{src_cte}, classified as (
+  select
+    case
+      when o.id is null then 'inserted'
+      when fw.is_settled then 'unchanged'
+      when o.price_decimal is distinct from s.price_decimal
+        or o.price_american is distinct from s.price_american then 'price_changed'
+      when o.participant_type is distinct from s.participant_type
+        or o.participant_id is distinct from s.participant_id then 'participant_changed'
+      when o.last_updated_at is distinct from s.last_updated_at then 'timestamp_only'
+      else 'unchanged'
+    end as change_kind,
+    (
+      o.id is not null
+      and not fw.is_settled
+      and (
+        o.price_decimal is distinct from s.price_decimal
+        or o.price_american is distinct from s.price_american
+        or o.participant_type is distinct from s.participant_type
+        or o.participant_id is distinct from s.participant_id
+        or o.last_updated_at is distinct from s.last_updated_at
+      )
+    ) as will_update,
+    (
+      o.id is not null
+      and not fw.is_settled
+      and (
+        o.participant_type is distinct from s.participant_type
+        or o.participant_id is distinct from s.participant_id
+      )
+    ) as participant_changed
+  from src s
+  join fixture_window fw on fw.id = s.fixture_id
+  left join public.odds_outcomes o
+    on o.fixture_id = s.fixture_id
+   and o.bookmaker_id = s.bookmaker_id
+   and o.market_key = s.market_key
+   and o.selection_key = s.selection_key
+   and coalesce(o.line, -9999) = coalesce(s.line, -9999)
+)
+select
+  count(*) filter (where change_kind = 'inserted')::bigint as inserted,
+  count(*) filter (where will_update)::bigint as updated,
+  count(*) filter (where change_kind = 'price_changed')::bigint as price_changed,
+  count(*) filter (where participant_changed)::bigint as participant_changed,
+  count(*) filter (where change_kind = 'timestamp_only')::bigint as timestamp_only,
+  count(*) filter (where change_kind = 'unchanged')::bigint as unchanged
+from classified;
 """
     change_counts_sql = f"""{src_cte}, classified as (
   select
@@ -1144,16 +1261,26 @@ select 'deleted_existing', count(*)::bigint from deleted;
             "timestamp_only": 0,
             "unchanged": 0,
         }
-        conn = psycopg2.connect(db_url)
+        conn = atomic_context.connection if atomic_context is not None else psycopg2.connect(db_url)
         try:
             cur = conn.cursor()
-            cur.execute(f"set statement_timeout = '{statement_timeout}';")
-            cur.execute(f"set lock_timeout = '{lock_timeout}';")
-            cur.execute(f"set idle_in_transaction_session_timeout = '{idle_tx_timeout}';")
-            cur.execute("begin;")
-            if use_advisory_lock:
-                cur.execute(f"select pg_advisory_xact_lock({advisory_lock_key});")
-            cur.execute(
+            phase_step = atomic_context.phase_step if atomic_context is not None else lambda _: nullcontext()
+
+            def run_sql(phase: str, statement: str) -> None:
+                with phase_step(phase):
+                    cur.execute(statement)
+
+            if atomic_context is None:
+                cur.execute(f"set statement_timeout = '{statement_timeout}';")
+                cur.execute(f"set lock_timeout = '{lock_timeout}';")
+                cur.execute(f"set idle_in_transaction_session_timeout = '{idle_tx_timeout}';")
+                cur.execute("begin;")
+                if use_advisory_lock:
+                    cur.execute(f"select pg_advisory_xact_lock({advisory_lock_key});")
+            else:
+                with phase_step("capture_pre_usable"):
+                    atomic_context.capture_pre_usable()
+            run_sql("stage_create",
                 "create temp table odds_outcomes_stage on commit drop as "
                 f"select {cols_sql} from public.odds_outcomes with no data;"
             )
@@ -1162,22 +1289,23 @@ select 'deleted_existing', count(*)::bigint from deleted;
                 "FROM STDIN WITH (FORMAT csv, HEADER true);"
             )
             with csv_path.open("r", encoding="utf-8") as f:
-                cur.copy_expert(copy_sql, f)
-            cur.execute(create_source_tables_sql)
-            cur.execute("select count(*)::bigint from odds_outcomes_stage;")
+                with phase_step("stage_copy"):
+                    cur.copy_expert(copy_sql, f)
+            run_sql("source_tables_build", create_source_tables_sql)
+            run_sql("stage_count", "select count(*)::bigint from odds_outcomes_stage;")
             row = cur.fetchone()
             if row:
                 counts["stage_count"] = int(row[0])
-            cur.execute(deleted_existing_sql)
+            run_sql("delete_existing", deleted_existing_sql)
             row = cur.fetchone()
             if row:
                 counts["deleted_existing"] = int(row[-1])
             if missing_markets_sql:
-                cur.execute(missing_markets_sql)
+                run_sql("delete_missing_markets", missing_markets_sql)
                 row = cur.fetchone()
                 if row:
                     counts["deleted_missing_markets"] = int(row[-1])
-            cur.execute(change_counts_sql)
+            run_sql("change_classification", change_counts_sql)
             row = cur.fetchone()
             if row and len(row) >= 6:
                 counts["inserted"] = int(row[0])
@@ -1186,24 +1314,29 @@ select 'deleted_existing', count(*)::bigint from deleted;
                 counts["participant_changed"] = int(row[3])
                 counts["timestamp_only"] = int(row[4])
                 counts["unchanged"] = int(row[5])
-            cur.execute(src_count_sql)
+            run_sql("source_count", src_count_sql)
             row = cur.fetchone()
             if row:
                 counts["src_count"] = int(row[-1])
-            cur.execute(upsert_sql)
+            run_sql("canonical_upsert", upsert_sql)
             counts["upserted_total"] = counts["inserted"] + counts["updated"]
-            cur.execute(match_delete_sql)
-            cur.execute(match_update_sql)
-            cur.execute(team_delete_sql)
-            cur.execute(team_update_sql)
-            cur.execute(cleanup_goals_sql)
-            cur.execute(cleanup_match_sql)
-            cur.execute(cleanup_team_sql)
-            cur.execute("commit;")
+            run_sql("match_alias_delete", match_delete_sql)
+            run_sql("match_alias_update", match_update_sql)
+            run_sql("team_alias_delete", team_delete_sql)
+            run_sql("team_alias_update", team_update_sql)
+            run_sql("goals_cleanup", cleanup_goals_sql)
+            run_sql("match_cleanup", cleanup_match_sql)
+            run_sql("team_cleanup", cleanup_team_sql)
+            if atomic_context is not None:
+                atomic_context.before_commit()
+            run_sql("transaction_commit", "commit;")
             return counts
         finally:
-            conn.close()
+            if atomic_context is None:
+                conn.close()
 
+    if atomic_context is not None:
+        return stage_and_upsert_psycopg()
     if not shutil.which("psql"):
         counts = stage_and_upsert_psycopg()
         return counts
@@ -1566,6 +1699,17 @@ def main() -> None:
     parser.set_defaults(include_fixture_leagues=True)
     args = parser.parse_args()
 
+    # Every supported production publisher must hold the installed writer
+    # admission and supply the matching quote/release transaction callback.
+    # A direct CLI call without a mode used to expose canonical prices before
+    # their exact verification and readable release were committed.
+    atomic_mode = os.environ.get("ODDS_ATOMIC_PUBLISH_MODE", "").strip()
+    if atomic_mode and atomic_mode not in {"p3", "delivery"}:
+        raise SystemExit(
+            "odds export requires ODDS_ATOMIC_PUBLISH_MODE=p3 or delivery "
+            "under the corresponding installed locked runner"
+        )
+
     if not DB_URL:
         raise SystemExit("Missing SUPABASE_DB_URL")
     if not os.path.exists(args.db):
@@ -1599,6 +1743,7 @@ def main() -> None:
         else []
     )
     effective_leagues = sorted({*league_ids, *fixture_league_ids})
+    publication_bookmaker_ids = load_publication_bookmaker_ids() if atomic_mode else []
 
     fixture_count = 0
     shot_market_threshold = float(os.environ.get("SHOT_MARKET_MIN_FIXTURE_PCT", "0.5"))
@@ -1908,7 +2053,22 @@ def main() -> None:
     error_message: Optional[str] = None
     psql_err_tail = ""
     psql_out_tail = ""
+    atomic_context = None
     try:
+        if atomic_mode:
+            if partial_run:
+                raise RuntimeError("atomic odds publication refuses a partial CSV export")
+            from odds_atomic_publication import AtomicOddsPublication
+
+            atomic_context = AtomicOddsPublication(
+                atomic_mode, DB_URL, Path(args.db), effective_leagues,
+                Path(os.environ.get(
+                    "ODDS_QUOTE_VERIFICATION_SPOOL_DIR",
+                    "/var/lib/odds-sync/quote-verifications",
+                )),
+            )
+            with atomic_context.phase_step("prepare"):
+                atomic_context.prepare()
         counts = stage_and_upsert(
             DB_URL,
             Path(args.csv_out),
@@ -1921,7 +2081,14 @@ def main() -> None:
             err_path,
             out_path,
             args.calendar_window,
+            atomic_context=atomic_context,
+            complete_snapshot=bool(atomic_mode),
+            publication_bookmaker_ids=publication_bookmaker_ids,
         )
+        if atomic_context is not None:
+            atomic_context.mark_committed()
+            with atomic_context.phase_step("post_commit_finalization"):
+                atomic_context.finalize()
         print(
             f"Stage count={counts['stage_count']} src_count={counts['src_count']} inserted={counts['inserted']} "
             f"updated={counts['updated']} unchanged={counts['unchanged']}",
@@ -1929,11 +2096,18 @@ def main() -> None:
         )
     except Exception as exc:
         ingest_ok = False
-        error_stage = "stage_upsert"
+        error_stage = (
+            "post_commit_finalization"
+            if atomic_context is not None and atomic_context.committed
+            else "stage_upsert"
+        )
         error_message = re.sub(r"postgres(?:ql)?://[^\s\"\']+", "[redacted database URL]", str(exc))
         psql_err_tail = tail_text(err_path)
         psql_out_tail = tail_text(out_path)
         print(f"Stage upsert failed: {error_message}", flush=True)
+    finally:
+        if atomic_context is not None:
+            atomic_context.close()
 
     retention_deleted = 0
     if ingest_ok and not args.skip_retention:
@@ -2094,8 +2268,26 @@ def main() -> None:
 
     report = {
         "ok": ingest_ok,
+        "publication_committed": (
+            atomic_context.committed if atomic_context is not None else ingest_ok
+        ),
+        "total_rows": total_rows,
+        "atomic_publish_mode": atomic_mode or None,
+        "atomic_pool_mode": getattr(atomic_context, "pool_mode", None),
+        "atomic_quote_verification": (
+            atomic_context.quote_report if atomic_context is not None else None
+        ),
+        "fixture_delivery_odds_sync": (
+            atomic_context.release_report if atomic_context is not None else None
+        ),
         "error_stage": error_stage,
         "error_message": error_message,
+        "publication_failed_phase": (
+            atomic_context.phase_trace.failed_phase if atomic_context is not None else None
+        ),
+        "publication_phase_timings": (
+            atomic_context.phase_trace.timings if atomic_context is not None else []
+        ),
         "psql_err_tail": psql_err_tail,
         "psql_out_tail": psql_out_tail,
         "csv_summary": csv_summary_data,
@@ -2122,6 +2314,8 @@ def main() -> None:
         "allowlist_keys": sorted(market_allowlist) if allowlist_enabled else None,
         "allowlist_source": allowlist_source,
         "allowlist_dropped_rows": allowlist_dropped_rows,
+        "publication_bookmaker_ids": publication_bookmaker_ids,
+        "complete_snapshot_reconciliation": bool(atomic_mode),
         "dropped_by_allowlist": dropped_by_allowlist,
         "stored_by_market": stored_by_market,
         "sync_report": sync_report,

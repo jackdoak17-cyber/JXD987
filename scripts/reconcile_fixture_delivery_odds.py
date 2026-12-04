@@ -73,7 +73,7 @@ def scalar(cur, query: str, params: tuple[Any, ...] | None = None) -> int:
     return int(cur.fetchone()[0])
 
 
-def reconcile(conn) -> dict[str, Any]:
+def reconcile(conn, *, commit: bool = True) -> dict[str, Any]:
     started = time.monotonic()
     result: dict[str, Any] = {
         "status": "started",
@@ -86,12 +86,15 @@ def reconcile(conn) -> dict[str, Any]:
         "inserted_rows": 0,
         "release_metadata_updated": 0,
     }
-    conn.autocommit = False
+    if commit:
+        conn.autocommit = False
     with conn.cursor() as cur:
         cur.execute("set local lock_timeout = '3s'")
         cur.execute("set local statement_timeout = '60s'")
         cur.execute("select pg_try_advisory_xact_lock(hashtextextended(%s, 0))", (LOCK_NAME,))
         if not bool(cur.fetchone()[0]):
+            if not commit:
+                raise RuntimeError("fixture delivery publisher lock busy")
             conn.rollback()
             result["status"] = "deferred_lock_busy"
             result["runtime_seconds"] = round(time.monotonic() - started, 3)
@@ -182,7 +185,8 @@ def reconcile(conn) -> dict[str, Any]:
         )
 
         if not result["affected_release_fixture_pairs"]:
-            conn.commit()
+            if commit:
+                conn.commit()
             result["status"] = "noop"
             result["runtime_seconds"] = round(time.monotonic() - started, 3)
             return result
@@ -227,7 +231,8 @@ def reconcile(conn) -> dict[str, Any]:
             """
         )
         result["release_metadata_updated"] = max(cur.rowcount, 0)
-        conn.commit()
+        if commit:
+            conn.commit()
         result["status"] = "succeeded"
         result["runtime_seconds"] = round(time.monotonic() - started, 3)
         return result

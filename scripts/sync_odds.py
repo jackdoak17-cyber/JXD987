@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import gzip
+import hashlib
 import json
 import logging
 import os
@@ -22,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from sqlalchemy import bindparam, text
 
@@ -30,17 +32,26 @@ from jxd import SportMonksClient, SyncService
 from jxd.db import get_engine, get_session
 from jxd.models import Base
 from jxd.odds_api_client import OddsApiClient, OddsApiError
+from scripts.odds_provider_run_metrics import summarize_fetch, write_run_metric
+from scripts.odds_quote_verification import (
+    is_verifiable_quote_row,
+    observation_from_row,
+    write_observation_document,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger(__name__)
 
-DEFAULT_BOOKMAKERS = ["Bet365", "Paddy Power", "Unibet", "BetMGM", "Betfair Exchange"]
+ODDS_STAGE_SCHEMA_VERSION = 1
+
 BOOKMAKER_NAME_TO_ID = {
     "bet365": 2,
     "kambi": 3,
     "paddypower": 4,
     "unibet": 5,
+    "unibetuk": 5,
     "betmgm": 8,
+    "betmgmuk": 8,
     "betfairexchange": 9,
 }
 BOOKMAKER_CANONICAL = {
@@ -48,13 +59,24 @@ BOOKMAKER_CANONICAL = {
     "kambi": "Kambi",
     "paddypower": "Paddy Power",
     "unibet": "Unibet",
+    "unibetuk": "Unibet UK",
     "betmgm": "BetMGM",
+    "betmgmuk": "BetMGM UK",
+    "betfairexchange": "Betfair Exchange",
+}
+# Only these exact provider feeds may be requested by a customer-facing sync.
+# The international Unibet and BetMGM feeds intentionally remain parseable for
+# historical artifacts, but accepting them as live request configuration would
+# silently republish non-UK prices under the UK product labels.
+REQUEST_BOOKMAKER_CANONICAL = {
+    "bet365": "Bet365",
+    "paddypower": "Paddy Power",
+    "unibetuk": "Unibet UK",
+    "betmgmuk": "BetMGM UK",
     "betfairexchange": "Betfair Exchange",
 }
 HISTORICAL_ODDS_BASE_URL = os.environ.get("ODDS_API_HISTORICAL_BASE") or "https://api.odds-api.io/v3"
 SETTLED_EVENT_STATUSES = {"settled", "finished", "final", "ended", "completed"}
-UPSTREAM_EVENT_WINDOW_PAD_HOURS = 72
-EXACT_NAME_KICKOFF_DRIFT_HOURS = 72
 MONEYLINE_MARKET_KEYS = {
     "moneyline",
     "match_result",
@@ -66,6 +88,75 @@ MONEYLINE_MARKET_KEYS = {
     "1x2",
     "home_draw_away",
 }
+MONEYLINE_SIDES = ("home", "draw", "away")
+
+MATCHER_CONTRACT_PATH = Path(
+    os.environ.get("ODDS_API_MATCHER_CONTRACT_PATH")
+    or Path(__file__).resolve().parent.parent / "config" / "odds_api_matcher_contract.json"
+)
+
+
+def _load_matcher_contract() -> Dict[str, object]:
+    try:
+        contract = json.loads(MATCHER_CONTRACT_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Unable to load odds API matcher contract: {MATCHER_CONTRACT_PATH}") from exc
+    if not isinstance(contract, dict) or contract.get("schemaVersion") != 1:
+        raise RuntimeError(f"Unsupported odds API matcher contract: {MATCHER_CONTRACT_PATH}")
+    normalization = contract.get("nameNormalization")
+    matching = contract.get("matching")
+    if not isinstance(normalization, dict) or not isinstance(matching, dict):
+        raise RuntimeError(f"Incomplete odds API matcher contract: {MATCHER_CONTRACT_PATH}")
+    aliases = normalization.get("teamAliases")
+    token_drop = normalization.get("tokenDrop")
+    variant_noise = normalization.get("variantNoise")
+    if (
+        not isinstance(aliases, dict)
+        or not all(isinstance(key, str) and isinstance(value, str) and key and value for key, value in aliases.items())
+        or not isinstance(token_drop, list)
+        or not all(isinstance(value, str) and value for value in token_drop)
+        or not isinstance(variant_noise, list)
+        or not all(isinstance(value, str) and value for value in variant_noise)
+    ):
+        raise RuntimeError(f"Invalid name normalization in odds API matcher contract: {MATCHER_CONTRACT_PATH}")
+
+    required_matching = (
+        "upstreamEventWindowPadHours",
+        "exactNameKickoffDriftHours",
+        "placeholderKickoffDriftHours",
+        "nearKickoffHours",
+        "exactTeamScore",
+        "minimumTeamScore",
+        "exactCombinedScore",
+        "disambiguatedCombinedScore",
+        "minimumScoreMargin",
+        "prefixSuffixScore",
+        "prefixSuffixMinimumLength",
+    )
+    for key in required_matching:
+        value = matching.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise RuntimeError(f"Invalid matching value {key} in odds API matcher contract: {MATCHER_CONTRACT_PATH}")
+    return contract
+
+
+MATCHER_CONTRACT = _load_matcher_contract()
+_MATCHER_NORMALIZATION = MATCHER_CONTRACT["nameNormalization"]
+_MATCHER_MATCHING = MATCHER_CONTRACT["matching"]
+TEAM_NAME_ALIAS = dict(_MATCHER_NORMALIZATION["teamAliases"])
+TEAM_TOKEN_DROP = set(_MATCHER_NORMALIZATION["tokenDrop"])
+TEAM_VARIANT_NOISE = set(_MATCHER_NORMALIZATION["variantNoise"])
+UPSTREAM_EVENT_WINDOW_PAD_HOURS = int(_MATCHER_MATCHING["upstreamEventWindowPadHours"])
+EXACT_NAME_KICKOFF_DRIFT_HOURS = float(_MATCHER_MATCHING["exactNameKickoffDriftHours"])
+PLACEHOLDER_KICKOFF_DRIFT_HOURS = float(_MATCHER_MATCHING["placeholderKickoffDriftHours"])
+NEAR_KICKOFF_HOURS = float(_MATCHER_MATCHING["nearKickoffHours"])
+EXACT_TEAM_SCORE = float(_MATCHER_MATCHING["exactTeamScore"])
+MINIMUM_TEAM_SCORE = float(_MATCHER_MATCHING["minimumTeamScore"])
+EXACT_COMBINED_SCORE = float(_MATCHER_MATCHING["exactCombinedScore"])
+DISAMBIGUATED_COMBINED_SCORE = float(_MATCHER_MATCHING["disambiguatedCombinedScore"])
+MINIMUM_SCORE_MARGIN = float(_MATCHER_MATCHING["minimumScoreMargin"])
+PREFIX_SUFFIX_SCORE = float(_MATCHER_MATCHING["prefixSuffixScore"])
+PREFIX_SUFFIX_MINIMUM_LENGTH = int(_MATCHER_MATCHING["prefixSuffixMinimumLength"])
 
 DEFAULT_MARKET_ALLOWLIST = {
     "moneyline",
@@ -91,6 +182,15 @@ DEFAULT_MARKET_ALLOWLIST = {
     "player_goalkeeper_saves",
 }
 
+# These non-player markets have deterministic selection shapes. If the
+# provider supplies the market but the parser emits no rows, publishing the
+# snapshot would silently turn a parser regression into a customer-facing
+# empty state. Treat that mismatch as an atomic-publication coverage failure.
+MARKET_PARSE_CANARY_KEYS = {
+    "double_chance",
+    "goals_over_under_first_half",
+}
+
 TEAM_MARKETS = {"team_shots", "team_shots_on_target", "team_total_goals"}
 MATCH_MARKETS = {
     "match_shots",
@@ -103,119 +203,6 @@ BET365_SINGLE_SIDED_POSITIVE_PLAYER_MARKETS = {
     "player_fouls_committed",
     "player_fouls_drawn",
 }
-
-TEAM_NAME_ALIAS = {
-    "manutd": "manchesterunited",
-    "manunited": "manchesterunited",
-    "manchesterutd": "manchesterunited",
-    "mancity": "manchestercity",
-    "manchestercity": "manchestercity",
-    "manchester city": "manchestercity",
-    "psg": "parissaintgermain",
-    "paris saint germain": "parissaintgermain",
-    "lilleosc": "losclille",
-    "spurs": "tottenhamhotspur",
-    "tottenham": "tottenhamhotspur",
-    "koln": "cologne",
-    "cologne": "koln",
-    "inter": "internazionale",
-    "acmilan": "milan",
-    "athleticbilbao": "athleticclub",
-    "realbetisseville": "realbetis",
-    "realsociedadsansebastian": "realsociedad",
-    "realsociedadsansebastianb": "realsociedadii",
-    "albacetebalompie": "albacete",
-    "adceuta": "ceuta",
-    "rcdeportivodelacoruna": "deportivolacoruna",
-    "malagacf": "malaga",
-    # Brazilian provider names often append federation/state qualifiers that
-    # are absent from the SportMonks fixture names. Keep these explicit so
-    # kickoff matching does not discard otherwise valid markets.
-    "botafogofrrj": "botafogo",
-    "caparanaensepr": "athleticopr",
-    "athletic": "athleticclub",
-    "athleticclubsjdrmg": "athleticclub",
-    "athleticsjdrmg": "athleticclub",
-    "athleticsjdr": "athleticclub",
-    "gremionovorizontinosp": "novorizontino",
-    "ecjuventuders": "juventude",
-    "crbrasilal": "crb",
-    "nauticope": "nautico",
-    "goiasecgo": "goias",
-    "saobernardofc": "saobernardo",
-    "cadizcf": "cadiz",
-    "cdleganes": "leganes",
-    "cordobacf": "cordoba",
-    "sdeibar": "eibar",
-    "sdhuesca": "huesca",
-    "udlaspalmas": "laspalmas",
-    "elchecf": "elche",
-    "rcdmallorca": "mallorca",
-    "glasgowrangers": "rangers",
-    "celticglasgow": "celtic",
-    "heartofmidlothian": "hearts",
-    "ikstart": "start",
-    "aalesunds": "aalesund",
-    "vaalerenga": "valerenga",
-    "vaalerengaif": "valerenga",
-    "bodoeglimt": "bodoglimt",
-    "lillestroemsk": "lillestrom",
-    "kristiansundbk": "kristiansund",
-    "skbrann": "brann",
-    "sandefjordfotball": "sandefjord",
-    "tromsoeil": "tromso",
-    "fredrikstadfk": "fredrikstad",
-    "fckobenhavn": "fccopenhagen",
-    "fckoebenhavn": "fccopenhagen",
-    "fckbenhavn": "fccopenhagen",
-    "kobenhavn": "copenhagen",
-    "koebenhavn": "copenhagen",
-    "kbenhavn": "copenhagen",
-    "copenhagen": "kobenhavn",
-    "sportingkc": "sportingkansascity",
-    "lagalaxy": "losangelesgalaxy",
-    "kasimpasa": "kasmpasa",
-    "kasimpasaistanbul": "kasmpasa",
-    "rcceltavigo": "celtavigo",
-    "staderennais": "rennes",
-    "staderennaisfc": "rennes",
-    "fcmetz": "metz",
-    # SportMonks currently labels this Saudi club "Al Draih" while Odds-API
-    # uses its current name, "Diriyah Club".
-    "aldraih": "diriyah",
-}
-
-TEAM_TOKEN_DROP = {
-    "fc",
-    "cf",
-    "sc",
-    "ssc",
-    "ac",
-    "afc",
-    "cfc",
-    "club",
-    "the",
-    "de",
-    "da",
-    "cd",
-}
-
-# Generic suffix/prefix tokens that should not be treated as strong standalone team matches.
-TEAM_VARIANT_NOISE = {
-    "city",
-    "united",
-    "town",
-    "county",
-    "athletic",
-    "rovers",
-    "wanderers",
-    "albion",
-    "hotspur",
-    "sporting",
-    "real",
-    "club",
-}
-
 
 MARKET_NAME_MAP = {
     "ml": "moneyline",
@@ -269,7 +256,6 @@ MARKET_NAME_MAP = {
     "player_fouls_drawn": "player_fouls_drawn",
     "player_fouls_won": "player_fouls_drawn",
     "player_to_be_fouled": "player_fouls_drawn",
-    "player_cards": "player_card",
     "player_to_be_booked": "player_card",
     "player_booked": "player_card",
     "anytime_goalscorer": "player_to_score",
@@ -306,6 +292,7 @@ class LeagueResult:
     events_returned: int = 0
     events_matched: int = 0
     unmatched_samples: List[Dict[str, object]] = field(default_factory=list)
+    moneyline_coverage: List[Dict[str, object]] = field(default_factory=list)
     raw_events: List[Dict[str, object]] = field(default_factory=list)
     raw_odds_payloads: Dict[int, object] = field(default_factory=dict)
     api_calls_by_endpoint: Dict[str, int] = field(default_factory=dict)
@@ -313,6 +300,9 @@ class LeagueResult:
     rate_limit_hits: int = 0
     rate_limit_sleeps: int = 0
     last_rate_limit: Optional[Dict[str, object]] = None
+    alias_stats: Dict[str, Dict[str, object]] = field(default_factory=dict)
+    alias_errors: Dict[str, str] = field(default_factory=dict)
+    fixtures_with_odds_payload: int = 0
 
 
 def normalize_slug(value: str) -> str:
@@ -456,13 +446,67 @@ def normalize_bookmaker_key(value: str) -> str:
         return "kambi"
     if "paddypower" in raw or ("paddy" in raw and "power" in raw):
         return "paddypower"
+    if "unibetuk" in raw:
+        return "unibetuk"
     if "unibet" in raw:
         return "unibet"
+    if "betmgmuk" in raw:
+        return "betmgmuk"
     if "betmgm" in raw:
         return "betmgm"
     if "betfair" in raw and "exchange" in raw:
         return "betfairexchange"
     return raw
+
+
+def load_default_bookmakers() -> List[str]:
+    """Load the bookmaker set supported by the user-facing odds contract."""
+    config_path = Path(__file__).resolve().parent.parent / "config" / "odds_api_bookmakers.json"
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"Unable to load bookmaker configuration from {config_path}: {exc}") from exc
+
+    if not isinstance(raw, dict) or raw.get("schemaVersion") != 1:
+        raise SystemExit(f"Invalid bookmaker configuration schema in {config_path}")
+    items = raw.get("bookmakers")
+    if not isinstance(items, list) or not items:
+        raise SystemExit(f"Bookmaker configuration must contain a non-empty bookmakers list: {config_path}")
+
+    names: List[str] = []
+    seen_ids: Set[int] = set()
+    seen_names: Set[str] = set()
+    known_names = set(REQUEST_BOOKMAKER_CANONICAL.values())
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), int) or not isinstance(item.get("name"), str):
+            raise SystemExit(f"Invalid bookmaker entry in {config_path}: {item!r}")
+        bookmaker_id = int(item["id"])
+        name = item["name"].strip()
+        key = normalize_bookmaker_key(name)
+        if not name or name not in known_names or key not in BOOKMAKER_NAME_TO_ID:
+            raise SystemExit(f"Unsupported bookmaker in {config_path}: {name!r}")
+        if bookmaker_id != BOOKMAKER_NAME_TO_ID[key]:
+            raise SystemExit(
+                f"Bookmaker id mismatch in {config_path}: {name!r} has id {bookmaker_id}, "
+                f"expected {BOOKMAKER_NAME_TO_ID[key]}"
+            )
+        if bookmaker_id in seen_ids or name in seen_names:
+            raise SystemExit(f"Duplicate bookmaker in {config_path}: {name!r}")
+        seen_ids.add(bookmaker_id)
+        seen_names.add(name)
+        names.append(name)
+    return names
+
+
+DEFAULT_BOOKMAKERS = load_default_bookmakers()
+
+# P2 runs every two hours.  Its upper edge deliberately overlaps P3 by three
+# hours so a fixture cannot disappear from all fresh provider reports while it
+# crosses the 24-hour ownership boundary between scheduled runs.  P2 also
+# observes the P1 window.  Overlap fixtures are evidence-only, preserving the
+# existing single-writer ownership contract while giving the coverage validator
+# continuous evidence at kickoff.
+P2_EVIDENCE_MAX_HOURS = 27.0
 
 
 def canonicalize_bookmakers(raw_items: Iterable[str]) -> Tuple[List[str], List[str]]:
@@ -471,7 +515,7 @@ def canonicalize_bookmakers(raw_items: Iterable[str]) -> Tuple[List[str], List[s
     seen = set()
     for item in raw_items:
         key = normalize_bookmaker_key(item)
-        name = BOOKMAKER_CANONICAL.get(key)
+        name = REQUEST_BOOKMAKER_CANONICAL.get(key)
         if not name:
             unknown.append(item)
             continue
@@ -515,6 +559,52 @@ def parse_float(value: Optional[object]) -> Optional[float]:
             return num if math.isfinite(num) else None
         except Exception:
             return None
+
+
+def inspect_upstream_moneyline(
+    bookmakers_payload: object,
+    requested_bookmaker_keys: Set[str],
+) -> Dict[str, List[str]]:
+    """Return usable moneyline sides by configured bookmaker.
+
+    This deliberately inspects the same market names and price bounds that
+    the writer accepts.  The result is compact evidence for downstream
+    validators; raw provider payloads remain an opt-in debug artifact.
+    """
+    if not isinstance(bookmakers_payload, dict):
+        return {}
+
+    sides_by_bookmaker: Dict[str, Set[str]] = {}
+    for raw_bookmaker, raw_markets in bookmakers_payload.items():
+        bookmaker_key = normalize_bookmaker_key(str(raw_bookmaker))
+        canonical_name = BOOKMAKER_CANONICAL.get(bookmaker_key)
+        if not canonical_name or bookmaker_key not in requested_bookmaker_keys:
+            continue
+        if not isinstance(raw_markets, list):
+            continue
+
+        available_sides = sides_by_bookmaker.setdefault(canonical_name, set())
+        for raw_market in raw_markets:
+            if not isinstance(raw_market, dict):
+                continue
+            if resolve_market_key(str(raw_market.get("name") or "")) != "moneyline":
+                continue
+            raw_odds = raw_market.get("odds")
+            if not isinstance(raw_odds, list):
+                continue
+            for raw_odd in raw_odds:
+                if not isinstance(raw_odd, dict):
+                    continue
+                for side in MONEYLINE_SIDES:
+                    price = parse_float(raw_odd.get(side))
+                    if price is not None and 1 < price <= 500:
+                        available_sides.add(side)
+
+    return {
+        bookmaker: [side for side in MONEYLINE_SIDES if side in sides]
+        for bookmaker, sides in sorted(sides_by_bookmaker.items())
+        if sides
+    }
 
 
 def extract_player_market_price(
@@ -650,6 +740,100 @@ def extract_player_name(raw_name: str) -> str:
     return name
 
 
+PLAYER_NAME_DISAMBIGUATOR_RE = re.compile(r"\(\s*\d+\s*\)\s*$")
+
+
+def is_ambiguous_provider_player_label(raw_name: str) -> bool:
+    """Return whether a label carries a provider-only numeric disambiguator.
+
+    Some feeds emit two different players as e.g. ``Ramon Lima (1)`` and
+    ``Ramon Lima (2)``. A lone suffix is not itself ambiguous: Odds-API also
+    appends ``(1)`` to otherwise unique players, and the same label can appear
+    in both the standard and no-latency feed. Ambiguity is determined across
+    the complete market by :func:`ambiguous_numbered_player_names`.
+    """
+
+    return bool(PLAYER_NAME_DISAMBIGUATOR_RE.search(raw_name or ""))
+
+
+def ambiguous_numbered_player_names(
+    odds_list: Iterable[Dict[str, object]],
+) -> Set[Tuple[str, ...]]:
+    """Find names carrying more than one distinct provider suffix.
+
+    Repeated ``Player (1)`` rows are the same identity observed in multiple
+    provider feeds and can be resolved against the fixture squads. A market
+    containing both ``Player (1)`` and ``Player (2)`` does not expose enough
+    identity to decide which price belongs to which real player, so both remain
+    fail-closed.
+    """
+
+    suffixes_by_name: Dict[Tuple[str, ...], Set[str]] = {}
+    for odd in odds_list or []:
+        raw_name = str(odd.get("label") or odd.get("name") or "")
+        match = PLAYER_NAME_DISAMBIGUATOR_RE.search(raw_name)
+        if not match:
+            continue
+        name_tokens = tuple(normalize_name_tokens(extract_player_name(raw_name)))
+        if not name_tokens:
+            continue
+        suffixes_by_name.setdefault(name_tokens, set()).add(match.group(0))
+    return {
+        name_tokens
+        for name_tokens, suffixes in suffixes_by_name.items()
+        if len(suffixes) > 1
+    }
+
+
+def authoritative_replacement_market_keys(
+    observed_market_keys: Iterable[str],
+    rows: Iterable[Dict[str, object]],
+    market_allowlist: Optional[Set[str]],
+    snapshot_complete: bool,
+) -> Set[str]:
+    """Return the market set replaced by one provider snapshot.
+
+    Upcoming P1/P2/P3 responses are complete snapshots for each requested
+    bookmaker. Replacing the full configured allowlist removes quotes withdrawn
+    since the prior successful run, including the case where a bookmaker or its
+    complete market family is absent. Historical/backfill reads retain their
+    merge semantics and replace only markets actually observed.
+    """
+
+    if snapshot_complete and market_allowlist:
+        return set(market_allowlist)
+    return set(observed_market_keys) | {
+        str(row.get("market_key")) for row in rows if row.get("market_key")
+    }
+
+
+def ambiguous_shortened_player_names(
+    odds_list: Iterable[Dict[str, object]],
+) -> Set[Tuple[str, ...]]:
+    """Find shortened labels that collide with a fuller label in one market.
+
+    A provider can publish both ``Ramon Lima`` and ``Ramon Ramos Lima``. The
+    first/last-only form must not inherit the longer player's database ID when
+    both prices are present, because they represent distinct selections.
+    """
+
+    token_sets = {
+        tuple(normalize_name_tokens(extract_player_name(str(odd.get("label") or odd.get("name") or ""))))
+        for odd in odds_list or []
+        if not is_ambiguous_provider_player_label(str(odd.get("label") or odd.get("name") or ""))
+    }
+    token_sets.discard(())
+    return {
+        shorter
+        for shorter in token_sets
+        for longer in token_sets
+        if len(shorter) >= 2
+        and len(longer) > len(shorter)
+        and shorter[0] == longer[0]
+        and shorter[-1] == longer[-1]
+    }
+
+
 def resolve_market_key(market_name: str) -> Optional[str]:
     key = normalize_market_key(market_name)
     mapped = MARKET_NAME_MAP.get(key)
@@ -662,6 +846,17 @@ def resolve_market_key(market_name: str) -> Optional[str]:
         return mapped
     if mapped:
         return mapped
+    # The provider catalogue contains other first-half totals (for example
+    # ``Corners Totals HT``). They share the words "totals" and "HT" with
+    # first-half goal totals, but their lines and prices are a different
+    # market. Explicit supported mappings above retain player cards, fouls,
+    # tackles and shot markets; fail closed only before applying the generic
+    # first-half totals aliases below.
+    if any(token in key for token in (
+        "corner", "booking", "card", "offside", "foul", "tackle", "throw_in",
+        "goal_kick", "free_kick", "possession",
+    )):
+        return None
     if "alternative_goal_line" in key or "alternate_goal_line" in key:
         if any(token in key for token in ("ht", "1st_half", "first_half", "half_time")):
             return "goals_over_under_first_half"
@@ -682,38 +877,133 @@ def resolve_market_key(market_name: str) -> Optional[str]:
     return None
 
 
-def load_league_map(path: Path) -> Dict[int, str]:
+def observed_canonical_market_keys(
+    markets: Iterable[Dict[str, object]],
+    market_allowlist: Optional[set],
+) -> Set[str]:
+    """Return canonical markets for which the provider supplied a snapshot.
+
+    This intentionally tracks a recognized market even when every selection in
+    it is rejected (for example, ambiguous player labels). The write path can
+    then remove quotes left behind by an older, less strict parser instead of
+    allowing invalid prices to remain indefinitely.
+    """
+
+    observed: Set[str] = set()
+    for market in markets or []:
+        market_name = str(market.get("name") or "")
+        market_source_key = normalize_market_key(market_name)
+        if "alternative_goal_line" in market_source_key or "alternate_goal_line" in market_source_key:
+            continue
+        market_key = resolve_market_key(market_name)
+        if not market_key:
+            continue
+        normalized_key = market_key
+        if market_key.endswith("_home"):
+            normalized_key = market_key.removesuffix("_home")
+        elif market_key.endswith("_away"):
+            normalized_key = market_key.removesuffix("_away")
+        if market_allowlist is not None and normalized_key not in market_allowlist:
+            continue
+        observed.add(normalized_key)
+    return observed
+
+
+def market_parse_gap_keys(
+    observed_market_keys: Set[str],
+    rows: Iterable[Dict[str, object]],
+) -> Set[str]:
+    parsed_market_keys = {
+        str(row.get("market_key") or "")
+        for row in rows
+        if row.get("market_key")
+    }
+    return (observed_market_keys & MARKET_PARSE_CANARY_KEYS) - parsed_market_keys
+
+
+def should_enforce_market_parse_canary(priority: Optional[str]) -> bool:
+    # The legacy historical endpoint can return pre-standardization shapes
+    # (for example ambiguous home/draw/away Double Chance keys). Those rows do
+    # not feed upcoming customer strategies and must not block the current-odds
+    # publication. P1/P2/P3 use the documented live outcome shape and remain
+    # fail-closed.
+    return priority != "settled-history"
+
+
+def load_league_map(path: Path) -> Dict[int, List[str]]:
     if not path.exists():
         return {}
     raw = json.loads(path.read_text(encoding="utf-8"))
-    return {int(k): str(v) for k, v in raw.items() if v}
+    league_map: Dict[int, List[str]] = {}
+    for key, value in raw.items():
+        values = value if isinstance(value, list) else [value]
+        aliases: List[str] = []
+        seen: Set[str] = set()
+        for candidate in values:
+            alias = str(candidate or "").strip()
+            if not alias or alias in seen:
+                continue
+            seen.add(alias)
+            aliases.append(alias)
+        if aliases:
+            league_map[int(key)] = aliases
+    return league_map
 
 
 def utc_now_naive() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
 def sqlite_utc_timestamp(value: datetime) -> str:
     return value.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def fixture_window_bounds(days_back: int, days_forward: int) -> Tuple[datetime, datetime]:
+def fixture_window_bounds(
+    days_back: int,
+    days_forward: int,
+    calendar_history: bool = False,
+) -> Tuple[datetime, datetime]:
     now_utc = utc_now_naive()
+    if calendar_history:
+        # Settled history is a calendar contract, not a rolling 48-hour
+        # contract. The latter drops the first day's fixtures as soon as the
+        # job runs late in the day, which is how visible history loses odds.
+        # UTC is the pipeline's declared time basis.
+        today_start = datetime.combine(now_utc.date(), datetime.min.time())
+        return today_start - timedelta(days=max(0, days_back)), today_start
     start_dt = now_utc - timedelta(days=max(0, days_back))
     end_dt = now_utc + timedelta(days=days_forward)
     return start_dt, end_dt
 
 
-def load_fixture_moneyline_presence(session, fixture_ids: List[int]) -> Set[int]:
+def load_fixture_moneyline_completeness(session, fixture_ids: List[int]) -> Set[int]:
+    """Return fixtures with a complete usable home/draw/away moneyline.
+
+    Historical fetches are intentionally skipped only when the local row set
+    already satisfies the same three-side contract used by the public
+    validator.  Treating one arbitrary moneyline row as "present" permanently
+    stranded partially-ingested settled fixtures.
+    """
     if not fixture_ids:
         return set()
     stmt = (
         text(
             """
-            select distinct fixture_id
-            from odds_outcomes
-            where fixture_id in :fixture_ids
-              and market_key in :market_keys
+            select o.fixture_id,
+                   f.home_team_id,
+                   f.away_team_id,
+                   o.participant_type,
+                   o.participant_id,
+                   o.selection_key,
+                   o.price_decimal
+            from odds_outcomes o
+            join fixtures f on f.id = o.fixture_id
+            where o.fixture_id in :fixture_ids
+              and o.market_key in :market_keys
             """
         )
         .bindparams(bindparam("fixture_ids", expanding=True))
@@ -723,13 +1013,59 @@ def load_fixture_moneyline_presence(session, fixture_ids: List[int]) -> Set[int]
         stmt,
         {"fixture_ids": fixture_ids, "market_keys": sorted(MONEYLINE_MARKET_KEYS)},
     ).fetchall()
-    return {int(row[0]) for row in rows}
+    sides_by_fixture: Dict[int, Set[str]] = {}
+    for row in rows:
+        fixture_id = int(row[0])
+        price = parse_float(row[6])
+        if price is None or price <= 1 or price > 500:
+            continue
+        participant_type = str(row[3] or "").strip().lower()
+        participant_id = int(row[4]) if row[4] is not None else None
+        selection_key = str(row[5] or "").strip().lower()
+        sides = sides_by_fixture.setdefault(fixture_id, set())
+        if participant_type == "team" and participant_id == row[1]:
+            sides.add("home")
+        elif participant_type == "team" and participant_id == row[2]:
+            sides.add("away")
+        elif selection_key in {"draw", "x"} or "draw" in selection_key:
+            sides.add("draw")
+    return {
+        fixture_id
+        for fixture_id, sides in sides_by_fixture.items()
+        if sides == set(MONEYLINE_SIDES)
+    }
 
 
-def load_fixtures(session, league_ids: List[int], days_back: int, days_forward: int) -> List[Dict[str, object]]:
+def is_settled_fixture(
+    status: Optional[object],
+    status_code: Optional[object],
+    home_score: Optional[object],
+    away_score: Optional[object],
+    starting_at: Optional[datetime],
+) -> bool:
+    settled_statuses = SETTLED_EVENT_STATUSES | {"ft", "aet", "pen", "ft_pen"}
+    normalized_status = str(status or "").strip().lower()
+    normalized_code = str(status_code or "").strip().lower()
+    if normalized_status in settled_statuses or normalized_code in settled_statuses:
+        return True
+    return (
+        home_score is not None
+        and away_score is not None
+        and starting_at is not None
+        and starting_at <= utc_now_naive()
+    )
+
+
+def load_fixtures(
+    session,
+    league_ids: List[int],
+    days_back: int,
+    days_forward: int,
+    calendar_history: bool = False,
+) -> List[Dict[str, object]]:
     if not league_ids:
         return []
-    start_dt, end_dt = fixture_window_bounds(days_back, days_forward)
+    start_dt, end_dt = fixture_window_bounds(days_back, days_forward, calendar_history)
     start_dt_sql = sqlite_utc_timestamp(start_dt)
     end_dt_sql = sqlite_utc_timestamp(end_dt)
     stmt = text(
@@ -737,8 +1073,12 @@ def load_fixtures(session, league_ids: List[int], days_back: int, days_forward: 
         select f.id,
                f.league_id,
                f.starting_at,
+               f.status,
+               f.status_code,
                f.home_team_id,
                f.away_team_id,
+               f.home_score,
+               f.away_score,
                th.name as home_name,
                th.short_code as home_short,
                ta.name as away_name,
@@ -759,7 +1099,7 @@ def load_fixtures(session, league_ids: List[int], days_back: int, days_forward: 
             "end_dt": end_dt_sql,
         },
     ).fetchall()
-    moneyline_fixture_ids = load_fixture_moneyline_presence(
+    complete_moneyline_fixture_ids = load_fixture_moneyline_completeness(
         session,
         [int(row.id) for row in rows if row.id],
     )
@@ -781,11 +1121,22 @@ def load_fixtures(session, league_ids: List[int], days_back: int, days_forward: 
                 "fixture_id": int(row.id),
                 "league_id": int(row.league_id),
                 "starting_at": start_val,
+                "status": row.status,
+                "status_code": row.status_code,
                 "home_team_id": row.home_team_id,
                 "away_team_id": row.away_team_id,
+                "home_score": row.home_score,
+                "away_score": row.away_score,
                 "home_alias": home_alias,
                 "away_alias": away_alias,
-                "has_moneyline_odds": int(row.id) in moneyline_fixture_ids,
+                "has_complete_moneyline_odds": int(row.id) in complete_moneyline_fixture_ids,
+                "is_settled": is_settled_fixture(
+                    row.status,
+                    row.status_code,
+                    row.home_score,
+                    row.away_score,
+                    start_val,
+                ),
             }
         )
     return fixtures
@@ -806,6 +1157,31 @@ def fixture_priority_bucket(starting_at: Optional[datetime], now_utc: datetime) 
     return None
 
 
+def fixture_priority_in_scope(
+    starting_at: Optional[datetime],
+    now_utc: datetime,
+    priority: str,
+) -> bool:
+    """Return whether a lane should observe a fixture.
+
+    ``fixture_priority_bucket`` remains the single-writer ownership contract.
+    This scope adds a bounded read/fetch overlap for the faster P2 lane so
+    provider evidence remains continuous as fixtures move between cadences.
+    """
+    if starting_at is None:
+        return False
+    hours_to_kickoff = (starting_at - now_utc).total_seconds() / 3600.0
+    if hours_to_kickoff < 0:
+        return False
+    if priority == "p1":
+        return hours_to_kickoff <= 2
+    if priority == "p2":
+        return hours_to_kickoff <= P2_EVIDENCE_MAX_HOURS
+    if priority == "p3":
+        return fixture_priority_bucket(starting_at, now_utc) == "p3"
+    return False
+
+
 def filter_fixtures_by_priority(
     fixtures: List[Dict[str, object]],
     priority: Optional[str],
@@ -815,67 +1191,166 @@ def filter_fixtures_by_priority(
     now_utc = utc_now_naive()
     filtered: List[Dict[str, object]] = []
     for fixture in fixtures:
-        bucket = fixture_priority_bucket(fixture.get("starting_at"), now_utc)
-        if bucket == priority:
+        if priority == "settled-history":
+            # The calendar window is already bounded to dates before today.
+            # Do not make delayed SportMonks status updates hide a fixture
+            # from the historical provider lookup.
+            filtered.append(fixture)
+            continue
+        if fixture_priority_in_scope(fixture.get("starting_at"), now_utc, priority):
+            fixture["_priority_write_owned"] = (
+                fixture_priority_bucket(fixture.get("starting_at"), now_utc) == priority
+            )
             filtered.append(fixture)
     return filtered
 
 
 def estimate_api_calls_for_scope(
     fixtures: List[Dict[str, object]],
-    scoped_league_ids: Iterable[int],
+    scoped_league_aliases: Iterable[Sequence[str]],
 ) -> int:
-    # One /events call per league plus a conservative /odds/multi batch estimate.
-    league_count = len({int(league_id) for league_id in scoped_league_ids})
+    # One /events call per configured alias plus a conservative /odds/multi batch estimate.
+    alias_count = sum(len(tuple(aliases)) for aliases in scoped_league_aliases)
     odds_batches = math.ceil(len(fixtures) / 10) if fixtures else 0
-    return league_count + odds_batches
+    return alias_count + odds_batches
+
+
+def league_coverage_gap(
+    result: LeagueResult,
+    *,
+    calendar_history: bool = False,
+) -> Optional[Dict[str, object]]:
+    # The live events catalogue is intentionally used to discover upcoming
+    # matches. During the settled-history pre-step it can contain unrelated
+    # current events while the historical endpoint separately owns the dated
+    # fixture lookup. Treating those live events as failed historical matches
+    # blocks P3 before it can refresh the future quotes that Fixtures displays.
+    if calendar_history:
+        return None
+    if result.fixtures_fetched <= 0 or result.error is not None:
+        return None
+    if result.events_returned == 0:
+        return {
+            "league_id": result.league_id,
+            "reason": "scheduled_fixtures_but_no_provider_events",
+            "fixtures_in_window": result.fixtures_fetched,
+            "aliases": list(result.alias_stats),
+        }
+    if result.events_matched == 0:
+        return {
+            "league_id": result.league_id,
+            "reason": "provider_events_but_no_fixture_matches",
+            "fixtures_in_window": result.fixtures_fetched,
+            "events_returned": result.events_returned,
+            "aliases": list(result.alias_stats),
+        }
+    return None
 
 
 def fetch_league_odds_payload(
     league_id: int,
-    odds_league: str,
+    odds_leagues: Sequence[str],
     league_fixtures: List[Dict[str, object]],
     sport: str,
     days_back: int,
     days_forward: int,
     bookmakers: List[str],
     per_league_limit: int,
+    calendar_history: bool = False,
 ) -> LeagueResult:
+    if isinstance(odds_leagues, str):
+        odds_leagues = (odds_leagues,)
+    else:
+        odds_leagues = tuple(odds_leagues)
     started = time.time()
-    client = OddsApiClient()
-    historical_client: Optional[OddsApiClient] = None
+    client = OddsApiClient(base_url=HISTORICAL_ODDS_BASE_URL if calendar_history else None)
+    historical_client: Optional[OddsApiClient] = client if calendar_history else None
     result = LeagueResult(
         league_id=league_id,
-        league_name=odds_league,
+        league_name=",".join(odds_leagues),
         fixtures_fetched=len(league_fixtures),
         odds_records=[],
         api_calls_made=0,
         fetch_duration_seconds=0.0,
         error=None,
     )
+    event_candidates_by_fixture: Dict[int, List[Dict[str, object]]] = {}
+    odds_response_by_event_id: Dict[int, Dict[str, object]] = {}
+    provider_event_probe_by_fixture: Dict[int, Dict[str, object]] = {}
+    aliases_by_event_id: Dict[int, Set[str]] = {}
 
     try:
-        start_dt, end_dt = fixture_window_bounds(days_back, days_forward)
+        start_dt, end_dt = fixture_window_bounds(days_back, days_forward, calendar_history)
         event_start_dt = start_dt - timedelta(hours=UPSTREAM_EVENT_WINDOW_PAD_HOURS)
         event_end_dt = end_dt + timedelta(hours=UPSTREAM_EVENT_WINDOW_PAD_HOURS)
-        params = {
-            "sport": sport,
-            "league": odds_league,
-            "from": event_start_dt.isoformat() + "Z",
-            "to": event_end_dt.isoformat() + "Z",
-        }
-        if days_back <= 0:
-            params["status"] = "pending,live"
-        events = client.request("events", params=params)
-        if not isinstance(events, list):
-            raise OddsApiError(f"Unexpected events response for league {odds_league}")
+        events_by_id: Dict[int, Dict[str, object]] = {}
+        aliases_succeeded = 0
+        for odds_league in odds_leagues:
+            params = {
+                "sport": sport,
+                "league": odds_league,
+                "from": event_start_dt.isoformat() + "Z",
+                "to": event_end_dt.isoformat() + "Z",
+            }
+            if days_back <= 0:
+                params["status"] = "pending,live"
+            try:
+                alias_events = client.request(
+                    "historical/events" if calendar_history else "events",
+                    params=params,
+                )
+                if not isinstance(alias_events, list):
+                    raise OddsApiError(f"Unexpected events response for league {odds_league}")
+            except Exception as exc:
+                result.alias_errors[odds_league] = str(exc)
+                result.alias_stats[odds_league] = {
+                    "events_returned": 0,
+                    "events_matched": 0,
+                    "error": str(exc),
+                }
+                continue
+            aliases_succeeded += 1
+            result.alias_stats[odds_league] = {
+                "events_returned": len(alias_events),
+                "events_matched": 0,
+                "error": None,
+            }
+            for event in alias_events:
+                if not isinstance(event, dict) or event.get("id") is None:
+                    continue
+                event_id = int(event["id"])
+                events_by_id.setdefault(event_id, event)
+                aliases_by_event_id.setdefault(event_id, set()).add(odds_league)
 
-        result.raw_events = events
-        result.events_returned = len(events)
+        if aliases_succeeded == 0 and result.alias_errors:
+            raise OddsApiError(
+                "all configured league aliases failed: "
+                + "; ".join(f"{alias}: {error}" for alias, error in result.alias_errors.items())
+            )
+        events = list(events_by_id.values())
 
         event_to_fixture: Dict[int, int] = {}
         historical_backfill: List[Tuple[int, int]] = []
-        for event in events:
+        seen_event_ids: Set[int] = set()
+
+        def register_event(event: object) -> Optional[int]:
+            """Associate one provider event with the best local fixture.
+
+            The bulk league request and the bounded date probe can overlap.
+            Deduplicating by provider event id keeps event counts, odds
+            requests, and evidence deterministic when that happens.
+            """
+            if not isinstance(event, dict):
+                return None
+            event_id_value = event.get("id")
+            try:
+                event_id = int(event_id_value)
+            except (TypeError, ValueError):
+                return None
+            if event_id <= 0 or event_id in seen_event_ids:
+                return event_to_fixture.get(event_id)
+            seen_event_ids.add(event_id)
+
             fixture = match_event_to_fixture(event, league_fixtures)
             if not fixture:
                 if len(result.unmatched_samples) < 20:
@@ -888,81 +1363,348 @@ def fetch_league_odds_payload(
                             "date": event.get("date"),
                         }
                     )
-                continue
-            event_id = event.get("id")
-            if event_id is None:
-                continue
+                return None
+
+            fixture_id = int(fixture["fixture_id"])
+            candidate_ids = {
+                int(candidate["event_id"])
+                for candidate in event_candidates_by_fixture.get(fixture_id, [])
+                if candidate.get("event_id") is not None
+            }
+            if event_id not in candidate_ids:
+                event_candidates_by_fixture.setdefault(fixture_id, []).append(
+                    {
+                        "event_id": event_id,
+                        "home": event.get("home"),
+                        "away": event.get("away"),
+                        "date": event.get("date"),
+                        "status": event.get("status"),
+                    }
+                )
+
             event_status = str(event.get("status") or "").strip().lower()
-            if event_status in SETTLED_EVENT_STATUSES:
-                if not bool(fixture.get("has_moneyline_odds")):
-                    historical_backfill.append((int(event_id), int(fixture["fixture_id"])))
-                continue
-            event_to_fixture[int(event_id)] = int(fixture["fixture_id"])
+            if calendar_history or event_status in SETTLED_EVENT_STATUSES:
+                if not bool(fixture.get("has_complete_moneyline_odds")):
+                    if (event_id, fixture_id) not in historical_backfill:
+                        historical_backfill.append((event_id, fixture_id))
+                return fixture_id
+
+            event_to_fixture[event_id] = fixture_id
+            return fixture_id
+
+        result.raw_events = [event for event in events if isinstance(event, dict)]
+        for event in events:
+            register_event(event)
+
+        # The provider's bulk event feed is not guaranteed to contain every
+        # future date in a long delivery window.  Probe each still-unmatched
+        # rolling fixture's UTC calendar day once per league/date.  A
+        # successful date probe with no matching event is an explicit provider
+        # publication gap for that fixture; an event recovered by the normal
+        # matcher remains matched and continues through odds ingestion. Missing
+        # or invalid probe evidence remains unmatched so the consumers fail
+        # closed when the provider observation is incomplete.
+        if not calendar_history:
+            probe_cache: Dict[Tuple[str, str], Dict[str, object]] = {}
+            for fixture in league_fixtures:
+                fixture_id = int(fixture["fixture_id"])
+                if event_candidates_by_fixture.get(fixture_id):
+                    continue
+                fixture_dt = fixture.get("starting_at")
+                if not isinstance(fixture_dt, datetime):
+                    continue
+                if fixture_dt.tzinfo is not None:
+                    fixture_dt = fixture_dt.astimezone(timezone.utc).replace(tzinfo=None)
+                probe_start = datetime.combine(fixture_dt.date(), datetime.min.time())
+                probe_end = probe_start + timedelta(days=1) - timedelta(seconds=1)
+                probe_from = probe_start.isoformat() + "Z"
+                probe_to = probe_end.isoformat() + "Z"
+                fixture_probe_events: Dict[int, Dict[str, object]] = {}
+                fixture_probe_aliases: Dict[str, Dict[str, object]] = {}
+                for odds_league in odds_leagues:
+                    probe_key = (odds_league, probe_from)
+                    probe = probe_cache.get(probe_key)
+                    if probe is None:
+                        probe_events = client.request(
+                            "events",
+                            params={
+                                "sport": sport,
+                                "league": odds_league,
+                                "from": probe_from,
+                                "to": probe_to,
+                            },
+                        )
+                        if not isinstance(probe_events, list):
+                            raise OddsApiError(
+                                f"Unexpected date-scoped events response for league {odds_league}"
+                            )
+                        probe = {
+                            "endpoint": "events",
+                            "response_status": "ok",
+                            "from": probe_from,
+                            "to": probe_to,
+                            "events_returned": len(probe_events),
+                            "event_ids": [
+                                int(event["id"])
+                                for event in probe_events
+                                if isinstance(event, dict)
+                                and event.get("id") is not None
+                                and str(event.get("id")).isdigit()
+                            ],
+                            "events": probe_events,
+                        }
+                        probe_cache[probe_key] = probe
+                    fixture_probe_aliases[odds_league] = {
+                        "events_returned": int(probe["events_returned"]),
+                        "event_ids": list(probe["event_ids"]),
+                    }
+                    for event in probe["events"]:
+                        if not isinstance(event, dict) or event.get("id") is None:
+                            continue
+                        event_id = int(event["id"])
+                        fixture_probe_events.setdefault(event_id, event)
+                        aliases_by_event_id.setdefault(event_id, set()).add(odds_league)
+                        if event_id not in events_by_id:
+                            events_by_id[event_id] = event
+                            result.raw_events.append(event)
+                        register_event(event)
+
+                probe_event_ids = set(fixture_probe_events)
+                matched_probe_event_ids = [
+                    int(candidate["event_id"])
+                    for candidate in event_candidates_by_fixture.get(fixture_id, [])
+                    if int(candidate["event_id"]) in probe_event_ids
+                ]
+                provider_event_probe_by_fixture[fixture_id] = {
+                    "endpoint": probe["endpoint"],
+                    "response_status": probe["response_status"],
+                    "from": probe["from"],
+                    "to": probe["to"],
+                    "events_returned": len(fixture_probe_events),
+                    "matched_event_ids": sorted(set(matched_probe_event_ids)),
+                    "aliases": fixture_probe_aliases,
+                }
+
+        result.events_returned = len(result.raw_events)
+
+        matched_event_ids = {
+            int(candidate["event_id"])
+            for candidates in event_candidates_by_fixture.values()
+            for candidate in candidates
+        }
+        for alias, stats in result.alias_stats.items():
+            stats["events_matched"] = len(
+                matched_event_ids
+                & {event_id for event_id, aliases in aliases_by_event_id.items() if alias in aliases}
+            )
 
         result.events_matched = len(event_to_fixture) + len(historical_backfill)
         if event_to_fixture:
             event_ids = list(event_to_fixture.keys())
             if per_league_limit > 0:
                 event_ids = event_ids[:per_league_limit]
+            for event_id in event_ids:
+                odds_response_by_event_id[event_id] = {
+                    "requested": True,
+                    "received": False,
+                    "valid": None,
+                }
             batches = [event_ids[i : i + 10] for i in range(0, len(event_ids), 10)]
 
             for batch in batches:
-                odds_batch = client.request(
-                    "odds/multi",
-                    params={
-                        "eventIds": ",".join(str(event_id) for event_id in batch),
-                        "bookmakers": ",".join(bookmakers),
-                    },
-                )
+                try:
+                    odds_batch = client.request(
+                        "odds/multi",
+                        params={
+                            "eventIds": ",".join(str(event_id) for event_id in batch),
+                            "bookmakers": ",".join(bookmakers),
+                        },
+                    )
+                    batch_observed_at = utc_now_iso()
+                except Exception:
+                    for event_id in batch:
+                        odds_response_by_event_id[event_id]["valid"] = False
+                    raise
                 if not isinstance(odds_batch, list):
+                    for event_id in batch:
+                        odds_response_by_event_id[event_id]["valid"] = False
                     continue
+                for event_id in batch:
+                    odds_response_by_event_id[event_id]["valid"] = True
                 for odds_event in odds_batch:
                     event_id = odds_event.get("id")
                     if event_id is None:
                         continue
+                    event_id = int(event_id)
                     fixture_id = event_to_fixture.get(int(event_id))
                     if not fixture_id:
                         continue
+                    if event_id in odds_response_by_event_id:
+                        odds_response_by_event_id[event_id]["received"] = True
                     bookmakers_payload = odds_event.get("bookmakers") or {}
-                    result.raw_odds_payloads[int(event_id)] = bookmakers_payload
+                    result.raw_odds_payloads[event_id] = bookmakers_payload
                     result.odds_records.append(
                         {
-                            "event_id": int(event_id),
+                            "event_id": event_id,
                             "fixture_id": int(fixture_id),
                             "bookmakers_payload": bookmakers_payload,
+                            "observed_at": batch_observed_at,
                         }
                     )
 
         if historical_backfill:
-            historical_client = OddsApiClient(base_url=HISTORICAL_ODDS_BASE_URL)
+            if historical_client is None:
+                historical_client = OddsApiClient(base_url=HISTORICAL_ODDS_BASE_URL)
             if per_league_limit > 0:
                 historical_backfill = historical_backfill[:per_league_limit]
             for event_id, fixture_id in historical_backfill:
-                historical_payload = historical_client.request(
-                    "historical/odds",
-                    params={
-                        "eventId": str(event_id),
-                        "bookmakers": ",".join(bookmakers),
-                    },
-                )
+                odds_response_by_event_id[event_id] = {
+                    "requested": True,
+                    "received": False,
+                    "valid": None,
+                }
+                try:
+                    historical_payload = historical_client.request(
+                        "historical/odds",
+                        params={
+                            "eventId": str(event_id),
+                            "bookmakers": ",".join(bookmakers),
+                        },
+                    )
+                    historical_observed_at = utc_now_iso()
+                except Exception:
+                    odds_response_by_event_id[event_id]["valid"] = False
+                    raise
                 if not isinstance(historical_payload, dict):
+                    odds_response_by_event_id[event_id]["valid"] = False
                     continue
+                odds_response_by_event_id[event_id]["valid"] = True
+                odds_response_by_event_id[event_id]["received"] = True
                 bookmakers_payload = historical_payload.get("bookmakers") or {}
-                if not bookmakers_payload:
-                    continue
-                result.raw_odds_payloads[int(event_id)] = bookmakers_payload
-                result.odds_records.append(
+                result.raw_odds_payloads[event_id] = bookmakers_payload
+                if bookmakers_payload:
+                    result.odds_records.append(
+                        {
+                            "event_id": event_id,
+                            "fixture_id": int(fixture_id),
+                            "bookmakers_payload": bookmakers_payload,
+                            "observed_at": historical_observed_at,
+                        }
+                    )
+
+        for fixture in league_fixtures:
+            fixture_id = int(fixture["fixture_id"])
+            candidates = event_candidates_by_fixture.get(fixture_id, [])
+            if not candidates:
+                provider_probe = provider_event_probe_by_fixture.get(fixture_id)
+                provider_feed_empty = bool(
+                    provider_probe
+                    and provider_probe.get("response_status") == "ok"
+                    and int(provider_probe.get("events_returned") or 0) == 0
+                )
+                provider_probe_valid = bool(
+                    provider_probe
+                    and provider_probe.get("endpoint") == "events"
+                    and provider_probe.get("response_status") == "ok"
+                    and isinstance(provider_probe.get("from"), str)
+                    and isinstance(provider_probe.get("to"), str)
+                    and isinstance(provider_probe.get("events_returned"), int)
+                    and int(provider_probe["events_returned"]) >= 0
+                )
+                coverage = {
+                    "fixture_id": fixture_id,
+                    "league_id": league_id,
+                    "odds_api_leagues": list(odds_leagues),
+                    "matching_status": "provider_gap" if provider_probe_valid else "unmatched",
+                    "event_id": None,
+                    "event": None,
+                    "candidate_event_ids": [],
+                    "odds_response_status": "not_applicable",
+                    "supported_moneyline_bookmakers": [],
+                    "moneyline_sides_by_bookmaker": {},
+                }
+                if provider_probe is not None:
+                    coverage["provider_event_feed_status"] = (
+                        "empty" if provider_feed_empty else "non_empty"
+                    )
+                    coverage["provider_event_probe"] = {
+                        key: value
+                        for key, value in provider_probe.items()
+                        if key != "matched_event_ids"
+                    }
+                    if provider_probe_valid:
+                        coverage["provider_gap_reason"] = (
+                            "no_events_for_fixture_date"
+                            if provider_feed_empty
+                            else "no_matching_event_for_fixture_date"
+                        )
+                result.moneyline_coverage.append(coverage)
+                continue
+
+            candidate_evidence: List[Dict[str, object]] = []
+            for candidate in candidates:
+                event_id = int(candidate["event_id"])
+                response = odds_response_by_event_id.get(event_id, {})
+                response_received = bool(response.get("received"))
+                response_valid = response.get("valid")
+                payload = result.raw_odds_payloads.get(event_id, {}) if response_received else {}
+                sides_by_bookmaker = inspect_upstream_moneyline(payload, {
+                    normalize_bookmaker_key(bookmaker) for bookmaker in bookmakers
+                })
+                candidate_evidence.append(
                     {
-                        "event_id": int(event_id),
-                        "fixture_id": int(fixture_id),
-                        "bookmakers_payload": bookmakers_payload,
+                        "event_id": event_id,
+                        "event": candidate,
+                        "odds_response_status": (
+                            "received"
+                            if response_received
+                            else "invalid"
+                            if response_valid is False
+                            else "empty"
+                            if response_valid is True
+                            else "missing"
+                            if response.get("requested")
+                            else "not_requested"
+                        ),
+                        "supported_moneyline_bookmakers": sorted(sides_by_bookmaker),
+                        "moneyline_sides_by_bookmaker": sides_by_bookmaker,
                     }
                 )
+
+            selected = max(
+                candidate_evidence,
+                key=lambda item: (
+                    len(item["supported_moneyline_bookmakers"]),
+                    item["odds_response_status"] == "received",
+                    int(item["event_id"]),
+                ),
+            )
+            selected_event = dict(selected["event"])
+            result.moneyline_coverage.append(
+                {
+                    "fixture_id": fixture_id,
+                    "league_id": league_id,
+                    "odds_api_league": sorted(
+                        aliases_by_event_id.get(int(selected["event_id"]), set())
+                    )[0] if aliases_by_event_id.get(int(selected["event_id"])) else None,
+                    "odds_api_leagues": list(odds_leagues),
+                    "matching_status": "matched",
+                    "event_id": int(selected["event_id"]),
+                    "event": selected_event,
+                    "candidate_event_ids": [int(item["event_id"]) for item in candidate_evidence],
+                    "odds_response_status": selected["odds_response_status"],
+                    "supported_moneyline_bookmakers": selected["supported_moneyline_bookmakers"],
+                    "moneyline_sides_by_bookmaker": selected["moneyline_sides_by_bookmaker"],
+                }
+            )
+        result.fixtures_with_odds_payload = len(
+            {int(record["fixture_id"]) for record in result.odds_records}
+        )
     except Exception as exc:
         result.error = exc
     finally:
         stats_clients = [client]
-        if historical_client is not None:
+        if historical_client is not None and historical_client is not client:
             stats_clients.append(historical_client)
         result.fetch_duration_seconds = round(time.time() - started, 2)
         result.api_calls_made = sum(stats.stats.total_calls for stats in stats_clients)
@@ -1001,10 +1743,16 @@ def score_name_match(event_name: str, aliases: Iterable[str]) -> float:
             # prefix/suffix as a strong match; kickoff and the opposite team
             # are still checked by match_event_to_fixture, preventing broad
             # names from matching unrelated fixtures.
-            if len(alias) >= 4 and (event_norm.startswith(alias) or event_norm.endswith(alias)):
-                best = max(best, 0.9)
-            elif len(event_norm) >= 4 and (alias.startswith(event_norm) or alias.endswith(event_norm)):
-                best = max(best, 0.9)
+            if (
+                len(alias) >= PREFIX_SUFFIX_MINIMUM_LENGTH
+                and (event_norm.startswith(alias) or event_norm.endswith(alias))
+            ):
+                best = max(best, PREFIX_SUFFIX_SCORE)
+            elif (
+                len(event_norm) >= PREFIX_SUFFIX_MINIMUM_LENGTH
+                and (alias.startswith(event_norm) or alias.endswith(event_norm))
+            ):
+                best = max(best, PREFIX_SUFFIX_SCORE)
             score = difflib.SequenceMatcher(None, event_norm, alias).ratio()
             if score > best:
                 best = score
@@ -1026,21 +1774,21 @@ def kickoff_match_rank(
     if event_dt is None or fixture_dt is None:
         return 0, 0.0
     delta_hours = abs((fixture_dt - event_dt).total_seconds()) / 3600.0
-    if delta_hours <= 3:
+    if delta_hours <= NEAR_KICKOFF_HOURS:
         return 0, delta_hours
     # SportMonks sometimes leaves upcoming kickoffs at 00:00:00 until a later refresh.
     # When both team names are effectively exact, allow a wider window so those fixtures
     # still ingest odds instead of being dropped on date mismatch alone.
     if (
         fixture_has_placeholder_kickoff(fixture_dt)
-        and home_score >= 0.95
-        and away_score >= 0.95
-        and delta_hours <= 36
+        and home_score >= EXACT_TEAM_SCORE
+        and away_score >= EXACT_TEAM_SCORE
+        and delta_hours <= PLACEHOLDER_KICKOFF_DRIFT_HOURS
     ):
         return 1, delta_hours
     if (
-        home_score >= 0.95
-        and away_score >= 0.95
+        home_score >= EXACT_TEAM_SCORE
+        and away_score >= EXACT_TEAM_SCORE
         and delta_hours <= EXACT_NAME_KICKOFF_DRIFT_HOURS
     ):
         return 2, delta_hours
@@ -1096,11 +1844,11 @@ def match_event_to_fixture(event: Dict[str, object], fixtures: List[Dict[str, ob
 
     if not best:
         return None
-    if best_min < 0.8:
+    if best_min < MINIMUM_TEAM_SCORE:
         return None
-    if best_score >= 1.85:
+    if best_score >= EXACT_COMBINED_SCORE:
         return best
-    if best_score >= 1.7 and (best_score - second_best) >= 0.1:
+    if best_score >= DISAMBIGUATED_COMBINED_SCORE and (best_score - second_best) >= MINIMUM_SCORE_MARGIN:
         return best
     return None
 
@@ -1332,6 +2080,28 @@ def resolve_player_id(
             if len(unique) == 1:
                 return next(iter(unique))
             continue
+    # Some providers publish a player's established mononym even when the
+    # source database only stores their full legal name (for example,
+    # ``Evanilson`` vs ``Francisco Evanilson de Lima Barbosa``). Resolve that
+    # form only when the token identifies exactly one player across the two
+    # fixture squads; common or duplicated tokens must continue to fail closed.
+    if len(raw_tokens) == 1 and len(raw_tokens[0]) >= 4:
+        mononym = raw_tokens[0]
+        mononym_matches = {
+            int(candidate["player_id"])
+            for candidate in fuzzy_candidates or []
+            if candidate.get("player_id") is not None
+            and (
+                not team_id_set
+                or (
+                    candidate.get("team_id") is not None
+                    and int(candidate["team_id"]) in team_id_set
+                )
+            )
+            and mononym in normalize_name_tokens(str(candidate.get("name") or ""))
+        }
+        if len(mononym_matches) == 1:
+            return next(iter(mononym_matches))
     if fuzzy_candidates and not saw_candidates:
         fuzzy_match = fuzzy_match_player(raw_name, fuzzy_candidates)
         if fuzzy_match:
@@ -1340,14 +2110,26 @@ def resolve_player_id(
     return None
 
 
-def upsert_outcomes(session, rows: List[Dict]) -> None:
+def upsert_outcomes(session, rows: List[Dict], preserve_existing: bool = False) -> None:
     if not rows:
         return
     rows = dedupe_outcome_rows(rows)
     if not rows:
         return
-    sql = text(
+    conflict_sql = (
+        "do nothing"
+        if preserve_existing
+        else """
+        do update set
+          participant_type = coalesce(excluded.participant_type, odds_outcomes.participant_type),
+          participant_id = excluded.participant_id,
+          price_decimal = excluded.price_decimal,
+          price_american = excluded.price_american,
+          last_updated_at = excluded.last_updated_at
         """
+    )
+    sql = text(
+        f"""
         insert into odds_outcomes (
           fixture_id, bookmaker_id, market_key, selection_key,
           participant_type, participant_id, line,
@@ -1358,15 +2140,228 @@ def upsert_outcomes(session, rows: List[Dict]) -> None:
           :price_decimal, :price_american, :last_updated_at
         )
         on conflict(fixture_id, bookmaker_id, market_key, selection_key, line)
-        do update set
-          participant_type = coalesce(excluded.participant_type, odds_outcomes.participant_type),
-          participant_id = excluded.participant_id,
-          price_decimal = excluded.price_decimal,
-          price_american = excluded.price_american,
-          last_updated_at = excluded.last_updated_at
+        {conflict_sql}
         """
     )
     session.execute(sql, rows)
+
+
+def _stage_json_row(row: Dict[str, object]) -> Dict[str, object]:
+    payload = dict(row)
+    updated_at = payload.get("last_updated_at")
+    if isinstance(updated_at, datetime):
+        payload["last_updated_at"] = updated_at.isoformat()
+    return payload
+
+
+def _stage_db_row(row: Dict[str, object]) -> Dict[str, object]:
+    payload = dict(row)
+    updated_at = payload.get("last_updated_at")
+    if isinstance(updated_at, str):
+        payload["last_updated_at"] = parse_timestamp(updated_at)
+    return payload
+
+
+class OddsStageWriter:
+    """Write a complete, atomic, line-delimited odds mutation bundle."""
+
+    def __init__(self, path: Path, *, priority: Optional[str], calendar_history: bool) -> None:
+        self.path = path
+        self.temp_path = path.with_name(f".{path.name}.tmp")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.temp_path.unlink(missing_ok=True)
+        opener = gzip.open if str(path).endswith(".gz") else open
+        self.handle = opener(self.temp_path, "wt", encoding="utf-8")
+        self.operation_count = 0
+        self.row_count = 0
+        self.handle.write(json.dumps({
+            "type": "header",
+            "schema_version": ODDS_STAGE_SCHEMA_VERSION,
+            "generated_at": utc_now_iso(),
+            "priority": priority,
+            "calendar_history": calendar_history,
+        }, separators=(",", ":")) + "\n")
+
+    def write_operation(
+        self,
+        *,
+        fixture_id: int,
+        bookmaker_id: int,
+        market_keys: Iterable[str],
+        rows: List[Dict[str, object]],
+    ) -> None:
+        serialized_rows = [_stage_json_row(row) for row in rows]
+        self.handle.write(json.dumps({
+            "type": "operation",
+            "fixture_id": int(fixture_id),
+            "bookmaker_id": int(bookmaker_id),
+            "market_keys": sorted({str(key) for key in market_keys if key}),
+            "rows": serialized_rows,
+        }, separators=(",", ":")) + "\n")
+        self.operation_count += 1
+        self.row_count += len(serialized_rows)
+
+    def complete(self) -> None:
+        self.handle.write(json.dumps({
+            "type": "trailer",
+            "complete": True,
+            "operation_count": self.operation_count,
+            "row_count": self.row_count,
+        }, separators=(",", ":")) + "\n")
+        self.handle.flush()
+        self.handle.close()
+        with self.temp_path.open("rb") as completed_stage:
+            os.fsync(completed_stage.fileno())
+        os.replace(self.temp_path, self.path)
+        digest = hashlib.sha256()
+        with self.path.open("rb") as stage_file:
+            for chunk in iter(lambda: stage_file.read(1024 * 1024), b""):
+                digest.update(chunk)
+        checksum_path = self.path.with_name(f"{self.path.name}.sha256")
+        checksum_temp = checksum_path.with_name(f".{checksum_path.name}.tmp")
+        checksum_temp.write_text(f"{digest.hexdigest()}  {self.path.name}\n", encoding="utf-8")
+        os.replace(checksum_temp, checksum_path)
+
+    def abort(self) -> None:
+        if not self.handle.closed:
+            self.handle.close()
+        self.temp_path.unlink(missing_ok=True)
+
+
+def _parse_stage_generated_at(value: object) -> datetime:
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _verify_stage_checksum(path: Path) -> None:
+    checksum_path = path.with_name(f"{path.name}.sha256")
+    if not checksum_path.is_file():
+        raise ValueError(f"odds stage checksum is missing: {checksum_path}")
+    expected = checksum_path.read_text(encoding="utf-8").strip().split()[0]
+    if len(expected) != 64:
+        raise ValueError("odds stage checksum is invalid")
+    digest = hashlib.sha256()
+    with path.open("rb") as stage_file:
+        for chunk in iter(lambda: stage_file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        raise ValueError("odds stage checksum does not match")
+
+
+def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
+    """Apply one complete staged bundle in a single SQLite transaction."""
+    if not path.is_file():
+        raise SystemExit(f"Odds stage does not exist: {path}")
+    try:
+        _verify_stage_checksum(path)
+    except ValueError as exc:
+        raise SystemExit(f"Refusing odds stage apply: {exc}") from exc
+    opener = gzip.open if str(path).endswith(".gz") else open
+    engine = get_engine()
+    session = get_session(engine)
+    Base.metadata.create_all(engine)
+    header: Optional[Dict[str, object]] = None
+    trailer: Optional[Dict[str, object]] = None
+    operation_count = 0
+    row_count = 0
+    staged_row_count = 0
+    skipped_out_of_scope = 0
+    fixture_scope_cache: Dict[int, bool] = {}
+    now_utc = datetime.now(timezone.utc)
+    try:
+        with opener(path, "rt", encoding="utf-8") as handle:
+            for line_number, raw_line in enumerate(handle, start=1):
+                if not raw_line.strip():
+                    continue
+                record = json.loads(raw_line)
+                record_type = record.get("type")
+                if record_type == "header":
+                    if line_number != 1 or header is not None:
+                        raise ValueError("stage header must be the first and only header")
+                    if record.get("schema_version") != ODDS_STAGE_SCHEMA_VERSION:
+                        raise ValueError("unsupported odds stage schema version")
+                    generated_at = _parse_stage_generated_at(record.get("generated_at"))
+                    age_minutes = (now_utc - generated_at).total_seconds() / 60
+                    if age_minutes < -5 or age_minutes > max_age_minutes:
+                        raise ValueError(
+                            f"odds stage age {age_minutes:.1f}m is outside allowed range"
+                        )
+                    header = record
+                    continue
+                if record_type == "trailer":
+                    if header is None or trailer is not None:
+                        raise ValueError("stage has an invalid trailer")
+                    trailer = record
+                    continue
+                if record_type != "operation" or header is None or trailer is not None:
+                    raise ValueError(f"invalid odds stage record at line {line_number}")
+                fixture_id = int(record["fixture_id"])
+                bookmaker_id = int(record["bookmaker_id"])
+                market_keys = [str(key) for key in record.get("market_keys") or [] if key]
+                rows = [_stage_db_row(row) for row in record.get("rows") or []]
+                staged_row_count += len(rows)
+                if fixture_id <= 0 or bookmaker_id <= 0 or not market_keys:
+                    raise ValueError(f"invalid odds stage operation at line {line_number}")
+                if any(int(row.get("fixture_id") or 0) != fixture_id for row in rows):
+                    raise ValueError(f"mixed fixture ids in stage operation at line {line_number}")
+                if any(int(row.get("bookmaker_id") or 0) != bookmaker_id for row in rows):
+                    raise ValueError(f"mixed bookmaker ids in stage operation at line {line_number}")
+                if any(str(row.get("market_key") or "") not in market_keys for row in rows):
+                    raise ValueError(f"undeclared market key in stage operation at line {line_number}")
+
+                if header.get("priority") == "p3":
+                    owned = fixture_scope_cache.get(fixture_id)
+                    if owned is None:
+                        starting_at = session.execute(
+                            text("select starting_at from fixtures where id = :fixture_id"),
+                            {"fixture_id": fixture_id},
+                        ).scalar_one_or_none()
+                        if isinstance(starting_at, str):
+                            starting_at = parse_timestamp(starting_at)
+                        if isinstance(starting_at, datetime) and starting_at.tzinfo is not None:
+                            starting_at = starting_at.astimezone(timezone.utc).replace(tzinfo=None)
+                        owned = fixture_priority_bucket(
+                            starting_at if isinstance(starting_at, datetime) else None,
+                            now_utc.replace(tzinfo=None),
+                        ) == "p3"
+                        fixture_scope_cache[fixture_id] = owned
+                    if not owned:
+                        skipped_out_of_scope += 1
+                        continue
+
+                preserve_existing = bool(header.get("calendar_history"))
+                if not preserve_existing:
+                    delete_fixture_market_rows(
+                        session,
+                        fixture_id,
+                        bookmaker_id,
+                        market_keys,
+                    )
+                if rows:
+                    upsert_outcomes(session, rows, preserve_existing=preserve_existing)
+                operation_count += 1
+                row_count += len(rows)
+
+        if header is None or trailer is None or trailer.get("complete") is not True:
+            raise ValueError("odds stage is incomplete")
+        if int(trailer.get("operation_count", -1)) != operation_count + skipped_out_of_scope:
+            raise ValueError("odds stage operation count does not match trailer")
+        expected_rows = int(trailer.get("row_count", -1))
+        if expected_rows != staged_row_count:
+            raise ValueError("odds stage row count does not match trailer")
+        session.commit()
+    except Exception as exc:
+        session.rollback()
+        raise SystemExit(f"Refusing odds stage apply: {exc}") from exc
+    finally:
+        session.close()
+    return {
+        "operations_applied": operation_count,
+        "rows_applied": row_count,
+        "operations_skipped_out_of_scope": skipped_out_of_scope,
+    }
 
 
 def normalize_outcome_line(value: object) -> Optional[float]:
@@ -1453,11 +2448,12 @@ def delete_invalid_goals_over_under(
     league_ids: Iterable[int],
     days_back: int,
     days_forward: int,
+    calendar_history: bool = False,
 ) -> int:
     league_list = [int(value) for value in league_ids if value]
     if not league_list:
         return 0
-    start_dt, end_dt = fixture_window_bounds(days_back, days_forward)
+    start_dt, end_dt = fixture_window_bounds(days_back, days_forward, calendar_history)
     start_dt_sql = sqlite_utc_timestamp(start_dt)
     end_dt_sql = sqlite_utc_timestamp(end_dt)
     stmt = (
@@ -1810,6 +2806,42 @@ def parse_double_chance_rows(
     home_aliases = fixture.get("home_alias") or []
     away_aliases = fixture.get("away_alias") or []
     for odd in odds_list or []:
+        compact_prices: Dict[str, Optional[float]] = {
+            "home_or_draw": None,
+            "away_or_draw": None,
+            "home_or_away": None,
+        }
+        for raw_key, raw_value in odd.items():
+            compact_key = re.sub(r"[^a-z0-9]+", "", str(raw_key).strip().lower())
+            selection = {
+                "1x": "home_or_draw",
+                "x1": "home_or_draw",
+                "x2": "away_or_draw",
+                "2x": "away_or_draw",
+                "12": "home_or_away",
+                "21": "home_or_away",
+            }.get(compact_key)
+            if selection:
+                compact_prices[selection] = parse_float(raw_value)
+        if any(price is not None for price in compact_prices.values()):
+            for selection, price in compact_prices.items():
+                if price is None:
+                    continue
+                rows.append(
+                    {
+                        "fixture_id": fixture_id,
+                        "bookmaker_id": bookmaker_id,
+                        "market_key": "double_chance",
+                        "selection_key": selection,
+                        "participant_type": None,
+                        "participant_id": None,
+                        "line": None,
+                        "price_decimal": price,
+                        "price_american": decimal_to_american(price),
+                        "last_updated_at": updated_at,
+                    }
+                )
+            continue
         label = normalize_team_name(str(odd.get("label") or ""))
         price = None
         for key in ("under", "over", "price", "odd"):
@@ -1827,7 +2859,7 @@ def parse_double_chance_rows(
         elif has_draw and has_home:
             selection = "home_or_draw"
         elif has_draw and has_away:
-            selection = "draw_or_away"
+            selection = "away_or_draw"
         if not selection:
             continue
         rows.append(
@@ -1892,6 +2924,108 @@ def parse_draw_no_bet_rows(
     return rows
 
 
+def team_total_duplicate_signatures(
+    markets: Iterable[Dict[str, object]],
+) -> Set[Tuple[str, float, float, float]]:
+    """Identify team-total rows duplicated inside a generic totals snapshot.
+
+    Some provider/bookmaker payloads concatenate Team Total Home/Away rows into
+    the generic ``Totals`` array. The same rows are also present in the explicit
+    team-total market with the same snapshot timestamp. Publishing both makes a
+    team goal price look like a match goal price. Only exact four-field matches
+    are eligible for removal so legitimate match totals fail open when there is
+    no independent, same-snapshot team-total proof.
+    """
+
+    signatures: Set[Tuple[str, float, float, float]] = set()
+    for market in markets or []:
+        market_key = resolve_market_key(str(market.get("name") or ""))
+        if market_key not in {"team_total_goals_home", "team_total_goals_away"}:
+            continue
+        updated_at = str(market.get("updatedAt") or "").strip()
+        if not updated_at:
+            continue
+        for odd in market.get("odds") or []:
+            line = parse_float(odd.get("hdp"))
+            over = parse_float(odd.get("over"))
+            under = parse_float(odd.get("under"))
+            if line is None or over is None or under is None:
+                continue
+            signatures.add((updated_at, line, over, under))
+    return signatures
+
+
+def drop_non_monotonic_price_series(
+    rows: Iterable[Dict[str, object]],
+) -> List[Dict[str, object]]:
+    """Fail closed when one bookmaker publishes an impossible price ladder.
+
+    For an over selection, increasing the required line cannot make the price
+    shorter; for an under selection, it cannot make the price longer. A fresh
+    provider snapshot can still violate that invariant, so freshness alone is
+    insufficient evidence. Drop the complete affected selection because the
+    conflicting pair does not identify which individual quote is wrong.
+    """
+
+    materialized = list(rows)
+    grouped: Dict[Tuple[object, ...], List[Tuple[float, float]]] = {}
+    for row in materialized:
+        line = parse_float(row.get("line"))
+        price = parse_float(row.get("price_decimal"))
+        selection = str(row.get("selection_key") or "")
+        if line is None or price is None:
+            continue
+        if selection == "over" or selection.endswith("_over"):
+            side = "over"
+        elif selection == "under" or selection.endswith("_under"):
+            side = "under"
+        else:
+            continue
+        key = (
+            row.get("fixture_id"),
+            row.get("bookmaker_id"),
+            row.get("market_key"),
+            selection,
+            row.get("participant_type"),
+            row.get("participant_id"),
+            side,
+        )
+        grouped.setdefault(key, []).append((line, price))
+
+    invalid: Set[Tuple[object, ...]] = set()
+    for key, ladder in grouped.items():
+        ordered = sorted(ladder)
+        side = str(key[-1])
+        for (_, prior_price), (_, next_price) in zip(ordered, ordered[1:]):
+            if (side == "over" and next_price < prior_price) or (
+                side == "under" and next_price > prior_price
+            ):
+                invalid.add(key)
+                break
+
+    if not invalid:
+        return materialized
+
+    filtered: List[Dict[str, object]] = []
+    for row in materialized:
+        selection = str(row.get("selection_key") or "")
+        side = "over" if selection == "over" or selection.endswith("_over") else (
+            "under" if selection == "under" or selection.endswith("_under") else ""
+        )
+        key = (
+            row.get("fixture_id"),
+            row.get("bookmaker_id"),
+            row.get("market_key"),
+            selection,
+            row.get("participant_type"),
+            row.get("participant_id"),
+            side,
+        )
+        if key not in invalid:
+            filtered.append(row)
+    return filtered
+
+
 def parse_markets_for_fixture_extended(
     fixture: Dict[str, object],
     markets: List[Dict[str, object]],
@@ -1908,6 +3042,7 @@ def parse_markets_for_fixture_extended(
     fixture_id = int(fixture["fixture_id"])
     home_team_id = fixture.get("home_team_id")
     away_team_id = fixture.get("away_team_id")
+    duplicated_team_totals = team_total_duplicate_signatures(markets)
 
     def merge_rows(new_rows: List[Dict[str, object]], priority: int) -> None:
         for row in new_rows:
@@ -1958,6 +3093,18 @@ def parse_markets_for_fixture_extended(
 
         updated_at = parse_timestamp(market.get("updatedAt"))
         odds_list = market.get("odds") or []
+        if normalized_key == "goals_over_under" and market_source_key in {"totals", "goals_over_under"}:
+            raw_updated_at = str(market.get("updatedAt") or "").strip()
+            odds_list = [
+                odd
+                for odd in odds_list
+                if (
+                    raw_updated_at,
+                    parse_float(odd.get("hdp")),
+                    parse_float(odd.get("over")),
+                    parse_float(odd.get("under")),
+                ) not in duplicated_team_totals
+            ]
         priority = 0
         if normalized_key in {"goals_over_under", "goals_over_under_first_half"}:
             if "alternative_goal_line" in market_source_key or "alternate_goal_line" in market_source_key:
@@ -2013,7 +3160,12 @@ def parse_markets_for_fixture_extended(
             )
             continue
 
-        if normalized_key in {"goals_over_under", "match_shots", "match_shots_on_target"}:
+        if normalized_key in {
+            "goals_over_under",
+            "goals_over_under_first_half",
+            "match_shots",
+            "match_shots_on_target",
+        }:
             merge_rows(
                 market_over_under_rows(
                     fixture_id,
@@ -2066,7 +3218,7 @@ def parse_markets_for_fixture_extended(
             )
             continue
 
-    return list(row_map.values())
+    return drop_non_monotonic_price_series(row_map.values())
 
 
 def parse_player_market_rows(
@@ -2085,12 +3237,42 @@ def parse_player_market_rows(
     player_map = load_fixture_player_map(session, fixture_id)
     team_player_map = load_team_player_map(session, [home_team_id, away_team_id])
     fuzzy_candidates = build_fuzzy_candidates(session, [home_team_id, away_team_id])
+    ambiguous_short_names = ambiguous_shortened_player_names(odds_list)
+    ambiguous_numbered_names = ambiguous_numbered_player_names(odds_list)
 
     rows: List[Dict[str, object]] = []
     for odd in odds_list or []:
         label = odd.get("label") or odd.get("name") or ""
+        label_name_tokens = tuple(
+            normalize_name_tokens(extract_player_name(str(label)))
+        )
+        if (
+            is_ambiguous_provider_player_label(str(label))
+            and label_name_tokens in ambiguous_numbered_names
+        ):
+            unmatched_details.append(
+                {
+                    "fixture_id": fixture_id,
+                    "market_key": market_key,
+                    "selection_key": normalize_slug(extract_player_name(str(label))),
+                    "raw_name": str(label),
+                    "reason": "ambiguous_provider_player_label",
+                }
+            )
+            continue
         player_name = extract_player_name(str(label))
         if not player_name:
+            continue
+        if tuple(normalize_name_tokens(player_name)) in ambiguous_short_names:
+            unmatched_details.append(
+                {
+                    "fixture_id": fixture_id,
+                    "market_key": market_key,
+                    "selection_key": normalize_slug(player_name),
+                    "raw_name": str(label),
+                    "reason": "ambiguous_shortened_player_label",
+                }
+            )
             continue
         line = parse_float(odd.get("hdp"))
         price, side_key = extract_player_market_price(market_key, bookmaker_id, odd)
@@ -2142,8 +3324,43 @@ def parse_player_market_rows(
     return rows
 
 
+def refresh_settled_history_fixtures(
+    session,
+    league_ids: List[int],
+    window_start: datetime,
+    window_end: datetime,
+) -> int:
+    """Hydrate the exact UTC calendar-history fixture scope before odds fetch."""
+    client = SportMonksClient()
+    service = SyncService(client, session)
+    service.ensure_schema()
+    history_end_date = (window_end - timedelta(microseconds=1)).date()
+    return service.sync_fixtures_between(
+        window_start.date(),
+        history_end_date,
+        league_ids=league_ids,
+        includes=["participants", "scores", "state"],
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--stage-out",
+        default="",
+        help="Write a complete odds mutation bundle without changing SQLite.",
+    )
+    parser.add_argument(
+        "--apply-stage",
+        default="",
+        help="Apply a previously completed odds mutation bundle and exit.",
+    )
+    parser.add_argument(
+        "--stage-max-age-minutes",
+        type=int,
+        default=480,
+        help="Reject an apply-stage bundle older than this many minutes.",
+    )
     parser.add_argument("--leagues", default="8,384", help="Comma-separated league IDs")
     parser.add_argument(
         "--include-excluded",
@@ -2164,14 +3381,19 @@ def main() -> None:
     parser.add_argument("--sport", default="football")
     parser.add_argument(
         "--priority",
-        choices=["p1", "p2", "p3"],
+        choices=["p1", "p2", "p3", "settled-history"],
         default=None,
-        help="Optional kickoff tier filter: p1<=2h, p2=2-24h, p3=24h-14d.",
+        help="Optional scope: p1<=2h, p2=2-24h, p3=24h-14d, or settled-history for the previous calendar days.",
     )
     parser.add_argument(
         "--refresh-upcoming",
         action="store_true",
         help="Refresh upcoming fixtures from SportMonks before fetching odds.",
+    )
+    parser.add_argument(
+        "--refresh-history",
+        action="store_true",
+        help="Refresh the exact settled-history calendar window from SportMonks before fetching historical odds.",
     )
     parser.add_argument(
         "--refresh-squads",
@@ -2213,6 +3435,11 @@ def main() -> None:
         help="Write sync report JSON",
     )
     parser.add_argument(
+        "--verification-out",
+        default="",
+        help="Atomically write exact normalized quote observations from successful provider responses",
+    )
+    parser.add_argument(
         "--debug-events-out",
         default="",
         help="Write raw events JSON",
@@ -2229,6 +3456,23 @@ def main() -> None:
     )
     parser.set_defaults(refresh_squads_missing=True, refresh_sidelined_window=True)
     args = parser.parse_args()
+    if args.stage_out and args.apply_stage:
+        raise SystemExit("--stage-out and --apply-stage are mutually exclusive")
+    if args.apply_stage:
+        if args.stage_max_age_minutes <= 0:
+            raise SystemExit("--stage-max-age-minutes must be positive")
+        result = apply_odds_stage(Path(args.apply_stage), args.stage_max_age_minutes)
+        print(json.dumps(result, sort_keys=True))
+        return
+    calendar_history = args.priority == "settled-history"
+    window_start, window_end = fixture_window_bounds(
+        args.days_back,
+        args.days_forward,
+        calendar_history,
+    )
+    window_kind = "settled_history_calendar" if calendar_history else "rolling"
+    window_start_iso = window_start.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+    window_end_iso = window_end.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
 
     raw_leagues = args.leagues.replace('"', "").replace("'", "")
     league_ids = [int(x) for x in raw_leagues.split(",") if x.strip()]
@@ -2251,14 +3495,13 @@ def main() -> None:
         raise SystemExit("No valid bookmakers provided")
     requested_bookmaker_keys = {normalize_bookmaker_key(b) for b in bookmakers}
 
-    engine = get_engine()
-    session = get_session(engine)
-    Base.metadata.create_all(engine)
-
     refresh_upcoming = bool(args.refresh_upcoming)
+    refresh_history = bool(args.refresh_history)
     refresh_squads = bool(args.refresh_squads)
     refresh_squads_missing = bool(args.refresh_squads_missing)
     refresh_sidelined_window = bool(args.refresh_sidelined_window)
+    if refresh_history and not calendar_history:
+        raise SystemExit("--refresh-history requires --priority settled-history")
     if args.priority:
         if refresh_upcoming or refresh_squads or refresh_squads_missing or refresh_sidelined_window:
             log.info("Priority mode %s active: skipping SportMonks refresh steps.", args.priority)
@@ -2266,15 +3509,40 @@ def main() -> None:
         refresh_squads = False
         refresh_squads_missing = False
         refresh_sidelined_window = False
+    if args.stage_out and (
+        refresh_history
+        or refresh_upcoming
+        or refresh_squads
+        or refresh_squads_missing
+        or refresh_sidelined_window
+    ):
+        raise SystemExit("--stage-out cannot run fixture, squad, or sidelined refresh writes")
+
+    engine = get_engine()
+    session = get_session(engine)
+    if not args.stage_out:
+        Base.metadata.create_all(engine)
 
     svc: Optional[SyncService] = None
-    if refresh_upcoming or refresh_squads or refresh_squads_missing or refresh_sidelined_window:
+    if refresh_history or refresh_upcoming or refresh_squads or refresh_squads_missing or refresh_sidelined_window:
         if not os.environ.get("SPORTMONKS_API_TOKEN"):
+            if refresh_history:
+                raise SystemExit(
+                    "--refresh-history requires SPORTMONKS_API_TOKEN so the settled-history fixture scope cannot be stale"
+                )
             log.warning("SPORTMONKS_API_TOKEN missing; skipping SportMonks refresh steps.")
         else:
             client_sm = SportMonksClient()
             svc = SyncService(client_sm, session)
             svc.ensure_schema()
+            if refresh_history:
+                history_end_date = (window_end - timedelta(microseconds=1)).date()
+                log.info(
+                    "Refreshing settled-history fixtures from SportMonks: %s through %s",
+                    window_start.date(),
+                    history_end_date,
+                )
+                refresh_settled_history_fixtures(session, league_ids, window_start, window_end)
             if refresh_upcoming:
                 log.info("Refreshing upcoming fixtures for odds window (%s days)", args.days_forward)
                 # The fixture-core refresh job owns a bounded history window;
@@ -2282,24 +3550,52 @@ def main() -> None:
                 svc.sync_upcoming_window(league_ids, days_forward=args.days_forward,
                                          days_back=args.days_back if args.refresh_only else 0)
 
-    fixtures = load_fixtures(session, league_ids, args.days_back, args.days_forward)
+    fixtures = load_fixtures(
+        session,
+        league_ids,
+        args.days_back,
+        args.days_forward,
+        calendar_history,
+    )
     if args.priority:
         before = len(fixtures)
         fixtures = filter_fixtures_by_priority(fixtures, args.priority)
         log.info("Priority filter=%s fixtures_in_scope=%s/%s", args.priority, len(fixtures), before)
     if not fixtures:
         log.info("No fixtures found for odds window")
+        if args.stage_out:
+            writer = OddsStageWriter(
+                Path(args.stage_out),
+                priority=args.priority,
+                calendar_history=calendar_history,
+            )
+            writer.complete()
         if args.report_out:
             report = {
+                "generated_at": utc_now_iso(),
                 "league_ids": league_ids,
                 "priority": args.priority,
+                "window_kind": window_kind,
+                "window_start": window_start_iso,
+                "window_end": window_end_iso,
                 "refresh_only": args.refresh_only,
                 "fixtures_in_scope": 0,
                 "events_matched": 0,
                 "outcomes_written": 0,
+                "moneyline_coverage": [],
                 "errors": [],
             }
             Path(args.report_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        if args.priority in {"p1", "p2", "p3"} and os.getenv("ODDS_PROVIDER_METRICS_DIR") and not args.refresh_only:
+            run_id = f"{args.priority}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
+            try:
+                write_run_metric(
+                    Path(os.environ["ODDS_PROVIDER_METRICS_DIR"]),
+                    summarize_fetch(run_id=run_id, tier=args.priority, fixtures_in_scope=0,
+                                    coverage=[], observations=[], api_calls=0, errors=[]),
+                )
+            except (OSError, ValueError) as exc:
+                log.error("Provider run metrics unavailable: %s", exc)
         return
 
     teams_in_window = {
@@ -2341,8 +3637,12 @@ def main() -> None:
         log.info("Refresh-only mode complete; skipping odds fetch/write stage.")
         if args.report_out:
             report = {
+                "generated_at": utc_now_iso(),
                 "league_ids": league_ids,
                 "priority": args.priority,
+                "window_kind": window_kind,
+                "window_start": window_start_iso,
+                "window_end": window_end_iso,
                 "refresh_only": True,
                 "fixtures_in_scope": len(fixtures),
                 "teams_in_window": len(teams_in_window),
@@ -2351,6 +3651,7 @@ def main() -> None:
                 "teams_sidelined_refreshed": len(sidelined_refreshed_team_ids),
                 "events_matched": 0,
                 "outcomes_written": 0,
+                "moneyline_coverage": [],
                 "errors": [],
             }
             Path(args.report_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -2365,23 +3666,40 @@ def main() -> None:
     bookmaker_names_seen: set[str] = set()
     bookmaker_names_saved: set[str] = set()
     bookmaker_names_unknown: set[str] = set()
-    league_stats: Dict[int, Dict[str, int]] = {}
+    league_stats: Dict[int, Dict[str, object]] = {}
+    moneyline_coverage: List[Dict[str, object]] = []
     fetch_errors: List[str] = []
+    fetch_warnings: List[str] = []
+    coverage_gaps: List[Dict[str, object]] = []
+    market_parse_gap_by_book: Dict[Tuple[str, str], Dict[str, object]] = {}
+    verified_quotes: List[Dict[str, object]] = []
+    stage_writer = (
+        OddsStageWriter(
+            Path(args.stage_out),
+            priority=args.priority,
+            calendar_history=calendar_history,
+        )
+        if args.stage_out
+        else None
+    )
 
     fixtures_by_id: Dict[int, Dict[str, object]] = {int(fixture["fixture_id"]): fixture for fixture in fixtures}
-    leagues_with_fixtures: List[Tuple[int, str, List[Dict[str, object]]]] = []
+    leagues_with_fixtures: List[Tuple[int, List[str], List[Dict[str, object]]]] = []
     for league_id in league_ids:
-        odds_league = league_map.get(league_id)
-        if not odds_league:
+        odds_leagues = league_map.get(league_id)
+        if not odds_leagues:
             log.warning("No Odds-API league mapping for league_id=%s (skipping)", league_id)
             continue
         league_fixtures = [fixture for fixture in fixtures if fixture["league_id"] == league_id]
         if not league_fixtures:
             continue
-        leagues_with_fixtures.append((league_id, odds_league, league_fixtures))
+        leagues_with_fixtures.append((league_id, odds_leagues, league_fixtures))
 
     scoped_league_ids = [league_id for league_id, _, _ in leagues_with_fixtures]
-    predicted_calls = estimate_api_calls_for_scope(fixtures, scoped_league_ids)
+    predicted_calls = estimate_api_calls_for_scope(
+        fixtures,
+        [aliases for _, aliases, _ in leagues_with_fixtures],
+    )
     configured_rate_limit = 0
     configured_raw = (os.environ.get("ODDS_API_RATE_LIMIT_PER_HOUR") or "").strip()
     if configured_raw:
@@ -2414,15 +3732,16 @@ def main() -> None:
                 executor.submit(
                     fetch_league_odds_payload,
                     league_id,
-                    odds_league,
+                    odds_leagues,
                     league_fixtures,
                     args.sport,
                     args.days_back,
                     args.days_forward,
                     bookmakers,
                     args.limit,
+                    calendar_history,
                 ): league_id
-                for league_id, odds_league, league_fixtures in leagues_with_fixtures
+                for league_id, odds_leagues, league_fixtures in leagues_with_fixtures
             }
             for future in as_completed(futures):
                 league_id = futures[future]
@@ -2431,7 +3750,7 @@ def main() -> None:
                 except Exception as exc:
                     result = LeagueResult(
                         league_id=league_id,
-                        league_name=league_map.get(league_id, ""),
+                        league_name=",".join(league_map.get(league_id, [])),
                         fixtures_fetched=0,
                         odds_records=[],
                         api_calls_made=0,
@@ -2457,8 +3776,13 @@ def main() -> None:
             "fixtures_in_window": result.fixtures_fetched,
             "events_returned": result.events_returned,
             "events_matched": result.events_matched,
+            "moneyline_evidence": len(result.moneyline_coverage),
+            "fixtures_with_odds_payload": result.fixtures_with_odds_payload,
+            "aliases": result.alias_stats,
+            "alias_errors": result.alias_errors,
         }
         events_matched_total += result.events_matched
+        moneyline_coverage.extend(result.moneyline_coverage)
         api_calls_total += result.api_calls_made
         api_time_seconds += result.api_time_seconds
         rate_limit_hits += result.rate_limit_hits
@@ -2480,6 +3804,17 @@ def main() -> None:
             log.error(message)
             fetch_errors.append(message)
             continue
+        if result.alias_errors:
+            message = (
+                f"league {league_id} partial alias failures: "
+                + "; ".join(f"{alias}: {error}" for alias, error in result.alias_errors.items())
+            )
+            log.warning(message)
+            fetch_warnings.append(message)
+        gap = league_coverage_gap(result, calendar_history=calendar_history)
+        if gap is not None:
+            coverage_gaps.append(gap)
+            log.error("Odds coverage gap: %s", gap)
 
         for odds_record in result.odds_records:
             fixture_id = int(odds_record["fixture_id"])
@@ -2487,6 +3822,10 @@ def main() -> None:
             fixture = fixtures_by_id.get(fixture_id)
             if fixture is None:
                 continue
+            # P2 deliberately fetches a small boundary overlap to emit fresh
+            # provider evidence. Only the owning lane may mutate odds rows,
+            # but a directly observed exact quote remains valid evidence.
+            write_owned = not args.priority or fixture.get("_priority_write_owned", True)
             bookmakers_payload = odds_record.get("bookmakers_payload") or {}
             if args.debug_odds_out:
                 odds_raw[event_id] = bookmakers_payload
@@ -2501,11 +3840,21 @@ def main() -> None:
                     continue
                 bookmaker_groups.setdefault(book_key, []).append(list(markets or []))
 
-            for book_key, market_lists in bookmaker_groups.items():
+            book_keys_to_process = (
+                sorted(requested_bookmaker_keys)
+                if write_owned and market_allowlist
+                else sorted(bookmaker_groups)
+            )
+            for book_key in book_keys_to_process:
+                market_lists = bookmaker_groups.get(book_key, [])
                 canonical_name = BOOKMAKER_CANONICAL.get(book_key, book_key)
                 merged_markets: List[Dict[str, object]] = []
                 for market_list in market_lists:
                     merged_markets.extend(market_list)
+                observed_market_keys = observed_canonical_market_keys(
+                    merged_markets,
+                    market_allowlist,
+                )
                 rows = parse_markets_for_fixture_extended(
                     fixture,
                     merged_markets,
@@ -2514,23 +3863,81 @@ def main() -> None:
                     session,
                     unmatched_details,
                 )
-                if not rows:
-                    continue
-                market_keys = {row.get("market_key") for row in rows if row.get("market_key")}
-                delete_fixture_market_rows(
-                    session,
-                    fixture_id,
-                    BOOKMAKER_NAME_TO_ID[book_key],
-                    market_keys,
+                parse_gap_keys = (
+                    market_parse_gap_keys(observed_market_keys, rows)
+                    if should_enforce_market_parse_canary(args.priority)
+                    else set()
                 )
-                upsert_outcomes(session, rows)
+                for missing_market_key in sorted(parse_gap_keys):
+                    gap_identity = (canonical_name, missing_market_key)
+                    gap = market_parse_gap_by_book.get(gap_identity)
+                    if gap is None:
+                        gap = {
+                            "kind": "market_parse_gap",
+                            "bookmaker": canonical_name,
+                            "market_key": missing_market_key,
+                            "occurrences": 0,
+                            "sample_fixture_id": fixture_id,
+                            "sample_event_id": event_id,
+                        }
+                        market_parse_gap_by_book[gap_identity] = gap
+                        coverage_gaps.append(gap)
+                        log.error(
+                            "Provider market parsed no rows: bookmaker=%s market=%s fixture=%s event=%s",
+                            canonical_name,
+                            missing_market_key,
+                            fixture_id,
+                            event_id,
+                        )
+                    gap["occurrences"] = int(gap["occurrences"]) + 1
+                if rows:
+                    verified_quotes.extend(
+                        observation_from_row(row, str(odds_record["observed_at"]))
+                        for row in rows
+                        if is_verifiable_quote_row(row)
+                    )
+                if not write_owned:
+                    continue
+                market_keys = authoritative_replacement_market_keys(
+                    observed_market_keys,
+                    rows,
+                    market_allowlist,
+                    snapshot_complete=bool(write_owned and market_allowlist),
+                )
+                if not market_keys:
+                    continue
+                if stage_writer is not None:
+                    stage_writer.write_operation(
+                        fixture_id=fixture_id,
+                        bookmaker_id=BOOKMAKER_NAME_TO_ID[book_key],
+                        market_keys=market_keys,
+                        rows=rows,
+                    )
+                else:
+                    if not calendar_history:
+                        delete_fixture_market_rows(
+                            session,
+                            fixture_id,
+                            BOOKMAKER_NAME_TO_ID[book_key],
+                            market_keys,
+                        )
+                    if rows:
+                        upsert_outcomes(session, rows, preserve_existing=calendar_history)
                 outcomes_total += len(rows)
-                bookmaker_names_saved.add(canonical_name)
-            session.commit()
+                if rows:
+                    bookmaker_names_saved.add(canonical_name)
+            if stage_writer is None:
+                session.commit()
 
     removed_invalid = 0
-    if args.priority is None:
-        removed_invalid = delete_invalid_goals_over_under(session, league_ids, args.days_back, args.days_forward)
+    if args.priority is None and stage_writer is None:
+        removed_invalid = delete_invalid_goals_over_under(
+            session,
+            league_ids,
+            args.days_back,
+            args.days_forward,
+            calendar_history,
+        )
     if removed_invalid:
         log.warning("Removed %s invalid goals_over_under rows after sync.", removed_invalid)
         session.commit()
@@ -2566,6 +3973,7 @@ def main() -> None:
 
     if args.report_out:
         report = {
+            "generated_at": utc_now_iso(),
             "league_ids": league_ids,
             "bookmakers": bookmakers,
             "bookmakers_requested": bookmakers,
@@ -2578,6 +3986,9 @@ def main() -> None:
             "teams_squads_refreshed": len(refreshed_team_ids),
             "teams_sidelined_refreshed": len(sidelined_refreshed_team_ids),
             "priority": args.priority,
+            "window_kind": window_kind,
+            "window_start": window_start_iso,
+            "window_end": window_end_iso,
             "refresh_only": False,
             "days_back": args.days_back,
             "days_forward": args.days_forward,
@@ -2587,6 +3998,7 @@ def main() -> None:
             "configured_rate_limit_per_hour": configured_rate_limit or None,
             "events_matched": events_matched_total,
             "events_unmatched_samples": events_unmatched_samples,
+            "moneyline_coverage": moneyline_coverage,
             "league_stats": league_stats,
             "outcomes_written": outcomes_total,
             "api_calls_total": api_calls_total,
@@ -2596,12 +4008,58 @@ def main() -> None:
             "rate_limit_sleeps": rate_limit_sleeps,
             "last_rate_limit": last_rate_limit,
             "errors": fetch_errors,
+            "warnings": fetch_warnings,
+            "coverage_gaps": coverage_gaps,
+            "market_parse_gaps": list(market_parse_gap_by_book.values()),
             "unmatched_players": len(unmatched_details),
         }
         Path(args.report_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-    if fetch_errors:
-        raise SystemExit("One or more league fetches failed.")
+    observation_run_id = None
+    if args.verification_out:
+        lane = args.priority or "all"
+        observation_run_id = f"{lane}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
+        write_observation_document(
+            Path(args.verification_out),
+            run_id=observation_run_id,
+            lane=lane,
+            quotes=verified_quotes,
+            errors=fetch_errors,
+        )
+
+    # Existing provider observations and publication are unchanged. This is an
+    # independent aggregate-only record, explicitly including partial errors.
+    metrics_directory = os.getenv("ODDS_PROVIDER_METRICS_DIR")
+    if args.priority in {"p1", "p2", "p3"} and metrics_directory:
+        metrics_run_id = observation_run_id or (
+            f"{args.priority}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
+        )
+        try:
+            write_run_metric(
+                Path(metrics_directory),
+                summarize_fetch(
+                    run_id=metrics_run_id, tier=args.priority,
+                    fixtures_in_scope=len(fixtures), coverage=moneyline_coverage,
+                    observations=verified_quotes, api_calls=api_calls_total,
+                    errors=fetch_errors,
+                ),
+            )
+        except (OSError, ValueError) as exc:
+            # Monitoring outage must not invalidate a committed bookmaker price.
+            log.error("Provider run metrics unavailable: %s", exc)
+
+    if fetch_errors or coverage_gaps:
+        if stage_writer is not None:
+            stage_writer.abort()
+        raise SystemExit("One or more league fetches or coverage checks failed.")
+    if stage_writer is not None:
+        stage_writer.complete()
+        log.info(
+            "Wrote complete odds stage %s operations=%s rows=%s",
+            stage_writer.path,
+            stage_writer.operation_count,
+            stage_writer.row_count,
+        )
 
 
 if __name__ == "__main__":
