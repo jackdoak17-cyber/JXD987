@@ -213,15 +213,21 @@ def validate_after(
         if run["resource_accounting_mode"] == "statement_exact"
         else MAX_DATABASE_WINDOW_TEMP_BYTES
     )
-    shared_zero_work_temp = (
+    shared_zero_claim_database_window = (
         run["resource_accounting_mode"] == "database_window"
         and run["claimed_count"] == 0
         and run["succeeded_count"] == 0
         and run["failed_count"] == 0
         and run["failure_summary"] is None
     )
-    temp_limit_enforced = not shared_zero_work_temp
-    if (int(run["wal_bytes"] or 0) > MAX_RUN_WAL_BYTES
+    # A database-window fallback includes unrelated sessions' WAL as well as
+    # temporary I/O. A completed run with no claimed work cannot safely be
+    # charged for either shared counter; the rolling database guard remains
+    # authoritative. Exact statement accounting and claimed runs keep both
+    # per-run stops.
+    wal_limit_enforced = not shared_zero_claim_database_window
+    temp_limit_enforced = not shared_zero_claim_database_window
+    if ((wal_limit_enforced and int(run["wal_bytes"] or 0) > MAX_RUN_WAL_BYTES)
             or (temp_limit_enforced
                 and int(run["resource_temp_bytes"] or 0) > effective_temp_limit)):
         raise RuntimeError("dedicated-lane run exceeded its per-run WAL or temp stop")
@@ -235,10 +241,12 @@ def validate_after(
         "duration_seconds": duration,
         "per_run_limits": {
             "wal_bytes": MAX_RUN_WAL_BYTES,
+            "wal_enforced": wal_limit_enforced,
             "temp_bytes": effective_temp_limit,
             "temp_enforced": temp_limit_enforced,
         },
-        "shared_database_temp_unattributed": shared_zero_work_temp,
+        "shared_database_temp_unattributed": shared_zero_claim_database_window,
+        "shared_database_wal_unattributed": shared_zero_claim_database_window,
         "acknowledged_failure": run["failure_summary"] if allowed_failure else None,
         **snapshot,
     }
