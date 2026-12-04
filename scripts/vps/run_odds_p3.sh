@@ -25,6 +25,7 @@ require_runtime_manifest_entries_or_exit "$0" \
   "scripts/reconcile_fixture_delivery_odds.py" \
   "scripts/validate_moneyline_coverage.py" \
   "scripts/p3_stage_evidence_freshness.py" \
+  "scripts/reconcile_p3_fixture_scope.py" \
   "scripts/validate_odds_api_market_catalog.py" \
   "scripts/export_odds_to_supabase_psql.py" \
   "scripts/odds_retention_psql.py" \
@@ -124,6 +125,16 @@ VERIFICATION_PENDING="${VERIFICATION_SPOOL_DIR}/pending/p3-staged-verification.j
 HISTORY_REPORT="${ODDS_P3_STAGE_DIR}/history-report.json"
 P3_REPORT="${ODDS_P3_STAGE_DIR}/p3-report.json"
 
+# The fixture-core publisher may use its own SQLite working copy.  Reconcile
+# identities present in the canonical Supabase fixture window but missing from
+# this odds spool through the existing SportMonks fixture owner path.  The
+# global writer admission protects the shared SQLite file and settlement.
+SCOPE_REPORT="/tmp/p3_fixture_scope_report.json"
+printf -v SCOPE_COMMAND \
+  'python scripts/reconcile_p3_fixture_scope.py --leagues %q --days-forward %q --report-out %q' \
+  "${ODDS_LEAGUES}" "${DAYS_FORWARD}" "${SCOPE_REPORT}"
+run_with_global_lock_and_retry "${SCOPE_COMMAND}"
+
 # Detect provider catalogue renames and response-shape changes explicitly,
 # before a missing market can be misreported as local data loss.
 python scripts/validate_odds_api_market_catalog.py \
@@ -161,6 +172,20 @@ if [[ "${stage_invalid}" -eq 0 && -f "${P3_REPORT}" ]]; then
     --max-age-hours "${MONEYLINE_PROVIDER_REPORT_MAX_AGE_HOURS:-6}" \
     --remaining-runtime-seconds "${ODDS_P3_PIPELINE_MAX_DURATION_SECONDS}" \
     --safety-seconds 60; then
+    stage_invalid=1
+  fi
+fi
+if [[ "${stage_invalid}" -eq 0 && -f "${P3_REPORT}" ]]; then
+  if ! python - "${SCOPE_REPORT}" "${P3_REPORT}" <<'PY'
+import json
+import sys
+scope = json.load(open(sys.argv[1], encoding="utf-8"))
+provider = json.load(open(sys.argv[2], encoding="utf-8"))
+required_ids = set(scope["p3_fixture_ids"])
+evidenced_ids = {row["fixture_id"] for row in provider["moneyline_coverage"]}
+sys.exit(0 if required_ids <= evidenced_ids else 1)
+PY
+  then
     stage_invalid=1
   fi
 fi
