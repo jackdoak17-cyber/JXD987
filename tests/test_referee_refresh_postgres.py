@@ -129,13 +129,17 @@ class RefereeRefreshPostgresTests(unittest.TestCase):
                 insert into public.fixtures (id, starting_at, status) values
                   (100, now() + interval '1 day', 'NS'),
                   (101, now() + interval '2 days', 'NS'),
-                  (102, now() + interval '3 days', 'NS');
+                  (102, now() + interval '3 days', 'NS'),
+                  (103, now() + interval '4 days', 'NS'),
+                  (104, now() + interval '5 days', 'NS');
                 insert into public.fixture_referees
                   (fixture_id, referee_id, role, is_primary, source, extra)
                 values
                   (100, 1, 'main', true, 'sportmonks', '{}'),
                   (101, 1, 'main', true, 'sportmonks', '{}'),
-                  (102, 3, 'main', true, 'sportmonks', '{}');
+                  (102, 3, 'main', true, 'sportmonks', '{}'),
+                  (103, 1, 'assistant_1', false, 'sportmonks', '{"type_id": 7}'),
+                  (104, 2, 'assistant_1', true, 'sportmonks', '{"type_id": 7}');
                 """
             )
 
@@ -193,6 +197,12 @@ class RefereeRefreshPostgresTests(unittest.TestCase):
         with self.conn.cursor() as cur:
             cur.execute("select fixture_id, updated_at from public.fixture_referee_stats order by fixture_id")
             self.assertEqual(cur.fetchall(), timestamps)
+
+    def test_assistant_only_fixture_is_excluded_but_main_referee_is_retained(self) -> None:
+        rows = self.fetch("full")
+        self.assertNotIn(103, [row["fixture_id"] for row in rows])
+        self.assertNotIn(104, [row["fixture_id"] for row in rows])
+        self.assertEqual(next(row for row in rows if row["fixture_id"] == 102)["referee_id"], 3)
 
     def test_frequent_mode_covers_missing_reassignment_and_recent_completion(self) -> None:
         self.write(self.fetch("full"))
