@@ -100,6 +100,19 @@ recover_completed_run() {
       "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" recover-auto \
         --receipt-id "$recovery_receipt_id" >"$work/database-recovery.json"
     fi
+    if python3 - "$work/database-recovery.json" <<'PY'
+import json,sys
+value=json.load(open(sys.argv[1],encoding='utf-8'))
+raise SystemExit(0 if value.get('ok') is True and value.get('mode')=='recover-empty' else 1)
+PY
+    then
+      "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_recovery.py" \
+        --empty --quarantine "$LANE_QUARANTINE" \
+        --receipt "$RECEIPT_DIRECTORY/$recovery_receipt_id.json" \
+        --receipt-id "$recovery_receipt_id" \
+        --database-evidence "$work/database-recovery.json"
+      return 0
+    fi
     read -r recovery_run_id recovery_release_sha < <(python3 - "$work/database-recovery.json" <<'PY'
 import json,re,sys
 value=json.load(open(sys.argv[1],encoding='utf-8'))

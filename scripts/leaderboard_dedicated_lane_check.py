@@ -307,8 +307,8 @@ def validate_recovery(
 def discover_recovery_run(
     connection, release_sha: str, receipt_id: str,
     previous_release_sha: str | None = None,
-) -> int:
-    """Bind one retained receipt to exactly one durable database run."""
+) -> int | None:
+    """Bind one retained receipt to a durable run, or prove none was admitted."""
     match = re.fullmatch(r"(\d{8}T\d{6}Z)-[0-9a-f]{16}", receipt_id)
     if not match:
         raise RuntimeError("automatic recovery requires a valid receipt identity")
@@ -320,15 +320,34 @@ def discover_recovery_run(
             select run_id,release_sha
             from leaderboard_shadow_v1.worker_runs
             where started_at >= %s - interval '1 second'
-              and started_at <= %s + interval '30 seconds'
+              and started_at <= clock_timestamp()
             order by started_at,run_id
-        """, (started_at, started_at))
+        """, (started_at,))
         candidates = list(cursor.fetchall())
+    if not candidates:
+        return None
     if len(candidates) != 1 or candidates[0]["release_sha"] not in {
         release_sha, previous_release_sha,
     }:
         raise RuntimeError("retained receipt does not uniquely match a reviewed worker run")
     return int(candidates[0]["run_id"])
+
+
+def validate_not_admitted(snapshot: dict, receipt_id: str) -> dict:
+    """A marker with no database run has no work or resource window to settle."""
+    database = snapshot["database"]
+    for field in (
+        "open_runs", "open_windows", "open_trial_reservations",
+        "open_rolling_reservations",
+    ):
+        if database[field] != 0:
+            raise RuntimeError(f"pre-admission recovery found nonzero {field}")
+    return {
+        "ok": True,
+        "mode": "recover-empty",
+        "receipt_binding": {"exact": True, "receipt_id": receipt_id, "run_id": None},
+        "database": database,
+    }
 
 
 def main() -> int:
@@ -350,7 +369,7 @@ def main() -> int:
     dsn = os.environ.get("SUPABASE_DB_URL_SESSION") or os.environ.get("SUPABASE_DB_URL")
     if not dsn:
         raise RuntimeError("database URL is required")
-    if args.mode in {"before", "recover", "recover-auto"}:
+    if args.mode in {"before", "recover"}:
         resource_evidence = os.environ.get("LEADERBOARD_SHADOW_RESOURCE_EVIDENCE_FILE", "")
         if not resource_evidence:
             raise RuntimeError("disk resource evidence path is required")
@@ -365,6 +384,11 @@ def main() -> int:
             args.run_id = discover_recovery_run(
                 connection, release_sha, args.receipt_id, previous_release_sha,
             )
+            if args.run_id is not None:
+                resource_evidence = os.environ.get("LEADERBOARD_SHADOW_RESOURCE_EVIDENCE_FILE", "")
+                if not resource_evidence:
+                    raise RuntimeError("disk resource evidence path is required")
+                validate_resource_evidence(Path(resource_evidence))
         result = (
             validate_before(snapshot, release_sha, previous_release_sha)
             if args.mode == "before"
@@ -373,6 +397,9 @@ def main() -> int:
                 previous_release_sha,
             )
             if args.mode in {"recover", "recover-auto"}
+            and args.run_id is not None
+            else validate_not_admitted(snapshot, args.receipt_id)
+            if args.mode == "recover-auto"
             else validate_after(snapshot, connection, release_sha, args.run_id)
         )
     print(json.dumps(safe(result), sort_keys=True, default=str))

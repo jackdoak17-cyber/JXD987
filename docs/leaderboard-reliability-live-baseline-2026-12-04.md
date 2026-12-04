@@ -92,6 +92,11 @@ selects one pending cohort from each league before a second cohort from one
 league. The worker pipeline suite passed 65 cases with one skip. Actual
 backlog-drain and no-starvation evidence still requires a finite production
 run and subsequent observation.
+The wrapper's next scheduled tick can also acknowledge a retained marker
+created before any database run was admitted, but only after a read-only
+database check finds no run since the receipt and no open work. It writes a
+`no_run_admitted` receipt and preserves the previous successful `last-run`.
+Completed-run recovery still requires its stronger green resource evidence.
 
 ## Storage
 

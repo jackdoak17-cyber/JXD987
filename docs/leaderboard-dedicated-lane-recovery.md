@@ -14,12 +14,16 @@ scripts/vps/run_leaderboard_dedicated_lane.sh \
 ```
 
 On a later ordinary scheduled start, the wrapper also attempts automatic
-recovery. It reads the retained private marker, discovers exactly one durable
-run in the receipt's 30-second start window, and applies the same database,
-fresh disk-evidence, release, resource, receipt, and file-identity checks.
-Success acknowledges that completed run and ends the slot; the following cron
-slot may do new work. Missing or ambiguous runs and any non-green guard remain
-fenced for an operator. No marker is removed on an uncertain commit.
+recovery. It reads the retained private marker and queries every database run
+started after the receipt timestamp. Exactly one reviewed run in the receipt's
+30-second start window receives the same database, fresh disk-evidence,
+release, resource, receipt, and file-identity checks. If there is no run at
+all and no open work or resource reservation, a `worker_started` marker can
+instead receive a durable `no_run_admitted` receipt. This path leaves the
+previous `last-run.json` intact and ends the slot. The following cron slot may
+retry admission. Multiple runs, a `worker_completed` marker without its run,
+or any uncertain database state remain fenced. No marker is removed on an
+uncertain commit.
 
 The wrapper holds the protected worker lock and shared database-heavy lock for the complete
 recovery. It refuses unless the marker is an exact private `worker_started` or

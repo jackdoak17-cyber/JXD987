@@ -20,6 +20,7 @@ from scripts.leaderboard_dedicated_lane_check import (
     validate_after,
     validate_before,
     validate_recovery,
+    validate_not_admitted,
     validate_resource_evidence,
 )
 
@@ -203,11 +204,23 @@ def test_automatic_recovery_requires_one_exact_reviewed_run():
         Connection([{"run_id": 2741, "release_sha": RELEASE}]),
         RELEASE, receipt_id,
     ) == 2741
-    for rows in ([], [{"run_id": 2741, "release_sha": RELEASE},
+    assert discover_recovery_run(Connection([]), RELEASE, receipt_id) is None
+    for rows in ([{"run_id": 2741, "release_sha": RELEASE},
                      {"run_id": 2742, "release_sha": RELEASE}],
                  [{"run_id": 2741, "release_sha": "b" * 40}]):
         with pytest.raises(RuntimeError, match="uniquely match"):
             discover_recovery_run(Connection(rows), RELEASE, receipt_id)
+
+
+def test_pre_admission_recovery_requires_no_open_database_work():
+    value = snapshot()
+    receipt_id = "20261203T080608Z-afcae5816df8b0f9"
+    result = validate_not_admitted(value, receipt_id)
+    assert result["mode"] == "recover-empty"
+    assert result["receipt_binding"]["run_id"] is None
+    value["database"]["open_windows"] = 1
+    with pytest.raises(RuntimeError, match="open_windows"):
+        validate_not_admitted(value, receipt_id)
 
 
 def test_dedicated_wrapper_uses_the_steady_two_lock_scheduler():
@@ -231,6 +244,7 @@ def test_dedicated_wrapper_uses_the_steady_two_lock_scheduler():
     assert MAX_RUN_DURATION_SECONDS == 185
     assert "--recover-completed" in wrapper
     assert "recover-auto" in wrapper
+    assert "--empty --quarantine" in wrapper
     assert "AUTO-RECOVERED" in wrapper
     assert "leaderboard_dedicated_lane_recovery.py" in wrapper
     assert "--receipt-id \"$recovery_receipt_id\"" in wrapper
