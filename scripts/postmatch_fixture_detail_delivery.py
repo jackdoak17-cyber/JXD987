@@ -676,6 +676,50 @@ def candidate_target_fixture_ids(
                 "f.starting_at desc, f.id desc",
             )
 
+        # A finished match must get its first detail read and any stable
+        # provider-sparse confirmation before old backfill/revalidation cohorts
+        # consume every two-cohort source batch. Select one due row per recent
+        # league-season, so the cap admits two different current-match cohorts.
+        # Every fifth quarter-hour window remains available to the ordinary
+        # new/retry lanes even during a sustained live slate.
+        live_query = f"""
+            select live.id
+              from (
+                select f.id, f.league_id, f.season_id,
+                       coalesce(d.next_attempt_at, f.starting_at) as due_at,
+                       row_number() over (
+                         partition by f.league_id, f.season_id
+                         order by coalesce(d.next_attempt_at, f.starting_at), f.id
+                       ) as cohort_rank
+                  from public.fixtures f
+                  left join public.fixture_detail_delivery_status d on d.fixture_id=f.id
+                 where {' and '.join(clauses)}
+                   and f.starting_at >= now() - interval '8 hours'
+                   and upper(coalesce(nullif(btrim(f.status_code),''),f.status,''))
+                       in ('FT','AET','FT_PEN','FT-PEN','FTP','AFTER_PENALTIES','FINISHED','ENDED')
+                   and (
+                     d.status is null
+                     or (d.status = 'provider_pending' and (
+                       d.next_attempt_at is null
+                       or d.next_attempt_at <= now()
+                       or (d.reason_code in (
+                         'provider_pending_optional_metrics',
+                         'provider_pending_identity',
+                         'provider_pending_shrink'
+                       ) and d.stable_fetch_count = 1
+                          and coalesce(d.last_attempted_at,d.updated_at)
+                              <= now() - interval '15 minutes')
+                     ))
+                   )
+              ) live
+             where live.cohort_rank=1
+             order by live.due_at, live.league_id, live.season_id, live.id
+             limit %s
+        """
+        with target_conn.cursor() as cur:
+            cur.execute(live_query, [*params, requested])
+            live_candidates = [int(row[0]) for row in cur.fetchall()]
+
         new_candidates = fetch_candidates(
             target_conn,
             "d.fixture_id is null",
@@ -900,6 +944,10 @@ def candidate_target_fixture_ids(
         selected.extend(new_candidates[new_quota : new_quota + requested - len(selected)])
     if len(selected) < requested:
         selected.extend(retry_candidates[retry_quota : retry_quota + requested - len(selected)])
+    if live_candidates and int(utc_now().timestamp()) // 900 % 5 != 4:
+        priority = live_candidates[:2]
+        priority_set = set(priority)
+        selected = priority + [fixture_id for fixture_id in selected if fixture_id not in priority_set]
     return selected[:requested]
 
 
