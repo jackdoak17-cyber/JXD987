@@ -648,9 +648,14 @@ def candidate_target_fixture_ids(
         target_conn: Any,
         extra_clause: str,
         order_clause: str,
-    ) -> list[int]:
+        include_recency: bool = False,
+    ) -> list[int] | list[tuple[int, bool]]:
+        columns = (
+            "f.id, f.starting_at >= date_trunc('day', now()) - interval '30 days'"
+            if include_recency else "f.id"
+        )
         query = f"""
-            select f.id
+            select {columns}
               from public.fixtures f
               left join public.fixture_detail_delivery_status d on d.fixture_id = f.id
              where {' and '.join([*clauses, extra_clause])}
@@ -659,6 +664,8 @@ def candidate_target_fixture_ids(
         """
         with target_conn.cursor() as cur:
             cur.execute(query, [*params, requested])
+            if include_recency:
+                return [(int(row[0]), bool(row[1])) for row in cur.fetchall()]
             return [int(row[0]) for row in cur.fetchall()]
 
     with psycopg2.connect(target_url, connect_timeout=20) as target_conn:
@@ -710,7 +717,7 @@ def candidate_target_fixture_ids(
             f.id asc
             """,
         )
-        pending_candidates = fetch_candidates(
+        pending_rows = fetch_candidates(
             target_conn,
             """
             d.fixture_id is not null
@@ -762,7 +769,9 @@ def candidate_target_fixture_ids(
             f.starting_at desc,
             f.id asc
             """,
+            include_recency=True,
         )
+        pending_candidates = [fixture_id for fixture_id, _recent in pending_rows]
         urgent_pending_candidates = fetch_candidates(
             target_conn,
             """
@@ -854,10 +863,22 @@ def candidate_target_fixture_ids(
         urgent_pending_count=urgent_pending_count,
         urgent_revalidation_count=len(urgent_revalidation_candidates),
     )
+    # The historical worker can retain two projection cohorts per batch. A
+    # steady recovery/revalidation cohort and a new-fixture cohort can otherwise
+    # exclude every due pending cohort indefinitely. Alternate the first retry
+    # cohort across safe live-tick windows. A breached pending SLA takes the
+    # first retry slot in every window. The first new fixture still enters
+    # immediately after it, and no batch or cohort limit changes.
+    live_tick_seconds = max(1, int(os.environ.get("STATS_RECONCILE_LIVE_TICK_SECONDS", "900")))
+    pending_first = (
+        bool(pending_rows and pending_rows[0][1])
+        and (urgent_pending_count > 0 or int(utc_now().timestamp()) // live_tick_seconds % 2 == 0)
+    )
     retry_candidates = interleave_retry_lanes(
         recovery_candidates[:recovery_quota],
         pending_candidates[:pending_quota],
         revalidation_candidates[:revalidation_quota],
+        pending_first=pending_first,
     )
     allocated_ids = set(retry_candidates)
     retry_candidates.extend(
@@ -866,6 +887,7 @@ def candidate_target_fixture_ids(
             recovery_candidates[recovery_quota:],
             pending_candidates[pending_quota:],
             revalidation_candidates[revalidation_quota:],
+            pending_first=pending_first,
         )
         if fixture_id not in allocated_ids
     )
@@ -934,10 +956,15 @@ def interleave_retry_lanes(
     recovery_candidates: Sequence[int],
     pending_candidates: Sequence[int],
     revalidation_candidates: Sequence[int],
+    pending_first: bool = False,
 ) -> list[int]:
     """Round-robin retry categories so a later cohort cap preserves each one."""
 
-    lanes = [list(recovery_candidates), list(pending_candidates), list(revalidation_candidates)]
+    lanes = (
+        [list(pending_candidates), list(recovery_candidates), list(revalidation_candidates)]
+        if pending_first else
+        [list(recovery_candidates), list(pending_candidates), list(revalidation_candidates)]
+    )
     combined: list[int] = []
     index = 0
     while any(index < len(lane) for lane in lanes):
