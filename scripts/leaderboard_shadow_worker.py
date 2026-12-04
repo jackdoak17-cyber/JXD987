@@ -435,6 +435,17 @@ def recover_unfinished_worker_runs(conn) -> dict[str, Any]:
             return cur.fetchone()["evidence"]
 
 
+def prune_published_staging(conn, max_rows: int = 2000) -> int:
+    """Reuse staging space only after the database verifies published copies."""
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select leaderboard_shadow_v1.prune_published_staging_v1(%s)",
+                (max_rows,),
+            )
+            return int(cur.fetchone()[0])
+
+
 def finish_worker_run(
     conn, run_id: int, claimed: int, succeeded: int, failed: int,
     failure_summary: str | None = None,
@@ -913,31 +924,23 @@ def pending_cohorts(
     with conn.cursor() as cur:
         cur.execute(
             f"""
-            select cursor.league_id, cursor.season_id
-            from leaderboard_shadow_v1.cohort_change_cursors cursor
-            left join leaderboard_shadow_v1.cohort_publications publication
-              using (league_id, season_id)
-            where cursor.committed_version > coalesce(publication.published_cursor, 0)
-              {scope_clause}
-              {league_scope_clause}
-              -- A queued fixture may invalidate an older journal event after a
-              -- snapshot-contract upgrade or a cohort transfer.  Defer both
-              -- its recorded and current cohorts until capture acknowledges
-              -- the exact dirty version; publication must never race ahead of
-              -- canonical source capture.
-              and not exists (
-                select 1
-                from leaderboard_shadow_v1.fixture_capture_queue queue
-                left join leaderboard_shadow_v1.fixture_source_versions recorded
-                  on recorded.fixture_id = queue.fixture_id
-                left join public.fixtures current_fixture
-                  on current_fixture.id = queue.fixture_id
-                where (recorded.league_id, recorded.season_id)
-                        = (cursor.league_id, cursor.season_id)
-                   or (current_fixture.league_id, current_fixture.season_id)
-                        = (cursor.league_id, cursor.season_id)
-              )
-            order by cursor.updated_at, cursor.league_id, cursor.season_id
+            with pending as (
+              select cursor.league_id, cursor.season_id, cursor.updated_at,
+                     row_number() over (
+                       partition by cursor.league_id
+                       order by cursor.updated_at, cursor.season_id
+                     ) as league_rank
+              from leaderboard_shadow_v1.cohort_change_cursors cursor
+              left join leaderboard_shadow_v1.cohort_publications publication
+                using (league_id, season_id)
+              where cursor.committed_version > coalesce(publication.published_cursor, 0)
+                {scope_clause}
+                {league_scope_clause}
+                -- A generation freezes only committed journal events through
+                -- its cursor. Queued source work belongs to a later batch.
+            )
+            select league_id, season_id from pending
+            order by league_rank, updated_at, league_id, season_id
             limit %s
             """,
             params,
@@ -1254,7 +1257,10 @@ def process_generations(
         if generation_id is None:
             continue
         result["cohorts"] += 1
-        for _ in range(job_limit):
+        # Keep a busy historical cohort from consuming every materialization
+        # slot while the other launch leagues are waiting to publish.
+        per_cohort_job_limit = min(job_limit, 5) if league_ids is not None else job_limit
+        for _ in range(per_cohort_job_limit):
             if not budget.available():
                 break
             budget.apply_database_timeouts(conn)
@@ -2104,6 +2110,17 @@ def main() -> int:
 
         run_id = start_worker_run(conn, worker_id)
         try:
+            staging_pruned = 0
+            staging_prune_error = None
+            if require_external and budget.available():
+                try:
+                    budget.apply_database_timeouts(conn)
+                    staging_pruned = prune_published_staging(conn)
+                except Exception as error:
+                    staging_prune_error = str(error)[:200]
+                    conn.rollback()
+                budget.apply_database_timeouts(conn)
+                guard_check(conn, require_external)
             eligibility_count = refresh_eligibility_if_due(conn)
             capture = process_capture_queue(
                 conn,
@@ -2134,6 +2151,8 @@ def main() -> int:
             )
             print(json.dumps({
                 "capture": capture,
+                "staging_pruned": staging_pruned,
+                "staging_prune_error": staging_prune_error,
                 "eligibility_count": eligibility_count,
                 "generations": generations,
                 "run_id": run_id,

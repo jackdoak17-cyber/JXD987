@@ -186,6 +186,11 @@ def test_provider_revision_hash_is_stable_for_collection_order() -> None:
 
     first = provider_payload()
     second = provider_payload()
+    first["periods"] = [
+        {"id": 2, "sort_order": 2, "type_id": 2, "ended": 1730000000},
+        {"id": 1, "sort_order": 1, "type_id": 1, "ended": 1729997000},
+    ]
+    second["periods"] = list(reversed(first["periods"]))
     second["statistics"] = list(reversed(second["statistics"]))
     second["lineups"] = list(reversed(second["lineups"]))
     assert provider_payload_hash(first) != provider_payload_hash(second)

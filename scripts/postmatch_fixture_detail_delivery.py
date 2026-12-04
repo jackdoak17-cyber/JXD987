@@ -219,6 +219,10 @@ def provider_payload_hash(data: dict[str, Any]) -> str:
 def normalized_provider_payload(data: dict[str, Any]) -> dict[str, Any]:
     """Canonicalize provider-owned collections before revision comparison."""
     normalized = dict(data)
+    normalized["periods"] = sorted(
+        [item for item in data.get("periods") or [] if isinstance(item, dict)],
+        key=lambda item: (_int(item.get("sort_order")) or 0, _int(item.get("id")) or 0),
+    )
     statistics = [item for item in data.get("statistics") or [] if isinstance(item, dict)]
     normalized["statistics"] = sorted(
         statistics,
@@ -2778,6 +2782,7 @@ def main() -> int:
                             "participants",
                             "scores",
                             "state",
+                            "periods",
                             "statistics",
                             "statistics.type",
                             "lineups.details",

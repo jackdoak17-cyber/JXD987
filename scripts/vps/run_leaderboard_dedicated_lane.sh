@@ -76,9 +76,9 @@ if has_quarantine_marker "$TRIAL_WORKER_LOCK"; then
   echo "dedicated lane blocked by quarantine" >&2
   exit 1
 fi
+auto_recovery_mode=false
 if [[ $recovery_mode == false && ( -e "$LANE_QUARANTINE" || -L "$LANE_QUARANTINE" ) ]]; then
-  echo "dedicated lane retained its quarantine after an incomplete run" >&2
-  exit 1
+  auto_recovery_mode=true
 fi
 if [[ $recovery_mode == true && ! -f "$LANE_QUARANTINE" ]]; then
   echo "dedicated lane recovery requires its retained quarantine" >&2
@@ -91,20 +91,40 @@ work="$(mktemp -d "$STATE_DIRECTORY/.run.XXXXXX")"
 cleanup() { rm -r -- "$work" 2>/dev/null || true; }
 trap cleanup EXIT
 
-if [[ $recovery_mode == true ]]; then
-  recover_completed_run() {
-    "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" recover \
-      --run-id "$recovery_run_id" --receipt-id "$recovery_receipt_id" \
-      >"$work/database-recovery.json"
-    recovery_release_sha="$(python3 - "$work/database-recovery.json" <<'PY'
+recover_completed_run() {
+    if [[ -n $recovery_run_id ]]; then
+      "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" recover \
+        --run-id "$recovery_run_id" --receipt-id "$recovery_receipt_id" \
+        >"$work/database-recovery.json"
+    else
+      "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" recover-auto \
+        --receipt-id "$recovery_receipt_id" >"$work/database-recovery.json"
+    fi
+    if python3 - "$work/database-recovery.json" <<'PY'
+import json,sys
+value=json.load(open(sys.argv[1],encoding='utf-8'))
+raise SystemExit(0 if value.get('ok') is True and value.get('mode')=='recover-empty' else 1)
+PY
+    then
+      "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_recovery.py" \
+        --empty --quarantine "$LANE_QUARANTINE" \
+        --receipt "$RECEIPT_DIRECTORY/$recovery_receipt_id.json" \
+        --receipt-id "$recovery_receipt_id" \
+        --database-evidence "$work/database-recovery.json"
+      return 0
+    fi
+    read -r recovery_run_id recovery_release_sha < <(python3 - "$work/database-recovery.json" <<'PY'
 import json,re,sys
 value=json.load(open(sys.argv[1],encoding='utf-8'))
-release_sha=(value.get('run') or {}).get('release_sha')
+run=value.get('run') or {}
+run_id=run.get('run_id')
+release_sha=run.get('release_sha')
+if type(run_id) is not int or run_id <= 0: raise SystemExit(1)
 if not isinstance(release_sha,str) or not re.fullmatch(r'[0-9a-f]{40}',release_sha):
     raise SystemExit(1)
-print(release_sha)
+print(run_id,release_sha)
 PY
-)"
+ )
     "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_recovery.py" \
       --quarantine "$LANE_QUARANTINE" \
       --receipt "$RECEIPT_DIRECTORY/$recovery_receipt_id.json" \
@@ -113,9 +133,31 @@ PY
       --run-id "$recovery_run_id" \
       --release-sha "$recovery_release_sha" \
       --database-evidence "$work/database-recovery.json"
-  }
+}
+
+if [[ $recovery_mode == true ]]; then
   run_with_database_heavy_lock 0 recover_completed_run
   echo "dedicated leaderboard lane RECOVERED receipt=$recovery_receipt_id run_id=$recovery_run_id"
+  exit 0
+fi
+
+if [[ $auto_recovery_mode == true ]]; then
+  recovery_receipt_id="$("$ROOT/.venv/bin/python3" - "$LANE_QUARANTINE" "$ROOT" <<'PY'
+import re,sys
+sys.path.insert(0,sys.argv[2])
+from scripts.leaderboard_dedicated_lane_recovery import read_private_json
+marker=read_private_json(__import__('pathlib').Path(sys.argv[1]))
+receipt_id=marker.get('receipt_id')
+if marker.get('state') not in ('worker_started','worker_completed') \
+   or not isinstance(receipt_id,str) \
+   or not re.fullmatch(r'\d{8}T\d{6}Z-[0-9a-f]{16}',receipt_id):
+    raise SystemExit('retained quarantine identity is invalid')
+print(receipt_id)
+PY
+)"
+  recovery_run_id=""
+  run_with_database_heavy_lock 0 recover_completed_run
+  echo "dedicated leaderboard lane AUTO-RECOVERED receipt=$recovery_receipt_id"
   exit 0
 fi
 
@@ -134,7 +176,7 @@ PY
   LEADERBOARD_DEDICATED_LANE_TOKEN="$(openssl rand -hex 16)"
   "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_shadow_worker.py" run-once \
     --allow-source-p95-yellow --fixture-limit 50 --max-seconds 180 \
-    --capture-limit 50 --cohort-limit 8 --job-limit 50 \
+    --capture-limit 25 --cohort-limit 8 --job-limit 25 \
     "${scope_args[@]}" >"$work/worker.json"
 }
 

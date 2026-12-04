@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from scripts.leaderboard_dedicated_lane_recovery import read_private_json, recover
+from scripts.leaderboard_dedicated_lane_recovery import read_private_json, recover, recover_empty
 
 
 RECEIPT = "20261128T215304Z-e38c5ac5babc4dfd"
@@ -127,3 +127,50 @@ def test_recovery_records_an_exact_acknowledged_control_failure(tmp_path):
     )
     assert document["acknowledged_failure"] == failure
     assert not quarantine.exists()
+
+
+def empty_evidence():
+    return {
+        "ok": True, "mode": "recover-empty",
+        "receipt_binding": {"exact": True, "receipt_id": RECEIPT, "run_id": None},
+        "database": {
+            "open_runs": 0, "open_windows": 0,
+            "open_trial_reservations": 0, "open_rolling_reservations": 0,
+        },
+    }
+
+
+def test_pre_admission_recovery_preserves_last_successful_run(tmp_path):
+    quarantine = tmp_path / "quarantine.json"
+    receipt = tmp_path / "receipt.json"
+    last_run = tmp_path / "last-run.json"
+    private_json(quarantine, {"receipt_id": RECEIPT, "state": "worker_started"})
+    private_json(last_run, {"receipt_id": "previous-run", "run_id": 2662})
+    document = recover_empty(
+        quarantine=quarantine, receipt=receipt, receipt_id=RECEIPT,
+        database_evidence=empty_evidence(),
+    )
+    assert document["no_run_admitted"] is True
+    assert not quarantine.exists()
+    assert read_private_json(receipt)["no_run_admitted"] is True
+    assert read_private_json(last_run) == {"receipt_id": "previous-run", "run_id": 2662}
+
+
+def test_pre_admission_recovery_rejects_a_completed_marker_or_open_run(tmp_path):
+    quarantine = tmp_path / "quarantine.json"
+    receipt = tmp_path / "receipt.json"
+    private_json(quarantine, {"receipt_id": RECEIPT, "state": "worker_completed"})
+    with pytest.raises(RuntimeError, match="identity changed"):
+        recover_empty(
+            quarantine=quarantine, receipt=receipt, receipt_id=RECEIPT,
+            database_evidence=empty_evidence(),
+        )
+    private_json(quarantine, {"receipt_id": RECEIPT, "state": "worker_started"})
+    bad = empty_evidence()
+    bad["database"]["open_runs"] = 1
+    with pytest.raises(RuntimeError, match="zero admitted work"):
+        recover_empty(
+            quarantine=quarantine, receipt=receipt, receipt_id=RECEIPT,
+            database_evidence=bad,
+        )
+    assert quarantine.exists()

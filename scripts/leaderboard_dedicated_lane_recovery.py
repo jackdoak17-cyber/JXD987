@@ -143,16 +143,83 @@ def recover(
     return document
 
 
+def recover_empty(
+    *, quarantine: Path, receipt: Path, receipt_id: str,
+    database_evidence: dict,
+) -> dict:
+    """Acknowledge only a proven pre-admission failure, leaving last-run intact."""
+    marker = read_private_json(quarantine)
+    if marker != {"receipt_id": receipt_id, "state": "worker_started"}:
+        raise RuntimeError("pre-admission quarantine identity changed")
+    binding = database_evidence.get("receipt_binding") or {}
+    database = database_evidence.get("database") or {}
+    if not (
+        RECEIPT_ID.fullmatch(receipt_id)
+        and database_evidence.get("ok") is True
+        and database_evidence.get("mode") == "recover-empty"
+        and binding == {"exact": True, "receipt_id": receipt_id, "run_id": None}
+        and all(database.get(field) == 0 for field in (
+            "open_runs", "open_windows", "open_trial_reservations",
+            "open_rolling_reservations",
+        ))
+    ):
+        raise RuntimeError("database did not prove zero admitted work")
+    if receipt.exists() or receipt.is_symlink():
+        document = read_private_json(receipt)
+        if not (
+            document.get("ok") is True
+            and document.get("no_run_admitted") is True
+            and document.get("receipt_id") == receipt_id
+            and (document.get("database_recovery") or {}).get("receipt_binding")
+                == binding
+        ):
+            raise RuntimeError("existing pre-admission receipt differs")
+    else:
+        document = {
+            "ok": True,
+            "no_run_admitted": True,
+            "receipt_id": receipt_id,
+            "finished_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+            "database_recovery": database_evidence,
+        }
+        write_private_json(receipt, document)
+    if read_private_json(quarantine) != marker:
+        raise RuntimeError("pre-admission quarantine changed before acknowledgement")
+    quarantine.unlink()
+    directory = os.open(quarantine.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return document
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--quarantine", required=True)
     parser.add_argument("--receipt", required=True)
-    parser.add_argument("--last-run", required=True)
+    parser.add_argument("--last-run")
     parser.add_argument("--receipt-id", required=True)
-    parser.add_argument("--run-id", type=int, required=True)
-    parser.add_argument("--release-sha", required=True)
+    parser.add_argument("--run-id", type=int)
+    parser.add_argument("--release-sha")
     parser.add_argument("--database-evidence", required=True)
+    parser.add_argument("--empty", action="store_true")
     args = parser.parse_args()
+    if args.empty:
+        if args.run_id is not None or args.release_sha is not None or args.last_run is not None:
+            parser.error("pre-admission recovery rejects run identity and last-run")
+        document = recover_empty(
+            quarantine=Path(args.quarantine), receipt=Path(args.receipt),
+            receipt_id=args.receipt_id,
+            database_evidence=read_private_json(Path(args.database_evidence)),
+        )
+        print(json.dumps({
+            "ok": True, "receipt_id": document["receipt_id"],
+            "no_run_admitted": True,
+        }, sort_keys=True))
+        return 0
+    if args.run_id is None or args.release_sha is None or args.last_run is None:
+        parser.error("completed-run recovery requires run, release and last-run")
     document = recover(
         quarantine=Path(args.quarantine), receipt=Path(args.receipt),
         last_run=Path(args.last_run), receipt_id=args.receipt_id,
