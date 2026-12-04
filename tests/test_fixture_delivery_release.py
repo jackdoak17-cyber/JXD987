@@ -197,7 +197,6 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
 
     def test_verified_noop_writes_health_evidence_but_no_projection_rows(self) -> None:
         cursor = Mock()
-        cursor.fetchone.return_value = ("run-id",)
         cursor.rowcount = 1
         report = {"components": {}}
         fingerprint = {
@@ -215,6 +214,7 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
             "max_age_minutes": 540,
         }
         pin_expires_at = datetime(2026, 10, 7, 14, 1, tzinfo=UTC)
+        cursor.fetchone.side_effect = [("run-id",)] * 3 + [(pin_expires_at,)]
 
         record_verified_noop(
             cursor,
@@ -237,7 +237,7 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
         self.assertNotIn("insert into public.fixture_delivery_odds", queries)
         self.assertIn("fixture_delivery_refresh_runs", queries)
         self.assertIn("health_checked_at = now()", queries)
-        self.assertIn("pin_expires_at = %s", queries)
+        self.assertIn("pin_expires_at = greatest(pin_expires_at, %s)", queries)
         self.assertTrue(report["verified_noop"])
         self.assertEqual(report["pin_expires_at"], pin_expires_at.isoformat())
         self.assertEqual(report["projection_rows_written"], 0)

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import math
 import os
 import re
 import sqlite3
@@ -13,11 +14,91 @@ import socket
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterable, List
 
 SCHEMA_VERSION = 1
 SOURCE = "odds_api_provider_response"
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{5,179}$")
+
+
+def iso_utc(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    else:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def observation_from_row(row: Dict[str, Any], observed_at: str) -> Dict[str, Any]:
+    return {
+        "fixture_id": int(row["fixture_id"]),
+        "bookmaker_id": int(row["bookmaker_id"]),
+        "market_key": str(row["market_key"]),
+        "selection_key": str(row["selection_key"]),
+        "participant_type": row.get("participant_type"),
+        "participant_id": row.get("participant_id"),
+        "line": row.get("line"),
+        "price_decimal": float(row["price_decimal"]),
+        "source_last_updated_at": iso_utc(row.get("last_updated_at")),
+        "observed_at": iso_utc(observed_at),
+    }
+
+
+def is_verifiable_quote_row(row: Dict[str, Any]) -> bool:
+    try:
+        price = float(row["price_decimal"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return math.isfinite(price) and 1 < price <= 500
+
+
+def deduplicate_observations(quotes: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    latest: Dict[tuple[Any, ...], Dict[str, Any]] = {}
+    for quote in quotes:
+        identity = (
+            quote.get("fixture_id"), quote.get("bookmaker_id"),
+            quote.get("market_key"), quote.get("selection_key"),
+            quote.get("participant_type") or "team",
+            quote.get("participant_id") if quote.get("participant_id") is not None else 0,
+            quote.get("line") if quote.get("line") is not None else -9999,
+        )
+        current = latest.get(identity)
+        if current is None or str(quote.get("observed_at")) > str(current.get("observed_at")):
+            latest[identity] = quote
+    return list(latest.values())
+
+
+def write_observation_document(
+    path: Path,
+    *,
+    run_id: str,
+    lane: str,
+    quotes: Iterable[Dict[str, Any]],
+    errors: Iterable[str] = (),
+) -> None:
+    if not RUN_ID_RE.fullmatch(run_id):
+        raise ValueError("invalid verification run id")
+    document = {
+        "schema_version": SCHEMA_VERSION,
+        "source": SOURCE,
+        "run_id": run_id,
+        "lane": lane,
+        "generated_at": iso_utc(utc_now()),
+        "quotes": deduplicate_observations(quotes),
+        "errors": list(errors),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    if path.suffix == ".gz":
+        with gzip.open(temporary, "wt", encoding="utf-8") as handle:
+            json.dump(document, handle, separators=(",", ":"), sort_keys=True)
+    else:
+        temporary.write_text(json.dumps(document, separators=(",", ":"), sort_keys=True), encoding="utf-8")
+    os.replace(temporary, path)
 CUSTOMER_MARKETS = {
     "moneyline", "double_chance", "draw_no_bet", "goals_over_under",
     "goals_over_under_first_half", "btts", "match_shots",
@@ -87,6 +168,11 @@ def validate_document(document: Dict[str, Any]) -> List[Dict[str, Any]]:
         identities.add(identity)
         quotes.append(quote)
     return quotes
+
+
+# The P3 matcher and its evidence tests still use the original helper names.
+_load = load_document
+_validate = validate_document
 
 
 def _decimal_key(value: Any) -> str:
