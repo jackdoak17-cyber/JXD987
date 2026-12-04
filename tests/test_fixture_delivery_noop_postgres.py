@@ -210,7 +210,7 @@ class FixtureDeliveryNoopPostgresTests(unittest.TestCase):
         self.assertEqual(release_id, RELEASE_ID)
         self.assertTrue(lease_current)
         self.assertEqual(stored_fingerprint, fingerprint)
-        self.assertEqual((zero_writes, run_count), (8, 8))
+        self.assertEqual((zero_writes, run_count), (6, 6))
         self.assertTrue(report["verified_noop"])
         self.assertEqual(report["projection_rows_written"], 0)
         self.assertEqual(report["projection_rows_verified"]["metrics"], 88)
@@ -275,6 +275,43 @@ class FixtureDeliveryNoopPostgresTests(unittest.TestCase):
         self.assertGreater(recovered, before)
         self.assertTrue(report["verified_noop"])
         self.assertEqual(report["projection_rows_written"], 0)
+
+    def test_verified_noop_preserves_longer_reader_retention_pin(self) -> None:
+        report = {"components": {}}
+        fingerprint = {
+            "version": 1,
+            "algorithm_version": "fixture-delivery-v1",
+            "sha256": "verified-semantic-snapshot",
+            "requested_start": "2026-10-20",
+            "requested_end": "2026-12-02",
+        }
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "update public.fixture_delivery_releases "
+                "set pin_expires_at = now() + interval '8 hours' "
+                "where id = %s returning pin_expires_at",
+                (RELEASE_ID,),
+            )
+            reader_pin = cur.fetchone()[0]
+            freshness = verify_fixture_source_freshness(cur, 540)
+            validate_schedule_projection(
+                cur,
+                [{"id": 1001, "status": "NS", "status_code": "NS", "home_score": None, "away_score": None}],
+                RELEASE_ID,
+            )
+            counts = validate_release_components(cur, RELEASE_ID, [1001])
+            record_verified_noop(
+                cur, RELEASE_ID, date(2026, 10, 20), date(2026, 12, 2),
+                1, 1, fingerprint, freshness, counts,
+                bounded_release_pin_expires_at(freshness), report,
+            )
+            cur.execute(
+                "select pin_expires_at from public.fixture_delivery_releases where id = %s",
+                (RELEASE_ID,),
+            )
+            retained_pin = cur.fetchone()[0]
+        self.assertEqual(retained_pin, reader_pin)
+        self.assertEqual(report["pin_expires_at"], reader_pin.isoformat())
 
     def test_incomplete_projection_is_not_eligible_for_renewal(self) -> None:
         with self.conn.cursor() as cur:
