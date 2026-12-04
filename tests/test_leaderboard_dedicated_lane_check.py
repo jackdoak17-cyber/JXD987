@@ -9,11 +9,14 @@ from scripts.leaderboard_dedicated_lane_check import (
     MAX_DATABASE_WINDOW_TEMP_BYTES,
     MAX_RECOVERY_TEMP_BYTES,
     MAX_RESOURCE_EVIDENCE_AGE_SECONDS,
+    MAX_SOURCE_ADMISSION_AGE_SECONDS,
     MAX_RUN_TEMP_BYTES,
     MAX_RUN_DURATION_SECONDS,
     MAX_RUN_WAL_BYTES,
     P95,
     RETIRED_ROLLING_TEMP_FAILURE,
+    SOURCE_EVIDENCE_FAILURE,
+    discover_recovery_run,
     validate_after,
     validate_before,
     validate_recovery,
@@ -34,7 +37,10 @@ def snapshot():
             "backfill_enabled": False,
             "resource_paused": True,
             "resource_pause_reason": P95,
-            "resource_guard": {"ok": False, "breaches": [P95]},
+            "resource_guard": {
+                "ok": False, "breaches": [P95],
+                "source_ingestion_release_id": "source-a",
+            },
         },
         "database": {
             "database_name": "postgres",
@@ -73,7 +79,9 @@ def test_preflight_accepts_only_the_reviewed_p95_lane_envelope():
 def test_preflight_accepts_the_fully_green_resource_envelope():
     value = snapshot()
     value["status"].update({"resource_paused": False, "resource_pause_reason": None})
-    value["status"]["resource_guard"] = {"ok": True, "breaches": []}
+    value["status"]["resource_guard"] = {
+        "ok": True, "breaches": [], "source_ingestion_release_id": "source-a",
+    }
     result = validate_before(value, RELEASE)
     assert result["resource_envelope"] == "green"
 
@@ -101,9 +109,26 @@ def test_preflight_fails_closed_on_each_changed_condition(section, field, value,
         validate_before(value_snapshot, RELEASE)
 
 
-def test_preflight_keeps_a_completed_matching_source_cycle_valid_for_backlog_drain():
+def test_preflight_defers_when_the_latest_source_cycle_is_stale():
     value = snapshot()
     value["source"]["latest_observed_at"] = NOW - dt.timedelta(hours=2)
+    with pytest.raises(RuntimeError, match="stale for worker admission"):
+        validate_before(value, RELEASE)
+
+
+def test_preflight_keeps_margin_before_the_database_source_ttl():
+    assert MAX_SOURCE_ADMISSION_AGE_SECONDS == 14 * 60 + 30
+    value = snapshot()
+    value["source"]["latest_observed_at"] = (
+        dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=14, seconds=50)
+    )
+    with pytest.raises(RuntimeError, match="stale for worker admission"):
+        validate_before(value, RELEASE)
+
+
+def test_preflight_accepts_low_confidence_samples_from_a_recent_importer():
+    value = snapshot()
+    value["source"].update({"sample_count": 0, "release_id": None})
     assert validate_before(value, RELEASE)["ok"] is True
 
 
@@ -161,6 +186,30 @@ def test_resource_evidence_preflight_rejects_an_untrusted_file(tmp_path):
         validate_resource_evidence(path, NOW)
 
 
+def test_automatic_recovery_requires_one_exact_reviewed_run():
+    class Cursor:
+        def __init__(self, rows): self.rows = rows
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def execute(self, *_args): return None
+        def fetchall(self): return self.rows
+
+    class Connection:
+        def __init__(self, rows): self.rows = rows
+        def cursor(self, **_kwargs): return Cursor(self.rows)
+
+    receipt_id = "20261203T080608Z-afcae5816df8b0f9"
+    assert discover_recovery_run(
+        Connection([{"run_id": 2741, "release_sha": RELEASE}]),
+        RELEASE, receipt_id,
+    ) == 2741
+    for rows in ([], [{"run_id": 2741, "release_sha": RELEASE},
+                     {"run_id": 2742, "release_sha": RELEASE}],
+                 [{"run_id": 2741, "release_sha": "b" * 40}]):
+        with pytest.raises(RuntimeError, match="uniquely match"):
+            discover_recovery_run(Connection(rows), RELEASE, receipt_id)
+
+
 def test_dedicated_wrapper_uses_the_steady_two_lock_scheduler():
     wrapper = (Path(__file__).parents[1] / "scripts/vps/run_leaderboard_dedicated_lane.sh").read_text(
         encoding="utf-8"
@@ -174,13 +223,15 @@ def test_dedicated_wrapper_uses_the_steady_two_lock_scheduler():
     assert 'flock -n 9' in wrapper
     assert 'run_with_database_heavy_lock 0 run_one' in wrapper
     assert "--fixture-limit 50 --max-seconds 180" in wrapper
-    assert "--capture-limit 50 --cohort-limit 8 --job-limit 50" in wrapper
+    assert "--capture-limit 25 --cohort-limit 8 --job-limit 25" in wrapper
     assert '--league-ids "8,9,82,301,384,564"' in wrapper
     assert "LEADERBOARD_DEDICATED_LANE_COHORT" in wrapper
     assert '--cohort-limit 1' in wrapper
     assert '"${scope_args[@]}"' in wrapper
     assert MAX_RUN_DURATION_SECONDS == 185
     assert "--recover-completed" in wrapper
+    assert "recover-auto" in wrapper
+    assert "AUTO-RECOVERED" in wrapper
     assert "leaderboard_dedicated_lane_recovery.py" in wrapper
     assert "--receipt-id \"$recovery_receipt_id\"" in wrapper
     assert '--release-sha "$recovery_release_sha"' in wrapper
@@ -431,7 +482,7 @@ def test_recovery_has_a_separate_bounded_temp_ceiling_for_committed_work():
         )
 
 
-def test_recovery_acknowledges_only_the_retired_rolling_temp_control_failure():
+def test_recovery_acknowledges_only_completed_known_guard_failures():
     value = snapshot()
     value["status"].update({"resource_paused": False, "resource_pause_reason": None})
     value["status"]["resource_guard"] = {"ok": True, "breaches": []}
@@ -467,6 +518,10 @@ def test_recovery_acknowledges_only_the_retired_rolling_temp_control_failure():
         value, Connection(RETIRED_ROLLING_TEMP_FAILURE), RELEASE, 2668, receipt_id,
     )
     assert result["acknowledged_failure"] == RETIRED_ROLLING_TEMP_FAILURE
+    source_result = validate_recovery(
+        value, Connection(SOURCE_EVIDENCE_FAILURE), RELEASE, 2668, receipt_id,
+    )
+    assert source_result["acknowledged_failure"] == SOURCE_EVIDENCE_FAILURE
     with pytest.raises(RuntimeError, match="recorded a failure"):
         validate_recovery(
             value, Connection("some other failure"), RELEASE, 2668, receipt_id,

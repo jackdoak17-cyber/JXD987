@@ -699,6 +699,29 @@ def test_rolling_generation_only_selects_the_capture_cohort(monkeypatch):
     assert result == {"cohorts": 1, "jobs": 1, "published": 1}
 
 
+def test_six_league_generation_budget_reaches_a_second_cohort(monkeypatch):
+    jobs = []
+    monkeypatch.setattr(
+        worker_module, "pending_cohorts",
+        lambda *_a, **_kw: [(8, 2026), (9, 2026)],
+    )
+    monkeypatch.setattr(worker_module, "reconcile_cohort_source_changes", lambda *_a: 0)
+    monkeypatch.setattr(worker_module, "ensure_generation", lambda _c, league, _s: league)
+    monkeypatch.setattr(
+        worker_module, "process_generation_job",
+        lambda _c, generation, _w: jobs.append(generation) or True,
+    )
+    monkeypatch.setattr(worker_module, "finish_generation", lambda *_a: False)
+    result = worker_module.process_generations(
+        FakeConnection(FakeCursor()), "worker", 2, 25,
+        RunBudget.create(25, MAX_SECONDS_PER_RUN), False,
+        guard_check=lambda *_a: {"ok": True},
+        league_ids=(8, 9),
+    )
+    assert jobs == [8] * 5 + [9] * 5
+    assert result == {"cohorts": 2, "jobs": 10, "published": 0}
+
+
 def test_generation_reconciles_all_cohort_sources_before_manifest(monkeypatch):
     events = []
     monkeypatch.setattr(worker_module, "pending_cohorts", lambda *_a: [(648, 23265)])
@@ -1200,31 +1223,22 @@ def test_failed_active_generation_remains_fatal():
         finish_generation(FakeConnection(cursor), 1000016)
 
 
-def test_pending_cohorts_defer_both_recorded_and_current_dirty_cohorts():
+def test_pending_cohorts_can_publish_a_frozen_cursor_while_new_capture_waits():
     cursor = CohortCursor()
     assert pending_cohorts(FakeConnection(cursor), 3) == [(271, 27897)]
     query, params = cursor.executed[0]
     assert params == (3,)
-    assert "fixture_capture_queue queue" in query
-    assert "fixture_source_versions recorded" in query
-    assert "public.fixtures current_fixture" in query
-    assert (
-        "(recorded.league_id, recorded.season_id) = "
-        "(cursor.league_id, cursor.season_id)"
-    ) in query
-    assert (
-        "(current_fixture.league_id, current_fixture.season_id) = "
-        "(cursor.league_id, cursor.season_id)"
-    ) in query
+    assert "fixture_capture_queue" not in query
+    assert "committed_version > coalesce(publication.published_cursor, 0)" in query
 
 
-def test_pending_cohorts_can_select_one_exact_target_without_changing_dirty_guard():
+def test_pending_cohorts_can_select_one_exact_target():
     cursor = CohortCursor()
     assert pending_cohorts(FakeConnection(cursor), 1, 271, 27897) == [(271, 27897)]
     query, params = cursor.executed[0]
     assert params == (271, 27897, 1)
     assert "(cursor.league_id,cursor.season_id)=(%s,%s)" in query
-    assert "fixture_capture_queue queue" in query
+    assert "fixture_capture_queue" not in query
     with pytest.raises(ValueError, match="league and season together"):
         pending_cohorts(FakeConnection(cursor), 1, 271, None)
 
@@ -1238,6 +1252,8 @@ def test_pending_cohorts_can_be_pinned_to_the_six_launch_leagues():
     )
     query, params = cursor.executed[0]
     assert "cursor.league_id = any(%s::integer[])" in query
+    assert "partition by cursor.league_id" in query
+    assert "order by league_rank, updated_at, league_id, season_id" in query
     assert params == (list(LEADERBOARD_LAUNCH_LEAGUE_IDS), 6)
     with pytest.raises(ValueError, match="cannot combine"):
         pending_cohorts(

@@ -20,6 +20,10 @@ P95 = "source_ingestion_processing_p95_regressed_gt_10pct"
 RETIRED_ROLLING_TEMP_FAILURE = (
     "leaderboard shadow resource guard paused processing: rolling_temp_bytes_limit"
 )
+SOURCE_EVIDENCE_FAILURE = (
+    "leaderboard shadow resource guard paused processing: "
+    "source_ingestion_execution_evidence_missing_stale_or_undersampled"
+)
 MIB = 1024 * 1024
 # The provider advances this disk observation about every six minutes.  The
 # two-minute host poll and one-minute lane cron can meet at the exact four-
@@ -27,6 +31,9 @@ MIB = 1024 * 1024
 # Keep a 30-second scheduling margin while still leaving 30 seconds before
 # refresh_external_resource_evidence_v2's unchanged five-minute hard limit.
 MAX_RESOURCE_EVIDENCE_AGE_SECONDS = 4 * 60 + 30
+# The SQL refresh uses a strict 15-minute admission TTL. Leave 30 seconds
+# for the wrapper to start the worker after its read-only preflight.
+MAX_SOURCE_ADMISSION_AGE_SECONDS = 14 * 60 + 30
 MAX_RUN_DURATION_SECONDS = 185
 MAX_RUN_WAL_BYTES = 128 * MIB
 # Exact statement attribution can use the tight steady-state ceiling. The
@@ -136,18 +143,13 @@ def validate_before(
         and (green or p95_yellow)
     ):
         raise RuntimeError("pipeline state is outside the green-or-p95 lane envelope")
-    if source.get("latest_status") != "success" or source.get("latest_release_id") != source.get("release_id"):
+    if (source.get("latest_status") != "success"
+            or source.get("latest_release_id") != guard.get("source_ingestion_release_id")):
         raise RuntimeError("latest source cycle is not a successful matching release")
-    if source.get("sample_count", 0) < 20:
-        raise RuntimeError("source evidence is undersampled")
-    # A completed matching source cycle remains valid admission evidence. Its
-    # age is not a concurrency control: the canonical/heavy locks and active
-    # database checks below prevent overlap, while the independent disk
-    # observation has its own strict freshness limit. Expiring this success
-    # after five minutes could strand freshly accepted fixtures until another
-    # source batch happened to do work, violating the 15-minute publish target.
     if source_age < 0:
         raise RuntimeError("latest source cycle is in the future")
+    if source_age > MAX_SOURCE_ADMISSION_AGE_SECONDS:
+        raise RuntimeError("latest source cycle is stale for worker admission")
     if (database["database_name"], database["database_user"], database["network_connection"]) != (
         "postgres", "postgres", True,
     ):
@@ -172,7 +174,7 @@ def validate_before(
 def validate_after(
     snapshot: dict, connection, release_sha: str, run_id: int,
     *, max_temp_bytes: int | None = None,
-    allowed_failure_summary: str | None = None,
+    allowed_failure_summaries: tuple[str, ...] = (),
 ) -> dict:
     with connection.cursor(cursor_factory=RealDictCursor) as cursor:
         cursor.execute("""
@@ -190,9 +192,8 @@ def validate_after(
     if duration > MAX_RUN_DURATION_SECONDS:
         raise RuntimeError("dedicated-lane run exceeded its bounded duration")
     allowed_failure = (
-        allowed_failure_summary is not None
-        and run["failed_count"] == 1
-        and run["failure_summary"] == allowed_failure_summary
+        run["failed_count"] == 1
+        and run["failure_summary"] in allowed_failure_summaries
     )
     if (run["failed_count"] != 0 or run["failure_summary"] is not None) and not allowed_failure:
         raise RuntimeError("dedicated-lane run recorded a failure")
@@ -261,7 +262,10 @@ def validate_recovery(
     result = validate_after(
         snapshot, connection, run_release_sha, run_id,
         max_temp_bytes=MAX_RECOVERY_TEMP_BYTES,
-        allowed_failure_summary=RETIRED_ROLLING_TEMP_FAILURE,
+        allowed_failure_summaries=(
+            RETIRED_ROLLING_TEMP_FAILURE,
+            SOURCE_EVIDENCE_FAILURE,
+        ),
     )
     with connection.cursor(cursor_factory=RealDictCursor) as cursor:
         cursor.execute("""
@@ -300,16 +304,43 @@ def validate_recovery(
     return result
 
 
+def discover_recovery_run(
+    connection, release_sha: str, receipt_id: str,
+    previous_release_sha: str | None = None,
+) -> int:
+    """Bind one retained receipt to exactly one durable database run."""
+    match = re.fullmatch(r"(\d{8}T\d{6}Z)-[0-9a-f]{16}", receipt_id)
+    if not match:
+        raise RuntimeError("automatic recovery requires a valid receipt identity")
+    started_at = dt.datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(
+        tzinfo=dt.timezone.utc,
+    )
+    with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+        cursor.execute("""
+            select run_id,release_sha
+            from leaderboard_shadow_v1.worker_runs
+            where started_at >= %s - interval '1 second'
+              and started_at <= %s + interval '30 seconds'
+            order by started_at,run_id
+        """, (started_at, started_at))
+        candidates = list(cursor.fetchall())
+    if len(candidates) != 1 or candidates[0]["release_sha"] not in {
+        release_sha, previous_release_sha,
+    }:
+        raise RuntimeError("retained receipt does not uniquely match a reviewed worker run")
+    return int(candidates[0]["run_id"])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("before", "after", "recover"))
+    parser.add_argument("mode", choices=("before", "after", "recover", "recover-auto"))
     parser.add_argument("--run-id", type=int)
     parser.add_argument("--receipt-id")
     args = parser.parse_args()
     if (args.mode in {"after", "recover"}) != (args.run_id is not None):
-        parser.error("after/recover modes require --run-id and before mode rejects it")
-    if (args.mode == "recover") != (args.receipt_id is not None):
-        parser.error("recover mode requires --receipt-id and other modes reject it")
+        parser.error("after/recover modes require --run-id and other modes reject it")
+    if (args.mode in {"recover", "recover-auto"}) != (args.receipt_id is not None):
+        parser.error("recovery modes require --receipt-id and other modes reject it")
     release_sha = os.environ.get("LEADERBOARD_SHADOW_RELEASE_SHA", "")
     previous_release_sha = os.environ.get("LEADERBOARD_DEDICATED_LANE_PREVIOUS_RELEASE_SHA")
     if not re.fullmatch(r"[0-9a-f]{40}", release_sha):
@@ -319,7 +350,7 @@ def main() -> int:
     dsn = os.environ.get("SUPABASE_DB_URL_SESSION") or os.environ.get("SUPABASE_DB_URL")
     if not dsn:
         raise RuntimeError("database URL is required")
-    if args.mode == "before":
+    if args.mode in {"before", "recover", "recover-auto"}:
         resource_evidence = os.environ.get("LEADERBOARD_SHADOW_RESOURCE_EVIDENCE_FILE", "")
         if not resource_evidence:
             raise RuntimeError("disk resource evidence path is required")
@@ -330,6 +361,10 @@ def main() -> int:
         application_name="oddssearch-leaderboard-dedicated-lane-check",
     ) as connection:
         snapshot = database_snapshot(connection)
+        if args.mode == "recover-auto":
+            args.run_id = discover_recovery_run(
+                connection, release_sha, args.receipt_id, previous_release_sha,
+            )
         result = (
             validate_before(snapshot, release_sha, previous_release_sha)
             if args.mode == "before"
@@ -337,7 +372,7 @@ def main() -> int:
                 snapshot, connection, release_sha, args.run_id, args.receipt_id,
                 previous_release_sha,
             )
-            if args.mode == "recover"
+            if args.mode in {"recover", "recover-auto"}
             else validate_after(snapshot, connection, release_sha, args.run_id)
         )
     print(json.dumps(safe(result), sort_keys=True, default=str))
