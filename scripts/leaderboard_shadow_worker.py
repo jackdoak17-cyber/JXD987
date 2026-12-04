@@ -435,7 +435,7 @@ def recover_unfinished_worker_runs(conn) -> dict[str, Any]:
             return cur.fetchone()["evidence"]
 
 
-def prune_published_staging(conn, max_rows: int = 5000) -> int:
+def prune_published_staging(conn, max_rows: int = 2000) -> int:
     """Reuse staging space only after the database verifies published copies."""
     with conn:
         with conn.cursor() as cur:

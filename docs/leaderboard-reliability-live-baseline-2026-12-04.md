@@ -127,12 +127,15 @@ Completed-run recovery still requires its stronger green resource evidence.
   are older than 30 days. No active-generation staging rows appeared in that
   grouped result. Deleting old rows would stop their reuse from growing the
   table, but physical relation size would require a separate reclamation step.
-  The isolated worker now attempts a verified, bounded 5,000-row published
-  staging prune per scheduled run. At a 15-minute cadence that is a maximum
-  of 480,000 rows/day, above the observed approximate 122,000 rows/day of
-  older-than-seven-day staging. It would take at least 41 hours to remove
-  the present 811,359 eligible rows if every scheduled slot runs and every
-  batch reaches its limit. The SQL now selects verified generations before
+  The live crontab offers 48 dedicated-lane slots per hour, although shared
+  locks and the three-minute run ceiling reduce the number that can start.
+  The isolated worker now attempts a verified, bounded 2,000-row published
+  staging prune per successful run. At 20 successful runs per hour this is
+  40,000 rows/hour, above the rough 5,000 rows/hour aging into retention;
+  the present 811,359 eligible rows would take about 23 hours to remove
+  while new rows age into the seven-day retention window at that rate.
+  The SQL allows at most 5,000 per call for supervised tuning after a
+  measured finite trial. It now selects verified generations before
   its 20-generation bound, so one corrupt old generation cannot block all
   later eligible ones. A measured finite trial must establish actual delete
   latency, WAL and sustained drain; physical bytes may not fall immediately.
