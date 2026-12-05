@@ -34,7 +34,11 @@ class FakeSportMonksClient:
         self.calls.append(endpoint)
         ids = [int(value) for value in endpoint.rsplit("/", 1)[1].split(",")]
         returned = self.responses.get(endpoint, ids)
-        rows = [{"id": fixture_id, "statistics": [], "lineups": []} for fixture_id in returned]
+        rows = [
+            {"id": fixture_id, "statistics": [], "lineups": [],
+             "periods": [{"id": fixture_id * 10, "sort_order": 2, "ended": 1730000000}]}
+            for fixture_id in returned
+        ]
         return {"data": rows if "/multi/" in endpoint else rows[0]}
 
 
@@ -449,6 +453,8 @@ def test_bulk_fetch_preserves_each_fixture_and_reports_one_http_call(monkeypatch
     assert errors == {}
     assert calls == 1
     assert FakeSportMonksClient.calls == ["fixtures/multi/101,202"]
+    assert "periods" in queue.DETAIL_INCLUDE.split(";")
+    assert fetched[101]["periods"][0]["ended"] == 1730000000
 
 
 def test_bulk_fetch_keeps_provider_omissions_per_fixture(monkeypatch) -> None:

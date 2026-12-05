@@ -219,14 +219,10 @@ def provider_payload_hash(data: dict[str, Any]) -> str:
 def normalized_provider_payload(data: dict[str, Any]) -> dict[str, Any]:
     """Canonicalize provider-owned collections before revision comparison."""
     normalized = dict(data)
-    if "periods" in data:
-        # The bulk reconciler does not request periods. Preserve its existing
-        # revision hash rather than turning every unchanged recheck into a
-        # synthetic correction when this normalizer is deployed.
-        normalized["periods"] = sorted(
-            [item for item in data.get("periods") or [] if isinstance(item, dict)],
-            key=lambda item: (_int(item.get("sort_order")) or 0, _int(item.get("id")) or 0),
-        )
+    # Period end proves the publication deadline but does not change a ranking
+    # fact. Keep the existing bulk revision hash when the normal fetch starts
+    # requesting periods; persist the full payload as source evidence.
+    normalized.pop("periods", None)
     statistics = [item for item in data.get("statistics") or [] if isinstance(item, dict)]
     normalized["statistics"] = sorted(
         statistics,
