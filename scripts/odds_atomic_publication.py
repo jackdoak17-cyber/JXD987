@@ -169,7 +169,9 @@ class AtomicOddsPublication:
             cur.execute(
                 """
                 create temp table odds_pre_usable on commit drop as
-                with future_raw as materialized (
+                -- Keep the full quote guard; allow the exact verification join
+                -- to filter future quotes before they fill a worktable.
+                with future_raw as not materialized (
                   select o.fixture_id, o.bookmaker_id, o.market_key, o.selection_key,
                          coalesce(o.line, -9999::numeric) as line_key,
                          o.price_decimal, o.last_updated_at, f.starting_at,
@@ -181,7 +183,7 @@ class AtomicOddsPublication:
                     and o.market_key = any(%s)
                     and o.price_decimal > 1 and o.price_decimal <= 500
                 ),
-                recent_verifications as materialized (
+                recent_verifications as not materialized (
                   select v.fixture_id, v.bookmaker_id, v.market_key, v.selection_key,
                          v.participant_type, v.participant_id, v.line_key, v.price_decimal,
                          v.source_last_updated_at, v.last_verified_at

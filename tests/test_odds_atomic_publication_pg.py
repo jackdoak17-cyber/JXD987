@@ -189,7 +189,8 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         }
         (self.spool / "pending" / "p2-test.json").write_text(json.dumps(document))
 
-    def publish(self, inject_after_reconcile: bool = False) -> None:
+    def publish(self, inject_after_reconcile: bool = False,
+                complete_snapshot: bool = False) -> None:
         context = AtomicOddsPublication(
             "delivery", self.url, self.sqlite_db, [384], self.spool,
         )
@@ -206,6 +207,8 @@ class AtomicOddsPostgresTests(unittest.TestCase):
             stage_and_upsert(
                 self.url, self.csv_path, "test", [384], 0, 14,
                 ["moneyline"], False, None, None, True, atomic_context=context,
+                complete_snapshot=complete_snapshot,
+                publication_bookmaker_ids=[2] if complete_snapshot else None,
             )
             context.mark_committed()
             context.finalize()
@@ -355,6 +358,45 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         self.assertEqual(self.identities(), ("2.5", "2.5", "2.5"))
         self.assertTrue((self.spool / "processed" / "p2-test.json").exists())
         self.assertFalse((self.spool / "pending" / "p2-test.json").exists())
+
+    def test_empty_complete_snapshot_can_remove_prior_usable_quote(self) -> None:
+        self.csv_path.write_text(
+            "fixture_id,bookmaker_id,market_key,selection_key,line,price_decimal,"
+            "price_american,participant_type,participant_id,last_updated_at\n"
+        )
+        self.publish(complete_snapshot=True)
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select count(*) from public.odds_outcomes where fixture_id=1001")
+                self.assertEqual(cur.fetchone()[0], 0)
+
+    def test_partial_complete_snapshot_preserves_independent_bookmaker(self) -> None:
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    insert into public.odds_outcomes
+                      (fixture_id,bookmaker_id,market_key,selection_key,line,
+                       price_decimal,price_american,participant_type,participant_id,last_updated_at)
+                    values (1001,2,'moneyline','away',null,3.0,200,'team',22,%s),
+                           (1001,4,'moneyline','home',null,9.0,800,'team',11,%s)
+                """, (SOURCE_OLD, SOURCE_OLD))
+                cur.execute("""
+                    insert into public.odds_quote_verifications values
+                      (1001,2,'moneyline','away','team',22,-9999,3.0,%s,
+                       now()-interval '10 minutes','old-run-away'),
+                      (1001,4,'moneyline','home','team',11,-9999,9.0,%s,
+                       now()-interval '10 minutes','independent-run')
+                """, (SOURCE_OLD, SOURCE_OLD))
+        self.observation()
+        self.publish(complete_snapshot=True)
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    select bookmaker_id,selection_key,price_decimal::text
+                    from public.odds_outcomes where fixture_id=1001
+                    order by bookmaker_id,selection_key
+                """)
+                self.assertEqual(cur.fetchall(), [(2, "home", "2.5"), (4, "home", "9.0")])
 
     def test_complete_snapshot_deletes_bookmaker_scope_absent_from_stage(self) -> None:
         with psycopg2.connect(self.url) as conn:
