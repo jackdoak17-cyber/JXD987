@@ -677,10 +677,27 @@ def candidate_target_fixture_ids(
             # rechecks, or accepted revalidation. Requiring
             # both the scheduled due time and fifteen elapsed minutes prevents
             # an older target schedule from bypassing a changed-payload wait.
+            # Once a retained provider snapshot proves the finish time, serve
+            # due confirmations in deadline order from 45 minutes onward.
+            # This gives the bounded source and publisher several normal
+            # windows before the 90-minute customer deadline, while preserving
+            # the provider stability and canonical lease requirements.
             query = f"""
                 select f.id
                   from public.fixtures f
                   left join public.fixture_detail_delivery_status d on d.fixture_id = f.id
+                  left join lateral (
+                    select leaderboard_shadow_v1.fixture_verified_finished_at_v1(
+                             s.payload,
+                             coalesce(nullif(btrim(f.status_code),''),f.status,''),
+                             f.starting_at,s.fetched_at
+                           ) as finished_at
+                      from public.fixture_detail_snapshots s
+                     where s.fixture_id=f.id
+                       and d.provider_finished is true
+                       and d.accepted_snapshot_id is null
+                     order by s.fetched_at desc limit 1
+                  ) finish on true
                  where {' and '.join(clauses)}
                    and f.starting_at >= now() - interval '8 hours'
                    and f.starting_at <= now()
@@ -707,7 +724,12 @@ def candidate_target_fixture_ids(
                            <= now() - interval '2 minutes'
                      )
                    )
-                 order by case when d.fixture_id is null then 0 else 1 end,
+                 order by case
+                            when finish.finished_at <= now() - interval '45 minutes' then 0
+                            when d.fixture_id is null then 1
+                            else 2
+                          end,
+                          finish.finished_at,
                           coalesce(d.next_attempt_at, f.starting_at), f.id
                  limit %s
             """
@@ -724,20 +746,45 @@ def candidate_target_fixture_ids(
         # A finished match must get its first detail read and any stable
         # provider-sparse confirmation before old backfill/revalidation cohorts
         # consume every two-cohort source batch. Select one due row per recent
-        # league-season, so the cap admits two different current-match cohorts.
+        # league-season, except a second due confirmation in a cohort with a
+        # verified finish at least 45 minutes ago. Earliest verified finish
+        # leads the bounded queue, so one league's live deadlines are not
+        # displaced by older due timestamps in unrelated cohorts.
         # Every fifth quarter-hour window remains available to the ordinary
         # new/retry lanes even during a sustained live slate.
         live_query = f"""
-            select live.id
+            select live.id,live.deadline_priority
               from (
                 select f.id, f.league_id, f.season_id,
                        coalesce(d.next_attempt_at, f.starting_at) as due_at,
+                       finish.finished_at,
+                       case
+                         when finish.finished_at <= now() - interval '45 minutes' then 0
+                         else 1
+                       end as deadline_priority,
                        row_number() over (
                          partition by f.league_id, f.season_id
-                         order by coalesce(d.next_attempt_at, f.starting_at), f.id
+                         order by case
+                                    when finish.finished_at <= now() - interval '45 minutes' then 0
+                                    else 1
+                                  end,
+                                  finish.finished_at,
+                                  coalesce(d.next_attempt_at, f.starting_at), f.id
                        ) as cohort_rank
                   from public.fixtures f
                   left join public.fixture_detail_delivery_status d on d.fixture_id=f.id
+                  left join lateral (
+                    select leaderboard_shadow_v1.fixture_verified_finished_at_v1(
+                             s.payload,
+                             coalesce(nullif(btrim(f.status_code),''),f.status,''),
+                             f.starting_at,s.fetched_at
+                           ) as finished_at
+                      from public.fixture_detail_snapshots s
+                     where s.fixture_id=f.id
+                       and d.provider_finished is true
+                       and d.accepted_snapshot_id is null
+                     order by s.fetched_at desc limit 1
+                  ) finish on true
                  where {' and '.join(clauses)}
                    and f.starting_at >= now() - interval '8 hours'
                    and upper(coalesce(nullif(btrim(f.status_code),''),f.status,''))
@@ -758,12 +805,14 @@ def candidate_target_fixture_ids(
                    )
               ) live
              where live.cohort_rank=1
-             order by live.due_at, live.league_id, live.season_id, live.id
+                or (live.deadline_priority=0 and live.cohort_rank=2)
+             order by live.deadline_priority,live.finished_at,
+                      live.due_at, live.league_id, live.season_id, live.id
              limit %s
         """
         with target_conn.cursor() as cur:
             cur.execute(live_query, [*params, requested])
-            live_candidates = [int(row[0]) for row in cur.fetchall()]
+            live_candidates = [(int(row[0]), int(row[1])) for row in cur.fetchall()]
 
         new_candidates = fetch_candidates(
             target_conn,
@@ -989,8 +1038,16 @@ def candidate_target_fixture_ids(
         selected.extend(new_candidates[new_quota : new_quota + requested - len(selected)])
     if len(selected) < requested:
         selected.extend(retry_candidates[retry_quota : retry_quota + requested - len(selected)])
-    if live_candidates and int(utc_now().timestamp()) // 900 % 5 != 4:
-        priority = live_candidates[:2]
+    if live_candidates:
+        # The fifth window reserves ordinary progress only when no verified
+        # finish is already close to its deadline. Urgent source confirmations
+        # retain their bounded two-fixture prefix in every window.
+        urgent_live = [fixture_id for fixture_id, rank in live_candidates if rank == 0]
+        priority = (
+            urgent_live[:2]
+            if int(utc_now().timestamp()) // 900 % 5 == 4
+            else [fixture_id for fixture_id, _rank in live_candidates[:2]]
+        )
         priority_set = set(priority)
         selected = priority + [fixture_id for fixture_id in selected if fixture_id not in priority_set]
     return selected[:requested]

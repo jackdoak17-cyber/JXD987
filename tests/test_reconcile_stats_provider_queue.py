@@ -249,7 +249,7 @@ def test_short_candidate_query_requires_recent_final_and_due_confirmation(monkey
     assert "f.starting_at >= now() - interval '8 hours'" in sql
     assert "d.fixture_id is null" in sql
     assert "d.status = 'provider_pending'" in sql
-    assert sql.count("d.accepted_snapshot_id is null") == 2
+    assert sql.count("d.accepted_snapshot_id is null") == 3
     assert "d.status = 'running'" in sql
     assert "<= now() - interval '2 minutes'" in sql
     assert "'provider_pending_optional_metrics'" in sql
@@ -257,7 +257,9 @@ def test_short_candidate_query_requires_recent_final_and_due_confirmation(monkey
     assert "d.stable_fetch_count = 1" in sql
     assert "d.next_attempt_at <= now()" in sql
     assert "<= now() - interval '15 minutes'" in sql
-    assert "case when d.fixture_id is null then 0 else 1 end" in sql
+    assert "finish.finished_at <= now() - interval '45 minutes'" in sql
+    assert "when d.fixture_id is null then 1" in sql
+    assert "order by s.fetched_at desc limit 1" in sql
     assert "d.status in ('verified', 'provider_sparse')" not in sql
     assert "provider_pending_shrink" not in sql
 
@@ -463,6 +465,51 @@ def test_six_recent_finished_cohorts_get_a_bounded_confirmation_turn(monkeypatch
     background = postmatch.candidate_target_fixture_ids("postgres://target", [8, 9, 82, 301, 384, 564, 567], 100)
     batch = queue.cohort_limited_fixture_ids(background, metadata, 2)[:20]
     assert new_ids[0] in batch  # Every fifth window preserves background progress.
+
+
+def test_verified_finish_deadline_survives_background_reservation(monkeypatch) -> None:
+    """Two due league-82 finishes must retain a bounded slot on the fifth tick."""
+    class Cursor:
+        rows: list[tuple[int, ...]] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, statement, params):
+            if "row_number() over" in statement:
+                self.rows = [(19735097, 0), (19735095, 0)]
+            elif "d.fixture_id is null" in statement:
+                self.rows = [(70001,)]
+            else:
+                self.rows = []
+
+        def fetchall(self):
+            return self.rows
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def cursor(self):
+            return Cursor()
+
+    monkeypatch.setattr(postmatch.psycopg2, "connect", lambda *_args, **_kwargs: Connection())
+    monkeypatch.setattr(postmatch, "utc_now", lambda: datetime.fromtimestamp(900 * 1004, tz=timezone.utc))
+    candidates = postmatch.candidate_target_fixture_ids("postgres://target", [82, 567], 20)
+    metadata = {
+        19735097: (82, 28321, None, 0, 0),
+        19735095: (82, 28321, None, 0, 0),
+        70001: (567, 28000, None, 0, 0),
+    }
+    bounded = queue.cohort_limited_fixture_ids(candidates, metadata, 2)[:20]
+    assert bounded[:2] == [19735097, 19735095]
+    assert 70001 in bounded
 
 
 def test_target_selection_requeues_legacy_accepted_rows_for_v2_evidence(
