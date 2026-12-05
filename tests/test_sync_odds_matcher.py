@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -21,6 +23,7 @@ from scripts.sync_odds import (
     market_parse_gap_keys,
     normalize_bookmaker_key,
     observed_canonical_market_keys,
+    offer_book_evidence,
     parse_double_chance_rows,
     parse_markets_for_fixture_extended,
     parse_player_market_rows,
@@ -57,6 +60,62 @@ def build_event(home_name: str, away_name: str, date_iso: str) -> dict[str, obje
 
 
 class MatchEventToFixtureRegressionTests(unittest.TestCase):
+    def test_retained_p1_josh_acheampong_quote_maps_to_unique_chelsea_roster_id(self) -> None:
+        # A bounded reconstruction from the retained quote and unmatched-name
+        # rows; the original provider label itself was not retained.
+        sample = json.loads((Path(__file__).parent / "fixtures" /
+                             "p1_20261205_josh_acheampong_identity.json").read_text())
+        self.assertEqual(sample["run_id"], "p1-20261205T121728-1972453")
+        session = MagicMock()
+
+        def execute(statement, params):
+            if "fixture_players" in str(statement):
+                rows = []
+            elif "display_name" in str(statement):
+                self.fail("the exact roster alias should resolve before display fallback")
+            else:
+                self.assertEqual(params["team_ids"], [18, 8])
+                rows = [(37631362, 18, "Joshua Kofi Acheampong", "J. Acheampong", None)]
+            return SimpleNamespace(fetchall=lambda: rows)
+
+        session.execute.side_effect = execute
+        odd = {"label": sample["raw_name"], "hdp": str(sample["line"]),
+               "over": str(sample["price_decimal"])}
+        unmatched: list[dict[str, object]] = []
+        rows = parse_player_market_rows(
+            {"fixture_id": sample["fixture_id"], "home_team_id": 18, "away_team_id": 8},
+            sample["market_key"], [odd], sample["bookmaker_id"],
+            datetime.fromisoformat(sample["source_last_updated_at"].replace("Z", "+00:00")),
+            session, unmatched,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["selection_key"], rows[0]["line"],
+                          rows[0]["price_decimal"], rows[0]["participant_id"]),
+                         ("josh_acheampong_over", 0.5, 1.615, 37631362))
+        self.assertEqual(unmatched, [])
+        book, samples = offer_book_evidence(
+            fixture_id=sample["fixture_id"], event_id=sample["event_id"],
+            bookmaker_id=sample["bookmaker_id"],
+            bookmaker_present=True, selected_for_fixture=True,
+            write_owned=True, staged=False,
+            markets=[{"name": "Player Fouls Drawn", "odds": [odd]}],
+            rows=rows, market_allowlist={"player_fouls_drawn"},
+        )
+        self.assertEqual(book["player_markets"][0]["mapped_rows"], 1)
+        self.assertEqual(samples, [])
+
+    def test_josh_alias_rejects_wrong_team_and_multiple_roster_ids(self) -> None:
+        for candidates in (
+            [(37631362, 999)],
+            [(37631362, 18), (42, 8)],
+        ):
+            with self.subTest(candidates=candidates):
+                self.assertIsNone(resolve_player_id(
+                    "Josh Acheampong", {},
+                    {"joshuakofiacheampong": candidates},
+                    team_ids=[18, 8], fuzzy_candidates=[],
+                ))
+
     def test_fixture_display_name_recovers_retained_rahim_quote_without_changing_price(self) -> None:
         # The deployed matcher sees the name variant but rejects its first name:
         # the authoritative player record begins with "Abdel".

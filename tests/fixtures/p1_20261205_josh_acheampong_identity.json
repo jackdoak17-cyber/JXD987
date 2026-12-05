@@ -1,0 +1,14 @@
+{
+  "run_id": "p1-20261205T121728-1972453",
+  "fixture_id": 19722070,
+  "event_id": 72221462,
+  "bookmaker_id": 2,
+  "market_key": "player_fouls_drawn",
+  "selection_key": "josh_acheampong_over",
+  "raw_name": "Josh Acheampong",
+  "line": 0.5,
+  "price_decimal": 1.615,
+  "source_last_updated_at": "2026-12-05T12:13:05.973000Z",
+  "observed_at": "2026-12-05T12:17:16Z",
+  "participant_id": null
+}

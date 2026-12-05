@@ -2193,6 +2193,13 @@ def fuzzy_match_player(
     return None
 
 
+# Chelsea uses "Josh Acheampong" for the player registered as Joshua Kofi
+# Acheampong. Resolve this documented alias only inside the fixture teams.
+VERIFIED_PLAYER_NAME_ALIASES = {
+    "joshacheampong": "joshuakofiacheampong",
+}
+
+
 def resolve_player_id(
     raw_name: str,
     fixture_map: Dict[str, List[Tuple[int, Optional[int]]]],
@@ -2268,6 +2275,14 @@ def resolve_player_id(
             if len(unique) == 1:
                 return next(iter(unique))
             continue
+    alias_target = VERIFIED_PLAYER_NAME_ALIASES.get(normalize_name(raw_name))
+    if alias_target:
+        alias_matches = {
+            pid for pid, tid in team_map.get(alias_target, [])
+            if tid is not None and tid in team_id_set
+        }
+        # A missing, wrong-team, or duplicate roster identity remains unknown.
+        return next(iter(alias_matches)) if len(alias_matches) == 1 else None
     # Some providers publish a player's established mononym even when the
     # source database only stores their full legal name (for example,
     # ``Evanilson`` vs ``Francisco Evanilson de Lima Barbosa``). Resolve that
