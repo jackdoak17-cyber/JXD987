@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from scripts import reconcile_stats_provider_queue as queue
 from scripts import postmatch_fixture_detail_delivery as postmatch
@@ -74,6 +76,209 @@ def test_no_candidate_run_skips_source_schema_preparation(monkeypatch, tmp_path)
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["fixtures_selected"] == 0
     assert "source_schema" not in report["stage_seconds"]
+
+
+def test_short_window_is_due_only_and_bounded_at_the_worker(monkeypatch, tmp_path) -> None:
+    source = sqlite3.connect(":memory:")
+    report_path = tmp_path / "short.json"
+    selected: list[tuple[object, ...]] = []
+    monkeypatch.setenv("SUPABASE_DB_URL_SESSION", "postgres://unused")
+    monkeypatch.setenv("JXD_DB_PATH", str(tmp_path / "source.sqlite"))
+    monkeypatch.setattr(queue, "source_connection", lambda: source)
+    monkeypatch.setattr(queue, "acquire_process_lock", lambda: 0)
+    monkeypatch.setattr(queue, "SportMonksClient", FakeSportMonksClient)
+
+    def candidates(*args, **kwargs):
+        selected.append((args, kwargs))
+        return []
+
+    monkeypatch.setattr(queue, "candidate_target_fixture_ids", candidates)
+    monkeypatch.setattr(queue, "ensure_source_schema_once", lambda *_: (_ for _ in ()).throw(AssertionError("no provider work")))
+    monkeypatch.setattr(sys, "argv", [
+        "reconcile_stats_provider_queue", "--leagues", "8", "--batch-size", "20",
+        "--max-cohorts", "0", "--candidate-pool-multiplier", "10",
+        "--max-batches", "0", "--short-window-due-only", "--report-json", str(report_path),
+    ])
+    assert queue.main() == 0
+    report = json.loads(report_path.read_text())
+    assert selected == [(("postgres://unused", [8], 2), {"season_ids": None, "short_window_due_only": True})]
+    assert report["lane"] == "short_window_due_only"
+    assert report["max_cohorts"] == 2
+    assert report["candidate_pool_multiplier"] == 1
+    assert report["fetch_concurrency"] <= 2
+    assert report["bulk_size"] <= 2
+    assert report["provider_http_calls"] == 0
+
+
+def test_jef_short_lease_uses_actual_canonical_admission_clock(tmp_path) -> None:
+    """06:40 full work is rejected; a 120s due batch fits a 150s lease."""
+    root = Path(__file__).resolve().parents[1]
+    common = root / "scripts/vps/common.sh"
+    marker = tmp_path / "ran"
+    runtime = tmp_path / "runtime"
+    lock = tmp_path / "writer.lock"
+    script = f'''set -u
+source "{common}"
+date() {{
+  if [[ "$1" == "-u" && "$2" == "+%s" ]]; then printf '%s\\n' "$FAKE_EPOCH"; else command date "$@"; fi
+}}
+flock() {{
+  if [[ "${{BLOCK_WRITER:-0}}" == 1 && "$1" == "--nonblock" ]]; then return 1; fi
+  return 0
+}}
+timeout() {{
+  printf '%s\\n' "$3" >"$TEST_RUNTIME"
+  bash -lc "$6"
+}}
+run_with_global_lock_and_timeout 'touch "$TEST_MARKER"'
+'''
+    base = datetime(2026, 12, 5, 6, 40, 28, tzinfo=timezone.utc)
+    env = {
+        "FAKE_EPOCH": str(int(base.timestamp())), "TEST_MARKER": str(marker),
+        "TEST_RUNTIME": str(runtime), "ODDS_SYNC_LOCK_FILE": str(lock),
+        "ODDS_SYNC_JOB_PRIORITY": "normal", "ODDS_SYNC_LIVE_TICK_SECONDS": "900",
+        "ODDS_SYNC_LIVE_GRACE_SECONDS": "60", "ODDS_SYNC_LIVE_RESERVE_SECONDS": "180",
+        "ODDS_SYNC_P3_MAX_DURATION_SECONDS": "600",
+    }
+    import os
+    full = subprocess.run(["bash", "-c", script], env={**os.environ, **env,
+        "ODDS_SYNC_MIN_NORMAL_LEASE_SECONDS": "270"}, capture_output=True, text=True)
+    assert full.returncode == 2
+    assert "available=212s minimum=270s" in full.stdout + full.stderr
+    assert not marker.exists()
+
+    short_env = {**os.environ, **env, "ODDS_SYNC_MIN_NORMAL_LEASE_SECONDS": "150",
+                 "ODDS_SYNC_P3_MAX_DURATION_SECONDS": "120"}
+    short = subprocess.run(["bash", "-c", script], env=short_env, capture_output=True, text=True)
+    assert short.returncode == 0, short.stderr
+    assert marker.exists()
+    assert runtime.read_text().strip() == "120"
+
+    marker.unlink()
+    short_env["FAKE_EPOCH"] = str(int((base + timedelta(minutes=1)).timestamp()))
+    last_safe = subprocess.run(["bash", "-c", script], env=short_env, capture_output=True, text=True)
+    assert last_safe.returncode == 0, last_safe.stderr
+    assert runtime.read_text().strip() == "120"
+    assert 152 - (120 + 5) == 27  # timeout kill grace still ends before the 60s live grace
+
+    marker.unlink()
+    short_env["FAKE_EPOCH"] = str(int((base + timedelta(minutes=1, seconds=3)).timestamp()))
+    too_late = subprocess.run(["bash", "-c", script], env=short_env, capture_output=True, text=True)
+    assert too_late.returncode == 2
+    assert "available=149s minimum=150s" in too_late.stdout + too_late.stderr
+    assert not marker.exists()
+
+    short_env["FAKE_EPOCH"] = str(int((base + timedelta(minutes=1, seconds=34)).timestamp()))
+    reserved = subprocess.run(["bash", "-c", script], env=short_env, capture_output=True, text=True)
+    assert reserved.returncode == 2
+    assert "live settlement reservation active" in reserved.stdout + reserved.stderr
+    assert not marker.exists()
+
+    short_env["FAKE_EPOCH"] = str(int(base.timestamp()))
+    short_env["BLOCK_WRITER"] = "1"
+    blocked = subprocess.run(["bash", "-c", script], env=short_env, capture_output=True, text=True)
+    assert blocked.returncode == 2
+    assert "lock unavailable" in blocked.stdout + blocked.stderr
+    assert not marker.exists()
+
+
+def test_short_supervisor_keeps_the_full_lane_and_handoff() -> None:
+    source = (Path(__file__).resolve().parents[1] / "scripts/vps/run_stats_reconciliation.sh").read_text()
+    assert "STATS_RECONCILE_BATCH_SIZE:-20" in source
+    assert "STATS_RECONCILE_MAX_COHORTS:-2" in source
+    assert "STATS_RECONCILE_MIN_LEASE_SECONDS:-270" in source
+    assert "STATS_RECONCILE_SHORT_MIN_LEASE_SECONDS=150" in source
+    assert "STATS_RECONCILE_SHORT_MAX_HOLD_SECONDS=120" in source
+    assert "--short-window-due-only" in source
+    assert "--batch-size 2" in source
+    assert "--max-cohorts 2" in source
+    assert 'run_with_database_heavy_lock_timed "${STATS_RECONCILE_DB_HEAVY_LOCK_WAIT_SECONDS}"' in source
+    assert 'run_with_global_lock_and_timeout "${reconciliation_command}"' in source
+    assert "STATS_RECONCILE_SUCCESS_HANDOFF_SECONDS:-75" in source
+    assert "short-window due queue empty; ordinary reconciliation remains scheduled" in source
+
+
+def test_short_work_defers_when_shared_database_slot_is_busy(tmp_path) -> None:
+    common = Path(__file__).resolve().parents[1] / "scripts/vps/common.sh"
+    marker = tmp_path / "ran"
+    script = f'''source "{common}"
+flock() {{ return 1; }}
+ODDSSEARCH_DB_HEAVY_LOCK_FILE="{tmp_path / 'heavy.lock'}" \\
+  run_with_database_heavy_lock_timed 0 "{tmp_path / 'timing'}" touch "{marker}"
+'''
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert result.returncode == 75
+    assert "database-heavy maintenance slot unavailable" in result.stdout + result.stderr
+    assert not marker.exists()
+
+
+def test_short_candidate_query_requires_recent_final_and_due_confirmation(monkeypatch) -> None:
+    statements: list[tuple[str, list[object]]] = []
+
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, statement, params):
+            statements.append((statement, params))
+
+        def fetchall(self):
+            return [(19719182,), (19719189,)]
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def cursor(self):
+            return Cursor()
+
+    monkeypatch.setattr(postmatch.psycopg2, "connect", lambda *_args, **_kwargs: Connection())
+    ids = postmatch.candidate_target_fixture_ids(
+        "postgres://target", [8], 20, short_window_due_only=True,
+    )
+    assert ids == [19719182, 19719189]
+    assert len(statements) == 1
+    sql, params = statements[0]
+    assert params == [[8], 2]
+    assert "f.starting_at >= now() - interval '8 hours'" in sql
+    assert "d.fixture_id is null" in sql
+    assert "d.status = 'provider_pending'" in sql
+    assert sql.count("d.accepted_snapshot_id is null") == 2
+    assert "d.status = 'running'" in sql
+    assert "<= now() - interval '2 minutes'" in sql
+    assert "'provider_pending_optional_metrics'" in sql
+    assert "'provider_pending_identity'" in sql
+    assert "d.stable_fetch_count = 1" in sql
+    assert "d.next_attempt_at <= now()" in sql
+    assert "<= now() - interval '15 minutes'" in sql
+    assert "case when d.fixture_id is null then 0 else 1 end" in sql
+    assert "d.status in ('verified', 'provider_sparse')" not in sql
+    assert "provider_pending_shrink" not in sql
+
+
+def test_short_timeout_reenters_one_due_ledger_row_without_duplicate_rows() -> None:
+    conn = sqlite3.connect(":memory:")
+    ensure_ledger(conn)
+    first = datetime(2026, 12, 5, 6, 40, 28, tzinfo=timezone.utc)
+    after_timeout = datetime(2026, 12, 5, 6, 43, 30, tzinfo=timezone.utc)
+    assert postmatch.ledger_attempt_start(conn, 19719189, first, 8, 28000) == 1
+    conn.execute(
+        "insert into fixture_detail_deliveries(fixture_id,status,first_seen_at,last_attempted_at,updated_at) "
+        "values(19719182,'verified','2026-12-05T06:24:12Z','2026-12-05T06:40:28Z','2026-12-05T06:40:28Z')"
+    )
+    # A timed-out short batch leaves the target's due cursor in place. The
+    # next admitted worker re-enters that fixture under the same process lock.
+    assert postmatch.ledger_attempt_start(conn, 19719189, after_timeout, 8, 28000) == 2
+    assert conn.execute("select count(*) from fixture_detail_deliveries where fixture_id=19719189").fetchone()[0] == 1
+    assert conn.execute("select attempts from fixture_detail_deliveries where fixture_id=19719189").fetchone()[0] == 2
+    assert conn.execute("select status from fixture_detail_deliveries where fixture_id=19719182").fetchone()[0] == "verified"
+    assert recover_stale_running(conn, now=after_timeout) == 0
 
 
 def test_target_candidate_quotas_reserve_historical_progress() -> None:
