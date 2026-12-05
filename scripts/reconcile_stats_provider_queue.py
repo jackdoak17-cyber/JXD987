@@ -247,6 +247,16 @@ def cohort_limited_fixture_ids(
     return selected
 
 
+class ProviderFixtureAbsentError(RuntimeError):
+    """The single-fixture fallback confirmed that this ID has no provider data."""
+
+
+def classify_provider_fetch_error(error: Exception, attempt: int) -> Exception:
+    if isinstance(error, ProviderFixtureAbsentError) and attempt >= 3:
+        return ProviderFixtureUnavailableError(str(error))
+    return error
+
+
 def fetch_provider_fixture(fixture_id: int) -> tuple[dict[str, Any] | None, Exception | None, int]:
     """Fetch one fixture as the bounded fallback for a failed bulk request."""
     try:
@@ -258,7 +268,7 @@ def fetch_provider_fixture(fixture_id: int) -> tuple[dict[str, Any] | None, Exce
         )
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict) or not data:
-            return None, RuntimeError("SportMonks returned no fixture data"), 1
+            return None, ProviderFixtureAbsentError("SportMonks returned no fixture data"), 1
         if int(data.get("id") or 0) != fixture_id:
             return None, RuntimeError("SportMonks returned the wrong fixture ID"), 1
         return data, None, 1
@@ -848,7 +858,7 @@ def main() -> int:
                 stable_count = prior_stable
                 try:
                     if fixture_id in fetch_errors:
-                        raise fetch_errors[fixture_id]
+                        raise classify_provider_fetch_error(fetch_errors[fixture_id], attempt)
                     data = fetched.get(fixture_id)
                     if not isinstance(data, dict) or not data:
                         message = "SportMonks returned no fixture data"
