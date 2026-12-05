@@ -86,15 +86,17 @@ class OfferEvidenceTests(unittest.TestCase):
             self.assertEqual(document["offer_evidence"], capped)
 
     def test_failed_or_empty_provider_response_is_explicitly_incomplete(self):
-        coverage = [{"fixture_id": 19778797, "event_id": 76638874,
-                     "matching_status": "matched", "odds_response_status": "invalid"}]
-        evidence = finish_offer_evidence(
-            coverage, [], [], book_total=0, selection_total=0,
-            fetch_failed=True, diagnostic_failed=False,
-        )
-        self.assertFalse(evidence["complete"])
-        self.assertEqual(evidence["fixture_scope"][0]["odds_response_status"], "invalid")
-        self.assertEqual(evidence["books"], [])
+        for status in ("invalid", "empty", "missing"):
+            with self.subTest(status=status):
+                coverage = [{"fixture_id": 19778797, "event_id": 76638874,
+                             "matching_status": "matched", "odds_response_status": status}]
+                evidence = finish_offer_evidence(
+                    coverage, [], [], book_total=0, selection_total=0,
+                    fetch_failed=False, diagnostic_failed=False,
+                )
+                self.assertFalse(evidence["complete"])
+                self.assertEqual(evidence["fixture_scope"][0]["odds_response_status"], status)
+                self.assertEqual(evidence["books"], [])
 
 
 if __name__ == "__main__":

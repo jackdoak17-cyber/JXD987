@@ -968,6 +968,9 @@ def finish_offer_evidence(
         "selection_samples": selections,
         "complete": not (
             fetch_failed or diagnostic_failed
+            or any(item.get("matching_status") != "matched"
+                   or item.get("odds_response_status") != "received"
+                   for item in coverage)
             or len(coverage) > OFFER_EVIDENCE_MAX_FIXTURES
             or book_total > OFFER_EVIDENCE_MAX_BOOKS
             or selection_total > OFFER_EVIDENCE_MAX_SELECTIONS
