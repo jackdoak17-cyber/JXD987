@@ -114,7 +114,12 @@ def database_snapshot(connection) -> dict:
             from operations.pipeline_stats_reconciliation_performance_v1
         """)
         source = dict(cursor.fetchone())
-    return {"status": status, "database": database, "source": source}
+        cursor.execute("""
+            select source_trial_release_id,source_trial_expires_at
+            from leaderboard_shadow_v1.pipeline_state where singleton
+        """)
+        trial = dict(cursor.fetchone())
+    return {"status": status, "database": database, "source": source, "trial": trial}
 
 
 def validate_before(
@@ -123,8 +128,11 @@ def validate_before(
     status = snapshot["status"]
     database = snapshot["database"]
     source = snapshot["source"]
+    trial = snapshot.get("trial") or {}
     now = dt.datetime.now(dt.timezone.utc)
-    source_age = (now - source["latest_observed_at"]).total_seconds()
+    source_observed_at = source.get("latest_observed_at")
+    source_age = ((now - source_observed_at).total_seconds()
+                  if source_observed_at is not None else None)
     guard = status.get("resource_guard", {})
     breaches = guard.get("breaches")
     green = (
@@ -148,12 +156,18 @@ def validate_before(
         and (green or p95_yellow)
     ):
         raise RuntimeError("pipeline state is outside the green-or-p95 lane envelope")
-    if (source.get("latest_status") != "success"
-            or source.get("latest_release_id") != guard.get("source_ingestion_release_id")):
+    trial_release = trial.get("source_trial_release_id")
+    source_release = source.get("latest_release_id")
+    if trial_release is not None:
+        if not isinstance(trial_release, str) or not re.fullmatch(r"[0-9a-f]{12}", trial_release):
+            raise RuntimeError("registered source trial has an invalid release")
+        if source_release not in {guard.get("source_ingestion_release_id"), trial_release}:
+            raise RuntimeError("latest source cycle has an unregistered release")
+    elif source.get("latest_status") != "success" or source_release != guard.get("source_ingestion_release_id"):
         raise RuntimeError("latest source cycle is not a successful matching release")
-    if source_age < 0:
+    if source_age is not None and source_age < 0:
         raise RuntimeError("latest source cycle is in the future")
-    if source_age > MAX_SOURCE_ADMISSION_AGE_SECONDS:
+    if trial_release is None and (source_age is None or source_age > MAX_SOURCE_ADMISSION_AGE_SECONDS):
         raise RuntimeError("latest source cycle is stale for worker admission")
     if (database["database_name"], database["database_user"], database["network_connection"]) != (
         "postgres", "postgres", True,
@@ -162,6 +176,13 @@ def validate_before(
     if database["total_connections"] > int(database["max_connections"] * .90):
         raise RuntimeError("database connection admission exceeded 90 percent")
     admission_warnings = []
+    if trial_release is not None:
+        admission_warnings.append("source_trial_active")
+        if (source.get("latest_status") != "success" or source_age is None
+                or source_age > MAX_SOURCE_ADMISSION_AGE_SECONDS):
+            admission_warnings.append("source_trial_source_unhealthy")
+        if trial.get("source_trial_expires_at") is None or trial["source_trial_expires_at"] <= now:
+            admission_warnings.append("source_trial_overdue")
     if database["total_connections"] > int(database["max_connections"] * .75):
         admission_warnings.append("database_connections_above_75_percent")
     if database["active_connections"] > 10:
@@ -175,7 +196,7 @@ def validate_before(
         "mode": "before",
         "resource_envelope": "green" if green else "source_p95_yellow",
         "admission_warnings": admission_warnings,
-        "source_age_seconds": round(source_age, 3),
+        "source_age_seconds": round(source_age, 3) if source_age is not None else None,
         **snapshot,
     }
 
