@@ -921,6 +921,174 @@ def market_parse_gap_keys(
     return (observed_market_keys & MARKET_PARSE_CANARY_KEYS) - parsed_market_keys
 
 
+# A small diagnostic extension to the existing 48-hour quote receipt. These
+# limits apply to the *whole run*, including a run with many matched fixtures.
+OFFER_EVIDENCE_MAX_FIXTURES = 64
+OFFER_EVIDENCE_MAX_BOOKS = 256
+OFFER_EVIDENCE_MAX_SELECTIONS = 96
+OFFER_EVIDENCE_MAX_BYTES = 48 * 1024
+
+
+def cap_offer_evidence(document: Dict[str, object]) -> Dict[str, object]:
+    """Keep the receipt extension bounded even if market labels are unusual."""
+    document["truncated"] = False
+    while len(json.dumps(document, separators=(",", ":"), default=str).encode("utf-8")) > OFFER_EVIDENCE_MAX_BYTES:
+        for key in ("selection_samples", "books", "fixture_scope"):
+            items = document[key]
+            if items:
+                items.pop()
+                document["complete"] = False
+                document["truncated"] = True
+                break
+        else:
+            raise ValueError("offer evidence metadata exceeds cap")
+    return document
+
+
+def finish_offer_evidence(
+    coverage: List[Dict[str, object]], books: List[Dict[str, object]],
+    selections: List[Dict[str, object]], *, book_total: int,
+    selection_total: int, fetch_failed: bool, diagnostic_failed: bool,
+) -> Dict[str, object]:
+    document: Dict[str, object] = {
+        "version": 1,
+        "fixture_scope_total": len(coverage),
+        "fixture_scope": [
+            {
+                "fixture_id": item.get("fixture_id"),
+                "event_id": item.get("event_id"),
+                "matching_status": item.get("matching_status"),
+                "odds_response_status": item.get("odds_response_status"),
+            }
+            for item in coverage[:OFFER_EVIDENCE_MAX_FIXTURES]
+        ],
+        "book_scope_total": book_total,
+        "books": books,
+        "selection_candidates_in_captured_books": selection_total,
+        "selection_samples": selections,
+        "complete": not (
+            fetch_failed or diagnostic_failed
+            or len(coverage) > OFFER_EVIDENCE_MAX_FIXTURES
+            or book_total > OFFER_EVIDENCE_MAX_BOOKS
+            or selection_total > OFFER_EVIDENCE_MAX_SELECTIONS
+        ),
+        "diagnostic_error": diagnostic_failed,
+    }
+    return cap_offer_evidence(document)
+
+
+def player_offer_evidence(
+    markets: Iterable[Dict[str, object]],
+    rows: Iterable[Dict[str, object]],
+    bookmaker_id: int,
+    market_allowlist: Optional[Set[str]],
+) -> Tuple[List[Dict[str, object]], List[Dict[str, object]]]:
+    """Count recognized player offers before and after normalization.
+
+    Samples only identify potentially lost selections. They are diagnostic,
+    not proof that a bookmaker offered every missing website combination.
+    """
+    parsed = list(rows)
+    summaries: Dict[str, Dict[str, object]] = {}
+    samples: List[Dict[str, object]] = []
+    parsed_identities = {
+        (str(row.get("market_key")), str(row.get("selection_key")), row.get("line"))
+        for row in parsed if str(row.get("market_key", "")).startswith("player_")
+    }
+    for market in markets:
+        key = resolve_market_key(str(market.get("name") or ""))
+        if not key or not key.startswith("player_") or (market_allowlist is not None and key not in market_allowlist):
+            continue
+        summary = summaries.setdefault(key, {"market_key": key, "source_markets": 0, "source_priced_selections": 0})
+        summary["source_markets"] += 1
+        for odd in market.get("odds") or []:
+            if not isinstance(odd, dict):
+                continue
+            price, side = extract_player_market_price(key, bookmaker_id, odd)
+            if price is None or not math.isfinite(price) or not 1 < price <= 500:
+                continue
+            summary["source_priced_selections"] += 1
+            label = str(odd.get("label") or odd.get("name") or "")
+            name = extract_player_name(label)
+            line = parse_float(odd.get("hdp"))
+            selection = normalize_slug(name) if name else ""
+            if side not in {"yes", "home", None}:
+                selection = f"{selection}_{side}"
+            # This composite market has a special suffix determined by the
+            # complete label; its aggregate remains useful without guessing
+            # an exact selection identity here.
+            if key == "player_to_score_or_assist" or not selection:
+                continue
+            if (key, selection, line) in parsed_identities:
+                continue
+            if len(samples) < OFFER_EVIDENCE_MAX_SELECTIONS:
+                samples.append({
+                    "market_key": key,
+                    "raw_label": label[:80],
+                    "selection_key": selection[:120],
+                    "line": line,
+                    "price_decimal": price,
+                    "source_updated_at": str(market.get("updatedAt") or "")[:40],
+                    "disposition": "not_in_normalized_rows",
+                })
+    for summary in summaries.values():
+        key = summary["market_key"]
+        market_rows = [row for row in parsed if row.get("market_key") == key]
+        summary["normalized_rows"] = len(market_rows)
+        summary["mapped_rows"] = sum(row.get("participant_id") is not None for row in market_rows)
+        summary["unmapped_rows"] = len(market_rows) - summary["mapped_rows"]
+        for row in market_rows:
+            if row.get("participant_id") is None and len(samples) < OFFER_EVIDENCE_MAX_SELECTIONS:
+                samples.append({
+                    "market_key": key,
+                    "selection_key": str(row.get("selection_key") or "")[:120],
+                    "line": row.get("line"),
+                    "price_decimal": row.get("price_decimal"),
+                    "disposition": "normalized_without_player_id",
+                })
+    return sorted(summaries.values(), key=lambda item: str(item["market_key"])), samples
+
+
+def offer_book_evidence(
+    *, fixture_id: int, event_id: int, bookmaker_id: int,
+    bookmaker_present: bool, selected_for_fixture: bool, write_owned: bool,
+    staged: bool, markets: List[Dict[str, object]], rows: List[Dict[str, object]],
+    market_allowlist: Optional[Set[str]],
+) -> Tuple[Dict[str, object], List[Dict[str, object]]]:
+    player_markets, selections = player_offer_evidence(
+        markets, rows, bookmaker_id, market_allowlist,
+    )
+    book = {
+        "fixture_id": fixture_id,
+        "event_id": event_id,
+        "selected_for_fixture": selected_for_fixture,
+        "bookmaker_id": bookmaker_id,
+        "bookmaker_present": bookmaker_present,
+        "writer_ownership": "owner" if write_owned else "overlap_read_only",
+        "writer_disposition": (
+            "stage_writer_lane" if staged else "direct_sqlite_lane"
+        ) if write_owned else "none",
+        "player_markets": player_markets,
+        "unrecognized_player_market_names": sorted({
+            str(market.get("name") or "")[:80]
+            for market in markets
+            if any(token in str(market.get("name") or "").lower()
+                   for token in ("player", "shot", "foul", "tackle", "assist"))
+            and not resolve_market_key(str(market.get("name") or ""))
+        })[:8],
+        "tracked_absent_markets": [
+            key for key in ("player_shots", "player_shots_on_target")
+            if (market_allowlist is None or key in market_allowlist)
+            and not any(item["market_key"] == key for item in player_markets)
+        ],
+    }
+    return book, [
+        {"fixture_id": fixture_id, "event_id": event_id,
+         "bookmaker_id": bookmaker_id, **selection}
+        for selection in selections
+    ]
+
+
 def should_enforce_market_parse_canary(priority: Optional[str]) -> bool:
     # The legacy historical endpoint can return pre-standardization shapes
     # (for example ambiguous home/draw/away Double Chance keys). Those rows do
@@ -3699,6 +3867,11 @@ def main() -> None:
     coverage_gaps: List[Dict[str, object]] = []
     market_parse_gap_by_book: Dict[Tuple[str, str], Dict[str, object]] = {}
     verified_quotes: List[Dict[str, object]] = []
+    offer_books: List[Dict[str, object]] = []
+    offer_samples: List[Dict[str, object]] = []
+    offer_evidence_failed = False
+    offer_book_count = 0
+    offer_selection_count = 0
     stage_writer = (
         OddsStageWriter(
             Path(args.stage_out),
@@ -3842,6 +4015,11 @@ def main() -> None:
             coverage_gaps.append(gap)
             log.error("Odds coverage gap: %s", gap)
 
+        selected_event_by_fixture = {
+            int(item["fixture_id"]): item.get("event_id")
+            for item in result.moneyline_coverage
+        }
+
         for odds_record in result.odds_records:
             fixture_id = int(odds_record["fixture_id"])
             event_id = int(odds_record["event_id"])
@@ -3872,6 +4050,7 @@ def main() -> None:
                 else sorted(bookmaker_groups)
             )
             for book_key in book_keys_to_process:
+                offer_book_count += 1
                 market_lists = bookmaker_groups.get(book_key, [])
                 canonical_name = BOOKMAKER_CANONICAL.get(book_key, book_key)
                 merged_markets: List[Dict[str, object]] = []
@@ -3889,6 +4068,27 @@ def main() -> None:
                     session,
                     unmatched_details,
                 )
+                if args.verification_out and len(offer_books) < OFFER_EVIDENCE_MAX_BOOKS:
+                    try:
+                        book, selections = offer_book_evidence(
+                            fixture_id=fixture_id,
+                            event_id=event_id,
+                            bookmaker_id=BOOKMAKER_NAME_TO_ID[book_key],
+                            bookmaker_present=bool(market_lists),
+                            selected_for_fixture=selected_event_by_fixture.get(fixture_id) == event_id,
+                            write_owned=write_owned,
+                            staged=stage_writer is not None,
+                            markets=merged_markets,
+                            rows=rows,
+                            market_allowlist=market_allowlist,
+                        )
+                        offer_selection_count += len(selections)
+                        offer_books.append(book)
+                        for selection in selections[:max(0, OFFER_EVIDENCE_MAX_SELECTIONS - len(offer_samples))]:
+                            offer_samples.append(selection)
+                    except Exception:
+                        # Diagnostics must never interrupt canonical odds writes.
+                        offer_evidence_failed = True
                 parse_gap_keys = (
                     market_parse_gap_keys(observed_market_keys, rows)
                     if should_enforce_market_parse_canary(args.priority)
@@ -4045,13 +4245,25 @@ def main() -> None:
     if args.verification_out:
         lane = args.priority or "all"
         observation_run_id = f"{lane}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
-        write_observation_document(
-            Path(args.verification_out),
-            run_id=observation_run_id,
-            lane=lane,
-            quotes=verified_quotes,
-            errors=fetch_errors,
+        offer_evidence = finish_offer_evidence(
+            moneyline_coverage, offer_books, offer_samples,
+            book_total=offer_book_count, selection_total=offer_selection_count,
+            fetch_failed=bool(fetch_errors or fetch_warnings),
+            diagnostic_failed=offer_evidence_failed,
         )
+        try:
+            write_observation_document(
+                Path(args.verification_out),
+                run_id=observation_run_id,
+                lane=lane,
+                quotes=verified_quotes,
+                errors=fetch_errors,
+                offer_evidence=offer_evidence,
+            )
+        except OSError:
+            if args.priority not in {"p1", "p2"}:
+                raise
+            log.warning("Could not retain P1/P2 quote evidence; odds writes remain unchanged")
 
     # Existing provider observations and publication are unchanged. This is an
     # independent aggregate-only record, explicitly including partial errors.
