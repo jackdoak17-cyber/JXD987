@@ -38,11 +38,20 @@ if [[ -f ./.env ]]; then
   set +a
 fi
 
+VERIFICATION_SPOOL_DIR="${ODDS_QUOTE_VERIFICATION_SPOOL_DIR:-/var/lib/odds-sync/quote-verifications}"
+VERIFICATION_ARGS=()
+if mkdir -p "${VERIFICATION_SPOOL_DIR}/pending"; then
+  VERIFICATION_ARGS=(--verification-out "${VERIFICATION_SPOOL_DIR}/pending/p1-$(date -u +%Y%m%dT%H%M%S)-$$.json.gz")
+else
+  echo "P1 quote evidence spool unavailable; continuing odds sync" >&2
+fi
+
 python scripts/sync_odds.py \
   --leagues "${ODDS_LEAGUES}" \
   --days-forward "${DAYS_FORWARD}" \
   --priority p1 \
   --bookmakers "${ODDS_BOOKMAKERS}" \
+  "${VERIFICATION_ARGS[@]}" \
   --report-out "/tmp/odds_sync_report_p1.json" \
   --unmatched-out "/tmp/unmatched_players_p1.json"
 CHAIN

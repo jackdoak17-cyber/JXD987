@@ -79,6 +79,7 @@ def write_observation_document(
     lane: str,
     quotes: Iterable[Dict[str, Any]],
     errors: Iterable[str] = (),
+    offer_evidence: Dict[str, Any] | None = None,
 ) -> None:
     if not RUN_ID_RE.fullmatch(run_id):
         raise ValueError("invalid verification run id")
@@ -91,6 +92,8 @@ def write_observation_document(
         "quotes": deduplicate_observations(quotes),
         "errors": list(errors),
     }
+    if offer_evidence is not None:
+        document["offer_evidence"] = offer_evidence
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     if path.suffix == ".gz":
