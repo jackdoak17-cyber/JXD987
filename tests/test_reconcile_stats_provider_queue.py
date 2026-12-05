@@ -500,6 +500,34 @@ def test_bulk_omission_falls_back_to_single_fixture(monkeypatch) -> None:
     assert sorted(FakeSportMonksClient.calls) == ["fixtures/202", "fixtures/multi/101,202"]
 
 
+def test_confirmed_absent_fallback_enters_provider_review_after_three_attempts(monkeypatch) -> None:
+    calls: list[str] = []
+
+    class MissingFixtureClient:
+        def request(self, method: str, endpoint: str, params: dict[str, object]) -> dict[str, object]:
+            assert method == "GET"
+            calls.append(endpoint)
+            if endpoint.startswith("fixtures/multi/"):
+                return {"data": [{"id": 101}]}
+            return {"data": None}
+
+    monkeypatch.setattr(queue, "SportMonksClient", MissingFixtureClient)
+    fetched, errors, http_calls = queue.fetch_provider_fixtures([101, 202], 2, 50)
+
+    assert sorted(fetched) == [101]
+    assert http_calls == 2
+    assert calls == ["fixtures/multi/101,202", "fixtures/202"]
+    missing = errors[202]
+    assert isinstance(missing, queue.ProviderFixtureAbsentError)
+    assert queue.classify_provider_fetch_error(missing, 2) is missing
+    assert isinstance(
+        queue.classify_provider_fetch_error(missing, 3),
+        queue.ProviderFixtureUnavailableError,
+    )
+    transient = RuntimeError("provider request timed out")
+    assert queue.classify_provider_fetch_error(transient, 77) is transient
+
+
 def test_recent_revalidation_starts_with_confirmation_headroom() -> None:
     from datetime import timedelta
     now = datetime(2026, 9, 10, 2, 0, tzinfo=timezone.utc)
