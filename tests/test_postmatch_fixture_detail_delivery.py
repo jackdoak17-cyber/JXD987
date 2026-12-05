@@ -200,12 +200,14 @@ def test_provider_revision_hash_is_stable_for_collection_order() -> None:
     assert normalized_provider_hash(first) == normalized_provider_hash(second)
 
 
-def test_bulk_reconciler_revision_hash_is_compatible_without_periods() -> None:
+def test_bulk_reconciler_revision_hash_is_compatible_with_period_evidence() -> None:
     from scripts.postmatch_fixture_detail_delivery import normalized_provider_hash
 
-    # The live five-minute bulk reconciler omits periods from its request.
-    # A different hash would recapture unchanged accepted fixtures at cutover.
-    assert normalized_provider_hash(provider_payload()) == (
+    # Adding timing evidence to the bulk response must not recapture unchanged
+    # leaderboard facts or move an accepted fixture out of Last X.
+    payload = provider_payload()
+    payload["periods"] = [{"id": 2, "sort_order": 2, "ended": 1730000000}]
+    assert normalized_provider_hash(payload) == normalized_provider_hash(provider_payload()) == (
         "cfb74b51e55c3962b81375c166024556c3b306e9db2ccc1a2c8366b7891fb68c"
     )
 

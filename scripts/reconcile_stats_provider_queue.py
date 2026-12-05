@@ -78,6 +78,7 @@ DETAIL_INCLUDE = ";".join(
         "participants",
         "scores",
         "state",
+        "periods",
         "statistics",
         "statistics.type",
         "lineups.details",
