@@ -69,6 +69,10 @@ def snapshot():
             "latest_observed_at": NOW - dt.timedelta(minutes=2),
             "processing_p95_ms": 141_000,
         },
+        "trial": {
+            "source_trial_release_id": None,
+            "source_trial_expires_at": None,
+        },
     }
 
 
@@ -150,6 +154,52 @@ def test_preflight_accepts_a_successful_zero_work_cycle_when_backlog_can_remain(
     value = snapshot()
     value["source"]["latest_work_units"] = 0
     assert validate_before(value, RELEASE)["ok"] is True
+
+
+def test_registered_candidate_success_keeps_worker_active_without_repinning_old_baseline():
+    value = snapshot()
+    value["trial"] = {
+        "source_trial_release_id": "b" * 12,
+        "source_trial_expires_at": NOW + dt.timedelta(hours=3),
+    }
+    value["source"].update({"latest_release_id": "b" * 12, "sample_count": 1})
+    result = validate_before(value, RELEASE)
+    assert result["ok"] is True
+    assert result["admission_warnings"] == ["source_trial_active"]
+    assert result["status"]["resource_guard"]["source_ingestion_release_id"] == "source-a"
+
+
+def test_registered_candidate_failure_and_staleness_warn_while_accepted_data_continues():
+    value = snapshot()
+    value["trial"] = {
+        "source_trial_release_id": "b" * 12,
+        "source_trial_expires_at": NOW - dt.timedelta(minutes=1),
+    }
+    value["source"].update({
+        "latest_release_id": "b" * 12,
+        "latest_status": "failure",
+        "latest_observed_at": NOW - dt.timedelta(minutes=30),
+    })
+    result = validate_before(value, RELEASE)
+    assert result["ok"] is True
+    assert result["admission_warnings"] == [
+        "source_trial_active", "source_trial_source_unhealthy", "source_trial_overdue",
+    ]
+
+
+def test_source_trial_does_not_admit_unknown_release_or_hard_resource_stop():
+    value = snapshot()
+    value["trial"] = {
+        "source_trial_release_id": "b" * 12,
+        "source_trial_expires_at": NOW + dt.timedelta(hours=3),
+    }
+    value["source"]["latest_release_id"] = "c" * 12
+    with pytest.raises(RuntimeError, match="unregistered release"):
+        validate_before(value, RELEASE)
+    value["source"]["latest_release_id"] = "b" * 12
+    value["status"]["resource_pause_reason"] = "shadow_bytes_limit"
+    with pytest.raises(RuntimeError, match="green-or-p95"):
+        validate_before(value, RELEASE)
 
 
 def test_preflight_rejects_a_source_timestamp_in_the_future():
