@@ -150,6 +150,33 @@ def test_sparse_confirmation_is_due_after_bounded_delay() -> None:
     assert stable_confirmation_time(now) == "2026-09-09T04:15:00Z"
 
 
+def test_jef_changed_response_resets_the_full_confirmation_wait() -> None:
+    """The 06:24 revision cannot borrow the 06:07 observation's age."""
+    from datetime import datetime, timezone
+
+    from scripts.postmatch_fixture_detail_delivery import (
+        stable_confirmation_due,
+        stable_confirmation_time,
+    )
+
+    first = datetime(2026, 12, 5, 6, 7, 30, tzinfo=timezone.utc)
+    changed = datetime(2026, 12, 5, 6, 24, 12, tzinfo=timezone.utc)
+    assert stable_confirmation_time(first) == "2026-12-05T06:22:30Z"
+    assert stable_confirmation_time(changed) == "2026-12-05T06:39:12Z"
+    assert not stable_confirmation_due(
+        "provider_pending", "provider_pending_optional_metrics", 1,
+        "2026-12-05T06:24:12Z", datetime(2026, 12, 5, 6, 37, 10, tzinfo=timezone.utc),
+    )
+    assert stable_confirmation_due(
+        "provider_pending", "provider_pending_optional_metrics", 1,
+        "2026-12-05T06:24:12Z", datetime(2026, 12, 5, 6, 40, 28, tzinfo=timezone.utc),
+    )
+    assert not stable_confirmation_due(
+        "verified", "provider_pending_optional_metrics", 1,
+        "2026-12-05T06:24:12Z", datetime(2026, 12, 5, 6, 40, 28, tzinfo=timezone.utc),
+    )
+
+
 def test_only_explicit_non_competitive_provider_status_is_excluded() -> None:
     abandoned = provider_payload()
     abandoned["state"] = {"short_name": "ABAN"}

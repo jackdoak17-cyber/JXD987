@@ -61,6 +61,11 @@ export STATS_RECONCILE_MAX_HOLD_SECONDS="${STATS_RECONCILE_MAX_HOLD_SECONDS:-600
 # 20-fixture, two-cohort batch fits the measured live window, and the handoff
 # is longer than four foreground 15-second retry intervals.
 export ODDS_SYNC_MIN_NORMAL_LEASE_SECONDS="${STATS_RECONCILE_MIN_LEASE_SECONDS:-270}"
+# An otherwise idle tail of the live-safe window can carry at most two newly
+# finished fixtures or due first confirmations. The canonical wrapper checks
+# the actual remaining lease again after both locks and before provider work.
+STATS_RECONCILE_SHORT_MIN_LEASE_SECONDS=150
+STATS_RECONCILE_SHORT_MAX_HOLD_SECONDS=120
 export STATS_RECONCILE_REPORT="${STATS_RECONCILE_REPORT:-/tmp/stats_reconcile_provider_batch.json}"
 export STATS_RECONCILE_RUN_LOG="${STATS_RECONCILE_RUN_LOG:-/tmp/stats_reconcile_provider_batch.log}"
 export STATS_RECONCILE_TIMING_FILE="${STATS_RECONCILE_TIMING_FILE:-/tmp/stats_reconcile_provider_batch.timing.$$}"
@@ -105,6 +110,25 @@ exec "${REPO_ROOT}/.venv/bin/python" \
   >"${STATS_RECONCILE_RUN_LOG}" 2>&1
 CHAIN
 )
+SHORT_RECONCILIATION_COMMAND=$(cat <<'CHAIN'
+exec "${REPO_ROOT}/.venv/bin/python" \
+  "${REPO_ROOT}/scripts/reconcile_stats_provider_queue.py" \
+  --leagues "${STATS_RECONCILE_LEAGUES}" \
+  --short-window-due-only \
+  --batch-size 2 \
+  --max-cohorts 2 \
+  --max-batches 1 \
+  --report-json "${STATS_RECONCILE_REPORT}" \
+  >"${STATS_RECONCILE_RUN_LOG}" 2>&1
+CHAIN
+)
+
+normal_lease_remaining_seconds() {
+  local now phase
+  now="$(date -u +%s)"
+  phase=$((now % STATS_RECONCILE_LIVE_TICK_SECONDS))
+  printf '%s\n' "$((STATS_RECONCILE_LIVE_TICK_SECONDS - phase - STATS_RECONCILE_LIVE_GRACE_SECONDS))"
+}
 
 wait_for_live_window() {
   local now phase delay tick guard grace
@@ -134,6 +158,22 @@ wait_for_live_window() {
 while true; do
   wait_for_live_window
   require_no_cron_transition
+  available_lease="$(normal_lease_remaining_seconds)"
+  reconciliation_command="${RECONCILIATION_COMMAND}"
+  export ODDS_SYNC_MIN_NORMAL_LEASE_SECONDS="${STATS_RECONCILE_MIN_LEASE_SECONDS:-270}"
+  export ODDS_SYNC_P3_MAX_DURATION_SECONDS="${STATS_RECONCILE_MAX_HOLD_SECONDS}"
+  short_window=0
+  if (( available_lease < ODDS_SYNC_MIN_NORMAL_LEASE_SECONDS )); then
+    if (( available_lease < STATS_RECONCILE_SHORT_MIN_LEASE_SECONDS )); then
+      log_info "waiting for a normal-writer lease with at least ${STATS_RECONCILE_SHORT_MIN_LEASE_SECONDS}s"
+      sleep "${STATS_RECONCILE_SLEEP_SECONDS}" 9>&-
+      continue
+    fi
+    short_window=1
+    reconciliation_command="${SHORT_RECONCILIATION_COMMAND}"
+    export ODDS_SYNC_MIN_NORMAL_LEASE_SECONDS="${STATS_RECONCILE_SHORT_MIN_LEASE_SECONDS}"
+    export ODDS_SYNC_P3_MAX_DURATION_SECONDS="${STATS_RECONCILE_SHORT_MAX_HOLD_SECONDS}"
+  fi
   # The supervisor is intentionally long-lived. Refresh the release label for
   # every bounded batch so hot deployments cannot leave delivery reports and
   # ledger rows attributed to the release that started the parent shell.
@@ -144,7 +184,7 @@ while true; do
   set +e
   run_with_database_heavy_lock_timed "${STATS_RECONCILE_DB_HEAVY_LOCK_WAIT_SECONDS}" \
     "${STATS_RECONCILE_TIMING_FILE}" \
-    run_with_global_lock_and_timeout "${RECONCILIATION_COMMAND}"
+    run_with_global_lock_and_timeout "${reconciliation_command}"
   status=$?
   set -e
   if [[ "${status}" -eq 75 ]]; then
@@ -226,6 +266,11 @@ PY
   fi
 
   if [[ "${batches}" -eq 0 ]]; then
+    if [[ "${short_window}" -eq 1 ]]; then
+      log_info "short-window due queue empty; ordinary reconciliation remains scheduled"
+      sleep "${STATS_RECONCILE_SLEEP_SECONDS}" 9>&-
+      continue
+    fi
     log_info "stats reconciliation queue drained"
     exit 0
   fi

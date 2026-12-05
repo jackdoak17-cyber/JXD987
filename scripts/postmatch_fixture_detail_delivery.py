@@ -613,6 +613,7 @@ def candidate_target_fixture_ids(
     limit: int,
     force: bool = False,
     season_ids: Sequence[int] | None = None,
+    short_window_due_only: bool = False,
 ) -> list[int]:
     """Select completed target fixtures missing or due for provider detail.
 
@@ -665,6 +666,54 @@ def candidate_target_fixture_ids(
             return [int(row[0]) for row in cur.fetchall()]
 
     with psycopg2.connect(target_url, connect_timeout=20) as target_conn:
+        if short_window_due_only:
+            if force:
+                raise ValueError("short-window reconciliation cannot force fixture reads")
+            # The short lease is for newly finished fixtures and due first
+            # confirmations only. A first-delivery attempt interrupted after
+            # its running status was published can re-enter after two minutes;
+            # the shared process and writer locks exclude a concurrent writer.
+            # Do not spend it on historical backfill, failures, shrink
+            # rechecks, or accepted revalidation. Requiring
+            # both the scheduled due time and fifteen elapsed minutes prevents
+            # an older target schedule from bypassing a changed-payload wait.
+            query = f"""
+                select f.id
+                  from public.fixtures f
+                  left join public.fixture_detail_delivery_status d on d.fixture_id = f.id
+                 where {' and '.join(clauses)}
+                   and f.starting_at >= now() - interval '8 hours'
+                   and f.starting_at <= now()
+                   and upper(coalesce(nullif(btrim(f.status_code),''),f.status,''))
+                       in ('FT','AET','FT_PEN','FT-PEN','FTP','AFTER_PENALTIES','FINISHED','ENDED')
+                   and (
+                     d.fixture_id is null
+                     or (
+                       d.status = 'provider_pending'
+                       and d.accepted_snapshot_id is null
+                       and d.reason_code in (
+                         'provider_pending_optional_metrics',
+                         'provider_pending_identity'
+                       )
+                       and d.stable_fetch_count = 1
+                       and d.next_attempt_at <= now()
+                       and coalesce(d.last_attempted_at,d.updated_at)
+                           <= now() - interval '15 minutes'
+                     )
+                     or (
+                       d.status = 'running'
+                       and d.accepted_snapshot_id is null
+                       and coalesce(d.last_attempted_at,d.updated_at)
+                           <= now() - interval '2 minutes'
+                     )
+                   )
+                 order by case when d.fixture_id is null then 0 else 1 end,
+                          coalesce(d.next_attempt_at, f.starting_at), f.id
+                 limit %s
+            """
+            with target_conn.cursor() as cur:
+                cur.execute(query, [*params, min(requested, 2)])
+                return [int(row[0]) for row in cur.fetchall()]
         if force:
             return fetch_candidates(
                 target_conn,

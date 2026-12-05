@@ -601,12 +601,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-batches", type=int, default=0, help="0 means drain the queue.")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--short-window-due-only", action="store_true")
     parser.add_argument("--report-json", default="/tmp/reconcile_stats_provider_queue.json")
     return parser
 
 
 def main() -> int:
     args = build_parser().parse_args()
+    if args.short_window_due_only:
+        if args.force:
+            raise SystemExit("short-window due-only reconciliation cannot force fixture reads")
+        args.batch_size = min(max(args.batch_size, 1), 2)
+        args.max_cohorts = 2
+        args.candidate_pool_multiplier = 1
+        args.max_batches = 1
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
     if acquire_process_lock() is None:
         LOG.info("Another stats reconciliation worker owns the shared SQLite spool; exiting")
@@ -620,10 +628,14 @@ def main() -> int:
     if configured_fetch_concurrency is None:
         configured_fetch_concurrency = int(os.environ.get("STATS_RECONCILE_FETCH_CONCURRENCY", "4"))
     fetch_concurrency = max(1, min(configured_fetch_concurrency, 8))
+    if args.short_window_due_only:
+        fetch_concurrency = min(fetch_concurrency, 2)
     configured_bulk_size = args.bulk_size
     if configured_bulk_size is None:
         configured_bulk_size = int(os.environ.get("STATS_RECONCILE_BULK_SIZE", str(MAX_BULK_FIXTURE_IDS)))
     bulk_size = max(1, min(configured_bulk_size, MAX_BULK_FIXTURE_IDS))
+    if args.short_window_due_only:
+        bulk_size = min(bulk_size, 2)
     configured_max_cohorts = args.max_cohorts
     if configured_max_cohorts is None:
         configured_max_cohorts = int(
@@ -677,6 +689,7 @@ def main() -> int:
             "provider_pending": 0,
         },
         "release_id": os.environ.get("RUNTIME_RELEASE_ID", "local"),
+        "lane": "short_window_due_only" if args.short_window_due_only else "ordinary",
         "leagues": leagues,
         "season_ids": season_ids,
         "batches": 0,
@@ -742,13 +755,16 @@ def main() -> int:
                 break
             batch_size = max(args.batch_size, 1)
             stage_started = time.perf_counter()
-            fixture_ids = candidate_target_fixture_ids(
-                target_url,
-                leagues,
-                batch_size * candidate_pool_multiplier,
-                args.force,
-                season_ids or None,
-            )
+            if args.short_window_due_only:
+                fixture_ids = candidate_target_fixture_ids(
+                    target_url, leagues, batch_size, season_ids=season_ids or None,
+                    short_window_due_only=True,
+                )
+            else:
+                fixture_ids = candidate_target_fixture_ids(
+                    target_url, leagues, batch_size * candidate_pool_multiplier,
+                    args.force, season_ids or None,
+                )
             report["stage_seconds"]["candidate_selection"] = round(
                 report["stage_seconds"].get("candidate_selection", 0.0)
                 + time.perf_counter()
