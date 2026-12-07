@@ -161,6 +161,50 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
             guarded=True, min_interval_seconds=3600, now=now,
         ))
 
+        # Exactly 90 minutes at the next hourly start is not safe: the
+        # scheduled invocation can begin a few seconds late.
+        current["published_at"] = now - timedelta(minutes=30)
+        current["health_checked_at"] = current["published_at"]
+        self.assertIsNone(publication_skip_reason(
+            current, fresh, now + timedelta(hours=2),
+            guarded=True, min_interval_seconds=3600, now=now,
+        ))
+        current["published_at"] = now - timedelta(minutes=29)
+        current["health_checked_at"] = current["published_at"]
+        self.assertEqual(publication_skip_reason(
+            current, fresh, now + timedelta(hours=2),
+            guarded=True, min_interval_seconds=3600, now=now,
+        ), "recent_publication_satisfies_guard")
+
+        # A configured throttle is not the hourly cron cadence.
+        current["published_at"] = now - timedelta(minutes=54)
+        current["health_checked_at"] = current["published_at"]
+        self.assertIsNone(publication_skip_reason(
+            current, fresh, now + timedelta(hours=2),
+            guarded=True, min_interval_seconds=7200, now=now,
+        ))
+        current["published_at"] = now - timedelta(minutes=20)
+        current["health_checked_at"] = current["published_at"]
+        self.assertEqual(publication_skip_reason(
+            current, fresh, now + timedelta(hours=2),
+            guarded=True, min_interval_seconds=7200, now=now,
+        ), "recent_publication_satisfies_guard")
+
+        # Missing committed verification time cannot justify a skip.
+        current["published_at"] = None
+        current["health_checked_at"] = None
+        self.assertIsNone(publication_skip_reason(
+            current, fresh, now + timedelta(hours=2),
+            guarded=True, min_interval_seconds=3600, now=now,
+        ))
+        current["published_at"] = now - timedelta(minutes=10)
+        current["health_checked_at"] = current["published_at"]
+        current["metadata"] = {}
+        self.assertIsNone(publication_skip_reason(
+            current, fresh, now + timedelta(hours=2),
+            guarded=True, min_interval_seconds=3600, now=now,
+        ))
+
     def test_current_full_publication_evidence_blocks_older_candidate(self) -> None:
         now = datetime(2026, 11, 8, 16, 0, tzinfo=UTC)
         current = {
