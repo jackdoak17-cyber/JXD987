@@ -618,8 +618,9 @@ def publication_skip_reason(
     # intact; a verified no-op also retains the longer pin via greatest().
     # Compare source provenance above, not independent retention deadlines.
 
-    # The fallback's one-hour throttle is safe only when the current release
-    # has the same minimum runway verified by the workflow after publication.
+    # The fallback's throttle must leave time for the next hourly invocation
+    # before Operations' 90-minute delivery-evidence limit. Otherwise a skip
+    # at minute 54 leaves the evidence stale until the following hour.
     last_activity = max(
         (value for value in (current.get("published_at"), current.get("health_checked_at")) if value),
         default=None,
@@ -629,6 +630,7 @@ def publication_skip_reason(
         and min_interval_seconds > 0
         and last_activity is not None
         and (observed_at - last_activity).total_seconds() < min_interval_seconds
+        and (observed_at - last_activity).total_seconds() + min_interval_seconds < 90 * 60
         and (pin - observed_at).total_seconds() >= 45 * 60
     ):
         return "recent_publication_satisfies_guard"

@@ -144,6 +144,23 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
             guarded=True, min_interval_seconds=3600, now=now,
         ), "recent_publication_satisfies_guard")
 
+    def test_hourly_guard_does_not_outlive_operations_delivery_freshness(self) -> None:
+        now = datetime(2026, 12, 7, 7, 11, tzinfo=UTC)
+        current = {
+            "release_id": "current-release",
+            "published_at": now - timedelta(minutes=54),
+            "health_checked_at": now - timedelta(minutes=54),
+            "pin_expires_at": now + timedelta(minutes=66),
+            "metadata": {"last_source_freshness_evidence": {
+                "verified_at": (now - timedelta(minutes=54)).isoformat(),
+            }},
+        }
+        fresh = {"verified_at": (now - timedelta(minutes=1)).isoformat()}
+        self.assertIsNone(publication_skip_reason(
+            current, fresh, now + timedelta(hours=2),
+            guarded=True, min_interval_seconds=3600, now=now,
+        ))
+
     def test_current_full_publication_evidence_blocks_older_candidate(self) -> None:
         now = datetime(2026, 11, 8, 16, 0, tzinfo=UTC)
         current = {
