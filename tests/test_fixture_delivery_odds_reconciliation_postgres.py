@@ -32,7 +32,8 @@ class FixtureDeliveryOddsPostgresTests(unittest.TestCase):
                 drop table if exists public.fixture_delivery_releases;
                 create table public.fixture_delivery_releases (
                   id uuid primary key, status text not null, pin_expires_at timestamptz not null,
-                  odds_rows integer not null default 0
+                  odds_rows integer not null default 0,
+                  metadata jsonb not null default '{}'::jsonb
                 );
                 create table public.fixture_delivery_current_publication (
                   publication_key text primary key, release_id uuid not null

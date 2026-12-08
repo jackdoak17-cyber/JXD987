@@ -58,7 +58,7 @@ MONEYLINE_MARKETS = {
 }
 MIN_FORM_SAMPLE = 5
 SEMANTIC_FINGERPRINT_VERSION = 1
-PROJECTION_ALGORITHM_VERSION = "fixture-delivery-v4-schedule-identity-quality"
+PROJECTION_ALGORITHM_VERSION = "fixture-delivery-v5-component-availability"
 SCHEDULE_QUALITY_VERSION = 1
 SCHEDULE_QUALITY_POLICY_VERSION = "schedule-identity-v1"
 # A single unresolved fixture is allowed in a small scope. Larger losses must
@@ -72,6 +72,9 @@ METRIC_MODES = ("overall", "venue")
 METRIC_SEASON_SCOPES = ("all", "current")
 DEFAULT_FIXTURE_SOURCE_JOB_ID = "run_p3_fixture_core_export"
 DEFAULT_FIXTURE_SOURCE_MAX_AGE_MINUTES = 540
+RECOVERABLE_COMPONENT_SQLSTATES = {
+    "57014": "query_timeout", "55P03": "lock_timeout", "40P01": "deadlock",
+}
 
 SCHEDULE_SEMANTIC_FIELDS = (
     "id",
@@ -149,6 +152,7 @@ def semantic_projection_fingerprint(
     *,
     algorithm_version: str = PROJECTION_ALGORITHM_VERSION,
     schedule_quality: dict[str, Any] | None = None,
+    metrics_history_state: str = "ready",
 ) -> dict[str, Any]:
     """Hash every stable input that can affect schedule or fixture metrics."""
     payload = {
@@ -179,6 +183,7 @@ def semantic_projection_fingerprint(
     }
     if schedule_quality is not None:
         payload["schedule_quality"] = schedule_quality
+    payload["metrics_history_state"] = metrics_history_state
     canonical = json.dumps(
         canonical_semantic_value(payload),
         sort_keys=True,
@@ -194,6 +199,74 @@ def semantic_projection_fingerprint(
         "requested_start": start.isoformat(),
         "requested_end": end.isoformat(),
     }
+
+
+def optional_component_operation(cur, component: str, operation, *, enabled: bool):
+    """Rollback only classified transient SQL failures, including partial writes."""
+    if not enabled:
+        return operation(), None
+    if component not in {"metrics_history", "metrics", "odds"}:
+        raise ValueError("only optional fixture components may use a savepoint")
+    savepoint = "fixture_optional_" + component
+    cur.execute(f"savepoint {savepoint}")
+    cur.execute("select current_setting('statement_timeout'), current_setting('lock_timeout')")
+    previous_statement_timeout, previous_lock_timeout = cur.fetchone()
+    statement_ms = min(max(int(os.environ.get("FIXTURE_DELIVERY_OPTIONAL_STATEMENT_TIMEOUT_MS", "30000")), 1), 300000)
+    lock_ms = min(max(int(os.environ.get("FIXTURE_DELIVERY_OPTIONAL_LOCK_TIMEOUT_MS", "5000")), 1), statement_ms)
+    cur.execute("select set_config('statement_timeout', %s, true), set_config('lock_timeout', %s, true)",
+                (f"{statement_ms}ms", f"{lock_ms}ms"))
+    try:
+        result = operation()
+    except Exception as error:
+        sqlstate = getattr(error, "pgcode", None)
+        reason = RECOVERABLE_COMPONENT_SQLSTATES.get(sqlstate)
+        if reason is None:
+            raise
+        cur.execute(f"rollback to savepoint {savepoint}")
+        cur.execute(f"release savepoint {savepoint}")
+        return None, {
+            "component_state": "unavailable", "reason_code": reason,
+            "sqlstate": sqlstate, "error_message": str(error)[:2000],
+            "error_class": type(error).__name__,
+        }
+    cur.execute("select set_config('statement_timeout', %s, true), set_config('lock_timeout', %s, true)",
+                (previous_statement_timeout, previous_lock_timeout))
+    cur.execute(f"release savepoint {savepoint}")
+    return result, None
+
+
+def component_manifest(counts: dict[str, int], unavailable: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    unavailable = unavailable or {}
+    manifest: dict[str, Any] = {"version": 1}
+    for component in ("schedule", "metrics", "odds"):
+        count = counts[component]
+        if type(count) is not int or count < 0:
+            raise RuntimeError("fixture component row count is invalid")
+        failure = unavailable.get(component)
+        if failure:
+            if component == "schedule" or count != 0 or failure.get("reason_code") not in RECOVERABLE_COMPONENT_SQLSTATES.values():
+                raise RuntimeError("unavailable fixture component retained partial or invalid data")
+            manifest[component] = {"state": "unavailable", "rows": 0, "reason_code": failure["reason_code"]}
+        else:
+            manifest[component] = {"state": "ready", "rows": count}
+    return manifest
+
+
+def current_has_unavailable_components(current: dict[str, Any] | None) -> bool:
+    value = (current or {}).get("metadata", {}).get("delivery_components")
+    if value is None:
+        return False
+    if not isinstance(value, dict) or value.get("version") != 1:
+        raise RuntimeError("current fixture component manifest is incompatible")
+    for component in ("schedule", "metrics", "odds"):
+        item = value.get(component)
+        if (not isinstance(item, dict) or item.get("state") not in {"ready", "unavailable"}
+                or type(item.get("rows")) is not int or item["rows"] < 0
+                or (component == "schedule" and item["state"] != "ready")
+                or (item["state"] == "unavailable" and
+                    (item["rows"] != 0 or item.get("reason_code") not in RECOVERABLE_COMPONENT_SQLSTATES.values()))):
+            raise RuntimeError("current fixture component manifest is invalid")
+    return any(value[component]["state"] == "unavailable" for component in ("metrics", "odds"))
 
 
 def fingerprints_match(stored: Any, candidate: dict[str, Any]) -> bool:
@@ -476,13 +549,29 @@ def verify_fixture_source_freshness(
     refreshed_at_override: str | None = None,
     job_id: str = DEFAULT_FIXTURE_SOURCE_JOB_ID,
     now: datetime | None = None,
+    requested_start: date | None = None,
+    requested_end: date | None = None,
+    leagues: list[int] | None = None,
 ) -> dict[str, Any]:
     """Require recent fixture-core evidence before publishing or renewing.
 
-    The six-hourly fixture-core caller supplies in-run evidence after its
-    source export succeeds. The independent hourly publisher relies on the
-    durable Operations heartbeat from the latest successful fixture-core run.
+    Scoped production callers require a complete, content-bound generation.
+    The unscoped legacy helper remains for retained-release compatibility
+    checks; its wrapper heartbeat cannot authorize a new production build.
     """
+    if requested_start is not None or requested_end is not None or leagues is not None:
+        if requested_start is None or requested_end is None or not leagues:
+            raise RuntimeError("source generation verification requires the complete publication scope")
+        if refreshed_at_override:
+            raise RuntimeError("an in-run timestamp cannot replace complete source generation evidence")
+        try:
+            from scripts.fixture_source_generation import select_generation
+        except ModuleNotFoundError:
+            from fixture_source_generation import select_generation
+        return select_generation(cur,
+            datetime.combine(requested_start, datetime.min.time(), LONDON),
+            datetime.combine(requested_end, datetime.min.time(), LONDON), leagues,
+            max_age_minutes, now=now or datetime.now(UTC))
     if max_age_minutes <= 0:
         raise RuntimeError("fixture source maximum age must be positive")
 
@@ -563,6 +652,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--leagues", default=None, help="Comma-separated supported league IDs")
     parser.add_argument("--report-out", default=None)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--allow-degraded-components", action="store_true",
+        default=os.environ.get("FIXTURE_DELIVERY_ALLOW_DEGRADED_COMPONENTS", "false").lower() == "true",
+        help="After compatible readers deploy, permit only classified transient metrics/odds failures with explicit unavailable state.",
+    )
     parser.add_argument(
         "--assess-only", action="store_true",
         help="Read a consistent source snapshot, classify the schedule and check continuity without locks, writes or publication.",
@@ -815,6 +909,11 @@ def publication_skip_reason(
         if candidate_source_at < existing_source_at:
             return "newer_current_source"
 
+    # A healthy retry must be able to repair an unavailable optional component
+    # without waiting behind the successful schedule's minimum interval.
+    if current_has_unavailable_components(current):
+        return None
+
     # This is a retention deadline, potentially extended by certification
     # readers. Publishing a new release leaves the old release and its leases
     # intact; a verified no-op also retains the longer pin via greatest().
@@ -950,6 +1049,7 @@ def record_verified_noop(
     for component in DELIVERY_COMPONENTS:
         run_id = start_run(cur, component, start, end, release_id)
         stats = {
+            "component_state": "ready",
             "rows_read": component_reads[component],
             "rows_written": 0,
             "semantic_noop": True,
@@ -982,6 +1082,7 @@ def record_verified_noop(
                 "last_semantic_noop_verified_at": datetime.now(UTC).isoformat(),
                 "last_source_freshness_evidence": source_freshness,
                 **({"schedule_quality": report["schedule_quality"]} if report.get("schedule_quality") is not None else {}),
+                **({"delivery_components": report["delivery_components"]} if report.get("delivery_components") is not None else {}),
             }),
             release_id,
         ),
@@ -1005,6 +1106,7 @@ def validate_release_components(
     cur,
     release_id: str,
     schedule_fixture_ids: list[int],
+    unavailable: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, int]:
     """Validate component completeness before exposing a release."""
     counts: dict[str, int] = {}
@@ -1061,7 +1163,11 @@ def validate_release_components(
         int(row[0]): {"home": int(row[1]), "away": int(row[2])}
         for row in cur.fetchall()
     }
-    validate_metric_identity_set(schedule_fixture_ids, metric_rows, schedule_teams)
+    unavailable = unavailable or {}
+    if "metrics" not in unavailable:
+        validate_metric_identity_set(schedule_fixture_ids, metric_rows, schedule_teams)
+    elif metric_rows:
+        raise RuntimeError("unavailable fixture metrics retained partial rows")
     if counts["metrics"] != len(metric_rows):
         raise RuntimeError(
             f"fixture delivery metrics row count mismatch: expected={len(metric_rows)} actual={counts['metrics']}"
@@ -1078,6 +1184,7 @@ def validate_release_components(
         raise RuntimeError(
             f"fixture delivery odds identity mismatch: unknown fixture ids={sorted(unknown_odds_ids)[:20]}"
         )
+    component_manifest(counts, unavailable)
     return counts
 
 
@@ -1136,6 +1243,7 @@ def publish_release(
     pin_expires_at: datetime | None = None,
     source_freshness: dict[str, Any] | None = None,
     schedule_quality: dict[str, Any] | None = None,
+    delivery_components: dict[str, Any] | None = None,
 ) -> None:
     """Switch the sole customer-visible pointer inside the caller's transaction."""
     publication_metadata: dict[str, Any] = {}
@@ -1145,6 +1253,8 @@ def publish_release(
         publication_metadata["last_source_freshness_evidence"] = source_freshness
     if schedule_quality is not None:
         publication_metadata["schedule_quality"] = schedule_quality
+    if delivery_components is not None:
+        publication_metadata["delivery_components"] = delivery_components
     cur.execute(
         """
         update public.fixture_delivery_releases
@@ -1206,6 +1316,7 @@ def finalize_release(
         pin_expires_at,
         source_freshness,
         report.get("schedule_quality"),
+        report.get("delivery_components"),
     )
     report["release_id"] = release_id
     report["published"] = True
@@ -1239,6 +1350,11 @@ def fail_release(release_id: str | None, error_message: str, report: dict[str, A
                 "failure_stage": (report or {}).get("stage", "unknown"),
                 **({"schedule_quality": report["schedule_quality"]} if report and report.get("schedule_quality") else {}),
                 **({"last_source_freshness_evidence": report["source_freshness"]} if report and report.get("source_freshness") else {}),
+                "component_failures": {
+                    component: {key: stats[key] for key in ("component_state", "reason_code", "sqlstate", "error_class", "error_message") if key in stats}
+                    for component, stats in (report or {}).get("components", {}).items()
+                    if stats.get("component_state") == "unavailable"
+                },
             }
             if release_id is None:
                 if not report:
@@ -1841,6 +1957,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         return report
 
     assess_only = bool(getattr(args, "assess_only", False))
+    allow_degraded = bool(getattr(args, "allow_degraded_components", False))
+    unavailable_components: dict[str, dict[str, Any]] = {}
     conn = connection()
     conn.set_session(isolation_level="REPEATABLE READ", readonly=assess_only, autocommit=False)
     release_id: str | None = None
@@ -1856,6 +1974,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             conn.commit()
 
         with conn.cursor() as cur:
+            if not assess_only:
+                try:
+                    from scripts.fixture_source_generation import lock_source_writes
+                except ModuleNotFoundError:
+                    from fixture_source_generation import lock_source_writes
+                lock_source_writes(cur, shared=True)
             validate_delivery_schema(cur)
             report["stage"] = "source_freshness"
             source_freshness = verify_fixture_source_freshness(
@@ -1871,6 +1995,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     "FIXTURE_DELIVERY_SOURCE_JOB_ID",
                     DEFAULT_FIXTURE_SOURCE_JOB_ID,
                 ),
+                requested_start=start, requested_end=end, leagues=leagues,
             )
             report["source_freshness"] = source_freshness
             pin_expires_at = bounded_release_pin_expires_at(source_freshness)
@@ -1902,11 +2027,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 })
                 return report
             report["stage"] = "history_validation"
-            raw_completed = all_completed_fixtures(cur, leagues)
-            completed, completed_suppressions = reconcile_duplicate_fixtures(
-                raw_completed,
-                scope="completed_history",
+            def read_metrics_history():
+                history = all_completed_fixtures(cur, leagues)
+                eligible, duplicates = reconcile_duplicate_fixtures(history, scope="completed_history")
+                return history, eligible, duplicates
+
+            history_result, history_error = optional_component_operation(
+                cur, "metrics_history", read_metrics_history, enabled=allow_degraded,
             )
+            if history_error:
+                raw_completed, completed, completed_suppressions = [], [], []
+                unavailable_components["metrics"] = history_error
+            else:
+                raw_completed, completed, completed_suppressions = history_result
             report["duplicate_fixture_suppressions"] = {
                 "schedule": schedule_suppressions,
                 "completed_history": completed_suppressions,
@@ -1918,10 +2051,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 end,
                 leagues,
                 schedule_quality=schedule_quality,
+                metrics_history_state="unavailable" if history_error else "ready",
             )
             report["semantic_projection_fingerprint"] = semantic_fingerprint
             current_release_id, stored_fingerprint = current_publication_semantic_state(cur)
-            if current_release_id and fingerprints_match(stored_fingerprint, semantic_fingerprint):
+            if (current_release_id and not unavailable_components
+                    and not current_has_unavailable_components(current_publication)
+                    and fingerprints_match(stored_fingerprint, semantic_fingerprint)):
                 try:
                     validate_schedule_projection(cur, valid_schedule, current_release_id)
                     projection_counts = validate_release_components(
@@ -1932,6 +2068,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 except RuntimeError as error:
                     report["semantic_noop_rejected_reason"] = str(error)
                 else:
+                    report["delivery_components"] = component_manifest(projection_counts)
                     record_verified_noop(
                         cur,
                         current_release_id,
@@ -1974,6 +2111,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "schedule_quality": schedule_quality,
             })
             report["components"]["schedule"] = {
+                "component_state": "ready",
                 "rows_read": len(raw_source),
                 "rows_written": schedule_written,
                 "rejected_cup_rows": rejected_cups,
@@ -1983,33 +2121,55 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             }
             report["stage"] = "metrics_write"
             metrics_run = start_run(cur, "metrics", start, end, release_id)
-            metrics_written, metrics_coverage = write_metrics(cur, valid_schedule, completed, release_id)
-            finish_run(cur, metrics_run, "succeeded", {
-                "rows_read": len(raw_completed),
-                "rows_written": metrics_written,
-                "rows_missing": metrics_coverage["venue_none"],
-                "duplicate_rows_suppressed": len(completed_suppressions),
-                "coverage": metrics_coverage,
-            })
-            report["components"]["metrics"] = {
-                "rows_read": len(raw_completed),
-                "rows_written": metrics_written,
-                "coverage": metrics_coverage,
-                "duplicate_rows_suppressed": len(completed_suppressions),
-            }
+            metrics_error = unavailable_components.get("metrics")
+            metrics_result = None
+            if metrics_error is None:
+                metrics_result, metrics_error = optional_component_operation(
+                    cur, "metrics", lambda: write_metrics(cur, valid_schedule, completed, release_id),
+                    enabled=allow_degraded,
+                )
+            if metrics_error:
+                unavailable_components["metrics"] = metrics_error
+                metrics_stats = {**metrics_error, "rows_read": len(raw_completed), "rows_written": 0}
+                finish_run(cur, metrics_run, "failed", metrics_stats, metrics_error["error_message"])
+            else:
+                metrics_written, metrics_coverage = metrics_result
+                metrics_stats = {
+                    "component_state": "ready", "rows_read": len(raw_completed), "rows_written": metrics_written,
+                    "rows_missing": metrics_coverage["venue_none"], "coverage": metrics_coverage,
+                    "duplicate_rows_suppressed": len(completed_suppressions),
+                }
+                finish_run(cur, metrics_run, "succeeded", metrics_stats)
+            report["components"]["metrics"] = metrics_stats
 
             report["stage"] = "odds_write"
             odds_run = start_run(cur, "odds", start, end, release_id)
-            odds_source = source_odds(cur, [int(row["id"]) for row in valid_schedule], release_id)
-            odds_written = write_odds(cur, odds_source, release_id)
-            finish_run(cur, odds_run, "succeeded", {"rows_read": len(odds_source), "rows_written": odds_written})
-            report["components"]["odds"] = {"rows_read": len(odds_source), "rows_written": odds_written}
+            odds_rows_read = 0
+            def publish_odds_component():
+                nonlocal odds_rows_read
+                rows = source_odds(cur, [int(row["id"]) for row in valid_schedule], release_id)
+                odds_rows_read = len(rows)
+                written = write_odds(cur, rows, release_id)
+                return {"component_state": "ready", "rows_read": len(rows), "rows_written": written}
+
+            odds_stats, odds_error = optional_component_operation(
+                cur, "odds", publish_odds_component, enabled=allow_degraded,
+            )
+            if odds_error:
+                unavailable_components["odds"] = odds_error
+                odds_stats = {**odds_error, "rows_read": odds_rows_read, "rows_written": 0}
+                finish_run(cur, odds_run, "failed", odds_stats, odds_error["error_message"])
+            else:
+                finish_run(cur, odds_run, "succeeded", odds_stats)
+            report["components"]["odds"] = odds_stats
             report["stage"] = "release_validation"
             counts = validate_release_components(
                 cur,
                 release_id,
                 [int(row["id"]) for row in valid_schedule],
+                unavailable_components,
             )
+            report["delivery_components"] = component_manifest(counts, unavailable_components)
             source_watermark = max((row["starting_at"] for row in raw_source), default=None)
             report["stage"] = "publication"
             finalize_release(

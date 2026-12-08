@@ -47,7 +47,13 @@ class FixtureCoreContract:
     def source_window_days_forward(self) -> int:
         """Number of date-forward days used by the source refresh/export."""
 
-        return self.identity_window_days + self.source_buffer_days
+        return max(self.identity_window_days, self.delivery_window_days) + self.source_buffer_days
+
+    @property
+    def source_window_days_back(self) -> int:
+        """Cover the London history boundary even when it falls on prior UTC day."""
+
+        return self.history_window_days + self.source_buffer_days
 
     @property
     def local_read_lookahead_days(self) -> int:
@@ -165,6 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
             "history_window_days",
             "source_buffer_days",
             "source_window_days_forward",
+            "source_window_days_back",
             "local_read_lookahead_days",
             "odds_window_days",
             "fixture_delivery_window_days",

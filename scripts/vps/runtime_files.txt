@@ -47,6 +47,7 @@ scripts/sync_confirmed_lineups.py
 scripts/sync_odds.py
 scripts/sync_official_standings.py
 scripts/fixture_core_contract.py
+scripts/fixture_source_generation.py
 scripts/vps/common.sh
 scripts/vps/run_odds_delivery.sh
 scripts/vps/run_p1.sh

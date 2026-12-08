@@ -4,7 +4,7 @@ import logging
 import hashlib
 import json
 from decimal import Decimal, InvalidOperation
-from datetime import datetime, timedelta, date
+from datetime import datetime, timedelta, date, timezone
 from typing import Dict, Iterable, Optional, Sequence, Set, Tuple
 
 from sqlalchemy import func, select
@@ -1610,6 +1610,7 @@ class SyncService:
         end: date,
         league_ids: Optional[Sequence[int]] = None,
         includes: Optional[Sequence[str]] = None,
+        completion: Optional[Dict] = None,
     ) -> int:
         params: Dict[str, object] = {}
         if league_ids:
@@ -1628,14 +1629,44 @@ class SyncService:
             ]
         count = 0
         commit_every = 25
+        fixture_ids: set[int] = set()
+        collections = []
+        if completion is not None:
+            if not league_ids or not 0 < (end - start).days + 1 <= 62:
+                raise ValueError("Complete fixture retrieval requires a bounded league/date scope")
+            completion.update(
+                version=1, complete=False, time_basis="UTC",
+                started_at=datetime.now(timezone.utc).isoformat(),
+                requested_start=start.isoformat(), requested_end=(end + timedelta(days=1)).isoformat(),
+                leagues=sorted(set(league_ids)),
+            )
         for chunk_start, chunk_end in self._chunks_newest_first(start, end):
             endpoint = f"fixtures/between/{chunk_start.isoformat()}/{chunk_end.isoformat()}"
-            for item in self.client.fetch_collection(endpoint, params=params, includes=includes, per_page=50):
+            chunk_evidence = {"requested_start": chunk_start.isoformat(),
+                              "requested_end": (chunk_end + timedelta(days=1)).isoformat()}
+            kwargs = {"completion": chunk_evidence} if completion is not None else {}
+            for item in self.client.fetch_collection(endpoint, params=params, includes=includes, per_page=50, **kwargs):
+                if completion is not None:
+                    kickoff = parse_dt(item.get("starting_at"))
+                    if (type(item.get("id")) is not int or item["id"] in fixture_ids
+                            or item.get("league_id") not in league_ids or kickoff is None
+                            or not chunk_start <= kickoff.date() <= chunk_end):
+                        raise ValueError("Provider fixture collection contains invalid, duplicate or out-of-scope identity")
+                    fixture_ids.add(item["id"])
+                    if len(fixture_ids) > 20_000:
+                        raise ValueError("Provider fixture collection exceeded its bounded row budget")
                 self._store_fixture_raw(item, full_detail="statistics" in includes)
                 count += 1
                 if count % commit_every == 0:
                     self.session.commit()
+            if completion is not None:
+                if chunk_evidence.get("complete") is not True:
+                    raise ValueError("Provider fixture collection did not prove pagination completion")
+                collections.append(chunk_evidence)
         self.session.commit()
+        if completion is not None:
+            completion.update(complete=True, completed_at=datetime.now(timezone.utc).isoformat(),
+                              fixture_ids=sorted(fixture_ids), collections=collections)
         log.info("Synced fixtures between %s and %s: %s", start, end, count)
         return count
 
@@ -1735,12 +1766,13 @@ class SyncService:
         return self.reconcile_fixtures(fixture_ids)
 
     def sync_upcoming_window(self, league_ids: Sequence[int], days_forward: int = 14,
-                             days_back: int = 0) -> int:
+                             days_back: int = 0, completion: Optional[Dict] = None) -> int:
         today = datetime.utcnow().date()
         start = today - timedelta(days=max(0, days_back))
         end = today + timedelta(days=days_forward)
         includes = ["participants", "scores", "state"]
-        return self.sync_fixtures_between(start, end, league_ids=league_ids, includes=includes)
+        kwargs = {"completion": completion} if completion is not None else {}
+        return self.sync_fixtures_between(start, end, league_ids=league_ids, includes=includes, **kwargs)
 
     def sync_team_history_for_recent_fixtures(
         self,

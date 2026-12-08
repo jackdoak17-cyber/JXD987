@@ -34,6 +34,13 @@ except ModuleNotFoundError:  # Direct `python scripts/export_to_supabase.py` exe
     from leaderboard_shadow_capture import capture_fixture_id
 
 try:
+    from scripts.fixture_source_generation import (build_generation, load_retrieval_report, record_generation,
+                                                   begin_core_revision, finish_core_revision, lock_source_writes)
+except ModuleNotFoundError:
+    from fixture_source_generation import (build_generation, load_retrieval_report, record_generation,
+                                           begin_core_revision, finish_core_revision, lock_source_writes)
+
+try:
     import psycopg2
 except Exception:  # pragma: no cover - optional runtime dependency on some hosts
     psycopg2 = None
@@ -1012,6 +1019,8 @@ def upsert_fixture_core(target_conn, rows: Sequence[Dict]) -> None:
         return
     try:
         with target_conn.cursor() as cur:
+            revision_contexts = begin_core_revision(cur)
+            expected_writes = []
             # Bound round trips and acquire overlapping batches in ID order.
             for offset in range(0, len(rows), 500):
                 batch = sorted((dict(row) for row in rows[offset:offset + 500]), key=lambda row: row["id"])
@@ -1034,6 +1043,7 @@ def upsert_fixture_core(target_conn, rows: Sequence[Dict]) -> None:
                     postponed = {str(row.get(key) or "").upper() for key in ("status", "status_code")} & {"POST", "POSTP", "POSTPONED"}
                     if postponed or row["id"] in recovering_ids:
                         row["home_score"] = row["away_score"] = None
+                expected_writes.extend(batch)
                 statement = sql.SQL(
                     "insert into public.fixtures as target ({}) values %s "
                     "on conflict (id) do update set {} "
@@ -1073,6 +1083,7 @@ def upsert_fixture_core(target_conn, rows: Sequence[Dict]) -> None:
                           and upper(coalesce(fixture_stats_quality_exclusions.evidence->>'provider_status',''))
                               in ('POST','POSTP','POSTPONED')
                     """, postponed, page_size=500)
+            finish_core_revision(cur, revision_contexts, expected_writes, "fixture_core_export")
         target_conn.commit()
     except Exception:
         target_conn.rollback()
@@ -1101,6 +1112,7 @@ def lock_fixture_recovery(cur, fixture_id: int, snapshot_id: int | None,
     SQLite is only staging. Replacement, quarantine release, projection and
     accepted-snapshot activation must commit together on the serving database.
     """
+    lock_source_writes(cur)
     cur.execute("""select home_team_id, away_team_id, league_id, season_id,
                           status, home_score, away_score
                    from public.fixtures where id = %s for update""", (fixture_id,))
@@ -1199,8 +1211,12 @@ def lock_fixture_recovery(cur, fixture_id: int, snapshot_id: int | None,
         raise ValueError("Recovery requires explicit completed-match scores")
     if reviewed_abandoned and (home_score, away_score) != (4, 0):
         raise ValueError("Adjudicated match score differs from the KNVB final result")
+    revision_contexts = begin_core_revision(cur)
     cur.execute("update public.fixtures set home_score = %s, away_score = %s where id = %s",
                 (home_score, away_score, fixture_id))
+    finish_core_revision(cur, revision_contexts,
+                         [{"id": fixture_id, "home_score": home_score, "away_score": away_score}],
+                         "fixture_quarantine_recovery")
     return True
 
 
@@ -1236,6 +1252,7 @@ def atomic_fixture_detail_publish(
     )
     try:
         with target_conn.cursor() as cur:
+            lock_source_writes(cur)
             if defer_quarantined and snapshot_id is None:
                 cur.execute("select id from public.fixtures where id = %s for update", (fixture_id,))
                 cur.execute("select fixture_id from public.fixture_stats_quality_exclusions where fixture_id = %s for update", (fixture_id,))
@@ -1386,17 +1403,17 @@ def upsert_table(table: str, rows: List[Dict], on_conflict: str, dry_run: bool) 
 def prune_fixtures(keep_ids: Sequence[int], dry_run: bool) -> int:
     if dry_run:
         return 0
-    url = SUPABASE_URL.rstrip("/") + REST_PATH + "/fixtures"
-    params = {"season_id": f"not.in.({','.join(str(x) for x in keep_ids)})"}
-    resp = requests.delete(url, headers={**rest_headers(), "Prefer": "count=exact"}, params=params)
-    if not resp.ok:
-        raise SystemExit(f"Supabase prune failed {resp.status_code}: {resp.text}")
-    try:
-        content_range = resp.headers.get("Content-Range", "")
-        total = content_range.split("/")[-1] if "/" in content_range else content_range
-        return int(total) if total and total != "*" else 0
-    except Exception:
-        return 0
+    if not keep_ids or not SUPABASE_DB_URL or psycopg2 is None:
+        raise ValueError("Fixture pruning requires explicit retained seasons and PostgreSQL")
+    # A membership change cannot produce a status/score successor. It must
+    # still share the writer fence so no certified revision races a deletion.
+    with psycopg2.connect(SUPABASE_DB_URL, connect_timeout=20) as target:
+        with target.cursor() as cur:
+            cur.execute("set local lock_timeout = '5s'")
+            cur.execute("set local statement_timeout = '20s'")
+            lock_source_writes(cur)
+            cur.execute("delete from public.fixtures where season_id <> all(%s)", (list(keep_ids),))
+            return cur.rowcount
 
 
 def main():
@@ -1482,7 +1499,17 @@ def main():
         default=os.environ.get("SUPABASE_EXPORT_REPORT_JSON", ""),
         help="Optional path to write detailed export report (including timeout splits/missed fixture deletes).",
     )
+    parser.add_argument("--source-generation-refresh-report", default="",
+                        help="Complete provider source-only retrieval report to certify independently")
+    parser.add_argument("--source-generation-kind", choices=("primary", "fallback"))
     args = parser.parse_args()
+    source_retrieval = None
+    if args.source_generation_refresh_report or args.source_generation_kind:
+        if (not args.source_generation_refresh_report or not args.source_generation_kind
+                or not args.fixture_core_only or not args.strict or args.dry_run
+                or not args.skip_prune or args.fixture_ids or args.atomic_fixture_detail):
+            raise SystemExit("Source generation requires strict source-only export, complete retrieval report and no pruning")
+        source_retrieval = load_retrieval_report(args.source_generation_refresh_report)
 
     batch_snapshot_ids: Dict[int, int] | None = None
     if args.provider_snapshot_ids_json is not None:
@@ -1509,12 +1536,19 @@ def main():
     ensure_fixture_columns(conn)
 
     league_ids = [int(x) for x in args.leagues.split(",") if x.strip()] if args.leagues else []
+    source_manifest_fixtures = None
+    if source_retrieval is not None:
+        if sorted(league_ids) != source_retrieval["leagues"]:
+            raise SystemExit("Source export leagues differ from the completed provider retrieval")
+        source_manifest_fixtures = fetch_fixtures_by_ids(conn, source_retrieval["fixture_ids"])
     keep_ids = choose_keep_seasons(
         conn,
         league_ids if league_ids else None,
         keep_all=args.keep_all_seasons,
     )
-    if not keep_ids:
+    if source_manifest_fixtures is not None:
+        keep_ids.update(row["season_id"] for row in source_manifest_fixtures if row["season_id"] is not None)
+    if not keep_ids and source_retrieval is None:
         raise SystemExit("No seasons to export")
 
     seasons = fetch_seasons(conn, list(keep_ids))
@@ -1524,7 +1558,7 @@ def main():
         for value in (args.fixture_ids or "").split(",")
         if value.strip()
     ]
-    fixtures = (
+    fixtures = source_manifest_fixtures if source_manifest_fixtures is not None else (
         fetch_fixtures_by_ids(conn, explicit_fixture_ids)
         if explicit_fixture_ids
         else fetch_fixtures(
@@ -1838,6 +1872,21 @@ def main():
         "fixtures_pruned_other_seasons": pruned,
         "delete_stats": delete_stats,
     }
+    if source_retrieval is not None:
+        if psycopg2 is None or not SUPABASE_DB_URL:
+            raise RuntimeError("Source generation requires a direct read-back database connection")
+        # This independent commit remains true if the following delivery
+        # publication fails. No wrapper timestamp can substitute for it.
+        with psycopg2.connect(SUPABASE_DB_URL, connect_timeout=20) as source_conn:
+            source_conn.set_session(isolation_level="READ COMMITTED")
+            with source_conn.cursor() as cur:
+                cur.execute("set local statement_timeout = '20s'")
+                cur.execute("set local lock_timeout = '5s'")
+                lock_source_writes(cur)
+                generation = build_generation(cur, source_retrieval, fixtures, args.source_generation_kind,
+                                              runtime_release=os.environ.get("FIXTURE_SOURCE_RUNTIME_RELEASE", ""))
+                record_generation(cur, generation)
+        summary["fixture_source_generation"] = generation
     if batch_snapshot_ids is not None:
         summary["atomic_published_fixture_ids"] = sorted(int(value) for value in atomic_published)
         summary["atomic_failed_fixtures"] = atomic_failures
