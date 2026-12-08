@@ -10,6 +10,7 @@ require_runtime_manifest_entries_or_exit "$0" \
   "config/league_ids.txt" \
   "config/odds_api_sync_excluded_leagues.json" \
   "scripts/fixture_core_contract.py" \
+  "scripts/fixture_source_generation.py" \
   "scripts/fixture_delivery_dirty_state.py" \
   "scripts/refresh_fixture_delivery.py"
 

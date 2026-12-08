@@ -18,9 +18,10 @@ class FixtureCoreContractTests(unittest.TestCase):
 
         self.assertEqual(contract.identity_window_days, 30)
         self.assertEqual(contract.history_window_days, 2)
+        self.assertEqual(contract.source_window_days_back, 3)
         self.assertEqual(contract.source_buffer_days, 1)
-        self.assertEqual(contract.source_window_days_forward, 31)
-        self.assertEqual(contract.local_read_lookahead_days, 31)
+        self.assertEqual(contract.source_window_days_forward, 44)
+        self.assertEqual(contract.local_read_lookahead_days, 44)
         self.assertEqual(contract.odds_window_days, 14)
         self.assertEqual(contract.fixture_delivery_window_days, 14)
         self.assertEqual(contract.delivery_window_days, 43)

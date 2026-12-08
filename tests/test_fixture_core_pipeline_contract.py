@@ -32,7 +32,7 @@ class FixtureCorePipelineContractTests(unittest.TestCase):
         wrapper = (ROOT / "scripts/vps/run_p3_fixture_core.sh").read_text(encoding="utf-8")
 
         self.assertIn("--days-forward \"${FIXTURE_CORE_SOURCE_DAYS_FORWARD}\"", wrapper)
-        self.assertIn('FIXTURE_CORE_REFRESH_DAYS_BACK="${FIXTURE_CORE_HISTORY_DAYS}"', wrapper)
+        self.assertIn('FIXTURE_CORE_REFRESH_DAYS_BACK="${FIXTURE_CORE_SOURCE_DAYS_BACK}"', wrapper)
         self.assertIn('--start-date "$(TZ=Europe/London date -d "-${FIXTURE_CORE_HISTORY_DAYS} days" +%F)"', wrapper)
         self.assertIn("--fixture-core-only", wrapper)
         self.assertIn("--skip-prune", wrapper)
@@ -42,7 +42,7 @@ class FixtureCorePipelineContractTests(unittest.TestCase):
         self.assertIn('ODDS_SYNC_LOCK_RETRY_DELAY_SECONDS="${FIXTURE_CORE_LOCK_RETRY_DELAY_SECONDS:-15}"', wrapper)
         self.assertIn("--no-refresh-squads-missing", wrapper)
         self.assertIn("--no-refresh-sidelined-window", wrapper)
-        self.assertIn('FIXTURE_CORE_REFRESH_DAYS_BACK="${FIXTURE_CORE_HISTORY_DAYS}"', wrapper)
+        self.assertIn('FIXTURE_CORE_REFRESH_DAYS_BACK="${FIXTURE_CORE_SOURCE_DAYS_BACK}"', wrapper)
 
     def test_p3_keeps_odds_window_separate_from_fixture_core_job(self) -> None:
         p3 = (ROOT / "scripts/vps/run_p3.sh").read_text(encoding="utf-8")

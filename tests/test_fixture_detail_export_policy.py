@@ -247,6 +247,8 @@ def test_atomic_publication_calls_v2_with_player_dimensions_and_snapshot() -> No
             captured["params"] = params
 
         def fetchone(self):
+            if "current_setting('lock_timeout')" in captured["statement"]:
+                return ("0", 0)
             if "home_team_id" in captured["statement"]:
                 return (101, 202)
             if "fixture_stats_quality_exclusions" in captured["statement"]:

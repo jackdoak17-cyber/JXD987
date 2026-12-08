@@ -14,6 +14,7 @@ contract_value() {
 require_runtime_manifest_entries_or_exit "$0" \
   "config/fixture_core_contract.json" \
   "scripts/fixture_core_contract.py" \
+  "scripts/fixture_source_generation.py" \
   "config/league_ids.txt" \
   "config/odds_api_sync_excluded_leagues.json" \
   "jxd/__init__.py" \

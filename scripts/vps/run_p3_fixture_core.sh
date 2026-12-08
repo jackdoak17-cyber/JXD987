@@ -15,6 +15,7 @@ require_runtime_manifest_entries_or_exit "$0" \
   "jxd/sportmonks_client.py" \
   "jxd/sync.py" \
   "scripts/fixture_core_contract.py" \
+  "scripts/fixture_source_generation.py" \
   "scripts/sync_odds.py" \
   "scripts/export_to_supabase.py" \
   "scripts/refresh_fixture_delivery.py"
@@ -40,6 +41,7 @@ contract_value() {
 export FIXTURE_CORE_IDENTITY_DAYS="$(contract_value identity_window_days)"
 export FIXTURE_CORE_HISTORY_DAYS="$(contract_value history_window_days)"
 export FIXTURE_CORE_SOURCE_DAYS_FORWARD="$(contract_value source_window_days_forward)"
+export FIXTURE_CORE_SOURCE_DAYS_BACK="$(contract_value source_window_days_back)"
 export FIXTURE_CORE_DELIVERY_DAYS_FORWARD="$(contract_value delivery_window_days)"
 export FIXTURE_CORE_JOB_ID="$(contract_value job_id)"
 export FIXTURE_CORE_JOB_MAX_AGE_MINUTES="$(contract_value max_job_age_minutes)"
@@ -55,7 +57,8 @@ export ODDS_SYNC_LOCK_RETRY_DELAY_SECONDS="${FIXTURE_CORE_LOCK_RETRY_DELAY_SECON
 # the historical side of this identity refresh bounded by the shared contract
 # as well; the future identity contract is still controlled by the source
 # window.
-export FIXTURE_CORE_REFRESH_DAYS_BACK="${FIXTURE_CORE_HISTORY_DAYS}"
+export FIXTURE_CORE_REFRESH_DAYS_BACK="${FIXTURE_CORE_SOURCE_DAYS_BACK}"
+export FIXTURE_SOURCE_RUNTIME_RELEASE="$(runtime_release_id)"
 export FIXTURE_DELIVERY_TIMEOUT_SECONDS="${FIXTURE_DELIVERY_TIMEOUT_SECONDS:-1800}"
 export PIPELINE_EVIDENCE_FILE="${PIPELINE_EVIDENCE_FILE:-/tmp/fixture_core_export_report.json}"
 
@@ -98,6 +101,7 @@ python scripts/sync_odds.py \
   --no-refresh-squads-missing \
   --no-refresh-sidelined-window \
   --refresh-only \
+  --require-complete-fixture-source \
   --report-out "/tmp/fixture_core_refresh_report.json"
 
 # Strictly export the complete fixture identity source for the contract
@@ -112,13 +116,14 @@ python scripts/export_to_supabase.py \
   --skip-odds-snapshots \
   --skip-odds-outcomes \
   --skip-prune \
+  --source-generation-refresh-report "/tmp/fixture_core_refresh_report.json" \
+  --source-generation-kind primary \
   --report-json "${PIPELINE_EVIDENCE_FILE}"
 
 # The current fixture-core invocation has refreshed and exported the source
 # successfully. This evidence is consumed by the publisher before it may
 # publish or renew a fixture-delivery release.
-export FIXTURE_DELIVERY_SOURCE_REFRESHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-export FIXTURE_DELIVERY_SOURCE_JOB_ID="${FIXTURE_CORE_JOB_ID}"
+unset FIXTURE_DELIVERY_SOURCE_REFRESHED_AT
 export FIXTURE_DELIVERY_SOURCE_MAX_AGE_MINUTES="${FIXTURE_CORE_JOB_MAX_AGE_MINUTES}"
 
 # Publish with the existing release-aware, schema-preflighted delivery path.

@@ -1,7 +1,8 @@
 """Offline lifecycle replays using real discovery, staging and atomic publication.
 
-The PostgreSQL cluster is disposable, Unix-socket-only, and created by this
-suite. No supplied database URL or project credentials are used.
+The PostgreSQL cluster is disposable and created by this suite. Default to a
+Unix socket; isolated executors can opt into loopback TCP. No supplied database
+URL or project credentials are used.
 """
 from __future__ import annotations
 
@@ -51,7 +52,7 @@ def connect_owned_postgres(url: str, data: Path):
                 cur.execute("select current_setting('data_directory'), inet_server_addr()")
                 data_dir, server_addr = cur.fetchone()
             assert Path(data_dir).resolve() == data.resolve()
-            assert server_addr is None
+            assert server_addr is None or (os.environ.get("JXD_TEST_POSTGRES_TCP") == "1" and server_addr == "127.0.0.1")
         except BaseException:
             conn.close()
             raise
@@ -104,10 +105,18 @@ def postgres(tmp_path_factory):
     sockets = Path(socket_dir.name)
     subprocess.run([initdb, "-D", str(data), "-A", "trust", "--no-locale"],
                    check=True, capture_output=True)
+    if os.environ.get("JXD_TEST_POSTGRES_TCP") == "1":
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        options = f"-F -h 127.0.0.1 -p {port} -k ''"
+        url = f"host=127.0.0.1 port={port} dbname=postgres user={getpass.getuser()} connect_timeout=5"
+    else:
+        options = f"-F -h '' -k {sockets}"
+        url = f"host={sockets} dbname=postgres user={getpass.getuser()} connect_timeout=5"
     subprocess.run([pg_ctl, "-D", str(data), "-l", str(root / "postgres.log"),
-                    "-o", f"-F -h '' -k {sockets}", "-w", "start"],
+                    "-o", options, "-w", "start"],
                    check=True, capture_output=True)
-    url = f"host={sockets} dbname=postgres user={getpass.getuser()} connect_timeout=5"
     try:
         with pytest.MonkeyPatch.context() as pg_env:
             # Keep every libpq connection in this module on the local socket.
@@ -153,8 +162,31 @@ def replay(postgres, tmp_path):
     url, data = postgres
     conn = connect_owned_postgres(url, data)
     with conn.cursor() as cur:
-        cur.execute("drop schema public cascade; create schema public")
+        cur.execute("drop schema public cascade; create schema public; drop schema if exists operations cascade; create schema operations")
         cur.execute("""
+          create table operations.pipeline_job_runs(id uuid primary key default gen_random_uuid(),
+            created_at timestamptz default now(), job_id text, job_name text, status text,
+            started_at timestamptz, finished_at timestamptz, duration_ms integer, release_id text,
+            evidence_summary text, evidence jsonb not null default '{}'::jsonb);
+          -- Existing cross-repository dependency from statswebsite-web:
+          -- 20261204101607_leaderboard_stat_window_freshness.sql. Retain the
+          -- actual provider-period function used by the ordinary queue query.
+          create schema if not exists leaderboard_shadow_v1;
+          create or replace function leaderboard_shadow_v1.fixture_verified_finished_at_v1(
+            p_payload jsonb,p_status text,p_start timestamptz,p_accepted timestamptz
+          ) returns timestamptz language sql stable set search_path='' as $$
+            select max(to_timestamp((period.value->>'ended')::double precision))
+            from jsonb_array_elements(case when jsonb_typeof(p_payload->'periods')='array'
+              then p_payload->'periods' else '[]'::jsonb end) period(value)
+            where (period.value->>'ended') ~ '^[0-9]{10}$'
+              and (period.value->>'type_id') ~ '^[0-9]+$'
+              and case
+                when upper(p_status) in ('FT_PEN','FT-PEN','FTP','AFTER_PENALTIES') then (period.value->>'type_id')::integer=5
+                when upper(p_status)='AET' then (period.value->>'type_id')::integer in (3,4,39)
+                else (period.value->>'type_id')::integer=2 end
+              and to_timestamp((period.value->>'ended')::double precision)>=p_start
+              and to_timestamp((period.value->>'ended')::double precision)<=p_accepted;
+          $$;
           do $$ begin
             if not exists(select from pg_roles where rolname='service_role') then create role service_role; end if;
             if not exists(select from pg_roles where rolname='anon') then create role anon; end if;
@@ -163,7 +195,7 @@ def replay(postgres, tmp_path):
           create table teams(id bigint primary key);
           create table fixtures(id bigint primary key, home_team_id bigint, away_team_id bigint,
             league_id bigint, season_id bigint, starting_at timestamptz, status text, status_code text,
-            home_score int, away_score int);
+            home_score int, away_score int, home_ht_score int, away_ht_score int);
           create table players(id bigint primary key, name text, display_name text, short_name text,
             common_name text, team_id bigint, team_updated_at timestamptz, image_path text);
           create table fixture_players(fixture_id bigint, player_id bigint, team_id bigint, is_starter bool,

@@ -39,8 +39,10 @@ from jxd import SportMonksClient, SyncService
 from jxd.models import FixturePlayer, FixturePlayerStatistic, FixtureStatistic
 try:
     from scripts.leaderboard_shadow_capture import capture_fixture_id
+    from scripts.fixture_source_generation import begin_core_revision, finish_core_revision
 except ModuleNotFoundError:  # Direct script execution with repository PYTHONPATH.
     from leaderboard_shadow_capture import capture_fixture_id
+    from fixture_source_generation import begin_core_revision, finish_core_revision
 
 
 LOG = logging.getLogger("postmatch_fixture_detail_delivery")
@@ -1499,6 +1501,8 @@ def mark_provider_unavailable(
     target = target_conn or psycopg2.connect(target_url, connect_timeout=20)
     try:
         with target.cursor() as cur:
+            postponed = bool(assessment and assessment.fixture_status in {"POST", "POSTP", "POSTPONED"})
+            revision_contexts = begin_core_revision(cur) if postponed else []
             # Use the same parent lock as atomic publication, including when
             # no exclusion row exists yet (row locking an absent row is unsafe).
             cur.execute("select id from public.fixtures where id = %s for update", (fixture_id,))
@@ -1555,6 +1559,10 @@ def mark_provider_unavailable(
             if assessment and assessment.fixture_status in {"POST", "POSTP", "POSTPONED"}:
                 cur.execute("update public.fixtures set status = %s, status_code = %s, home_score = null, away_score = null where id = %s",
                             (assessment.fixture_status, assessment.fixture_status, fixture_id))
+                finish_core_revision(cur, revision_contexts,
+                    [{"id": fixture_id, "status": assessment.fixture_status,
+                      "status_code": assessment.fixture_status, "home_score": None, "away_score": None}],
+                    "fixture_provider_postponement")
             capture_fixture_id(cur, fixture_id)
         target.commit()
     except Exception:

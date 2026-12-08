@@ -3666,8 +3666,15 @@ def main() -> None:
         action="store_true",
         help="Run SportMonks refresh steps only and skip odds fetch/write.",
     )
+    parser.add_argument("--require-complete-fixture-source", action="store_true",
+                        help="Require complete provider pagination and emit a bounded fixture ID manifest")
     parser.set_defaults(refresh_squads_missing=True, refresh_sidelined_window=True)
     args = parser.parse_args()
+    if args.require_complete_fixture_source and (
+        not args.refresh_only or not args.refresh_upcoming or args.priority
+        or not args.report_out or not os.environ.get("SPORTMONKS_API_TOKEN")
+    ):
+        raise SystemExit("Complete fixture source requires source-only upcoming refresh, report output and provider credentials")
     if args.stage_out and args.apply_stage:
         raise SystemExit("--stage-out and --apply-stage are mutually exclusive")
     if args.apply_stage:
@@ -3736,6 +3743,7 @@ def main() -> None:
         Base.metadata.create_all(engine)
 
     svc: Optional[SyncService] = None
+    fixture_source_retrieval = {} if args.require_complete_fixture_source else None
     if refresh_history or refresh_upcoming or refresh_squads or refresh_squads_missing or refresh_sidelined_window:
         if not os.environ.get("SPORTMONKS_API_TOKEN"):
             if refresh_history:
@@ -3759,8 +3767,9 @@ def main() -> None:
                 log.info("Refreshing upcoming fixtures for odds window (%s days)", args.days_forward)
                 # The fixture-core refresh job owns a bounded history window;
                 # matches finishing after midnight must also be rediscovered.
+                kwargs = {"completion": fixture_source_retrieval} if fixture_source_retrieval is not None else {}
                 svc.sync_upcoming_window(league_ids, days_forward=args.days_forward,
-                                         days_back=args.days_back if args.refresh_only else 0)
+                                         days_back=args.days_back if args.refresh_only else 0, **kwargs)
 
     fixtures = load_fixtures(
         session,
@@ -3797,6 +3806,8 @@ def main() -> None:
                 "moneyline_coverage": [],
                 "errors": [],
             }
+            if fixture_source_retrieval is not None:
+                report["fixture_source_retrieval"] = fixture_source_retrieval
             Path(args.report_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
         if args.priority in {"p1", "p2", "p3"} and os.getenv("ODDS_PROVIDER_METRICS_DIR") and not args.refresh_only:
             run_id = f"{args.priority}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
@@ -3866,6 +3877,8 @@ def main() -> None:
                 "moneyline_coverage": [],
                 "errors": [],
             }
+            if fixture_source_retrieval is not None:
+                report["fixture_source_retrieval"] = fixture_source_retrieval
             Path(args.report_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
         return
 

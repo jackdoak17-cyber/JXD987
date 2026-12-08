@@ -109,6 +109,11 @@ def reconcile(conn, *, commit: bool = True) -> dict[str, Any]:
              where p.publication_key = 'fixtures'
                and r.status = 'published'
                and (r.id = p.release_id or r.pin_expires_at > now())
+               and (
+                 r.metadata->'delivery_components' is null
+                 or (r.metadata->'delivery_components'->>'version' = '1'
+                     and r.metadata->'delivery_components'->'odds'->>'state' = 'ready')
+               )
             """
         )
         result["release_count"] = scalar(cur, "select count(*) from readable_fixture_releases")
@@ -219,7 +224,10 @@ def reconcile(conn, *, commit: bool = True) -> dict[str, Any]:
         cur.execute(
             """
             update public.fixture_delivery_releases r
-               set odds_rows = totals.odds_rows
+               set odds_rows = totals.odds_rows,
+                   metadata = case when r.metadata->'delivery_components'->>'version' = '1'
+                     then jsonb_set(r.metadata, '{delivery_components,odds,rows}', to_jsonb(totals.odds_rows))
+                     else r.metadata end
               from (
                 select m.release_id, count(o.*)::integer as odds_rows
                   from (select distinct release_id from mismatched_release_fixtures) m
