@@ -58,7 +58,15 @@ MONEYLINE_MARKETS = {
 }
 MIN_FORM_SAMPLE = 5
 SEMANTIC_FINGERPRINT_VERSION = 1
-PROJECTION_ALGORITHM_VERSION = "fixture-delivery-v3-canonical-ranks-at-read-time"
+PROJECTION_ALGORITHM_VERSION = "fixture-delivery-v4-schedule-identity-quality"
+SCHEDULE_QUALITY_VERSION = 1
+SCHEDULE_QUALITY_POLICY_VERSION = "schedule-identity-v1"
+# A single unresolved fixture is allowed in a small scope. Larger losses must
+# satisfy both bounds; these limits never excuse an unexplained disappearance.
+MAX_SCHEDULE_QUARANTINED_ROWS = 5
+MAX_SCHEDULE_QUARANTINED_FRACTION = 0.01
+MAX_UNRESOLVED_PLACEHOLDERS_PER_SCOPE = 32
+MAX_UNRESOLVED_PLACEHOLDERS_TOTAL = 96
 METRIC_WINDOWS = tuple(range(5, 16))
 METRIC_MODES = ("overall", "venue")
 METRIC_SEASON_SCOPES = ("all", "current")
@@ -140,6 +148,7 @@ def semantic_projection_fingerprint(
     leagues: list[int],
     *,
     algorithm_version: str = PROJECTION_ALGORITHM_VERSION,
+    schedule_quality: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Hash every stable input that can affect schedule or fixture metrics."""
     payload = {
@@ -168,6 +177,8 @@ def semantic_projection_fingerprint(
             for row in completed
         ],
     }
+    if schedule_quality is not None:
+        payload["schedule_quality"] = schedule_quality
     canonical = json.dumps(
         canonical_semantic_value(payload),
         sort_keys=True,
@@ -229,6 +240,193 @@ def validate_source_fixture_identity(rows: Iterable[dict[str, Any]]) -> None:
             "fixture delivery source contains duplicate fixture ids: "
             + ", ".join(str(value) for value in sorted(duplicates)[:20])
         )
+
+
+def classify_schedule(
+    rows: list[dict[str, Any]],
+    start: date,
+    end: date,
+    *,
+    now: datetime | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
+    """Account for every scoped row before any delivery projection is written.
+
+    Only unresolved, unscored NS identities may be quarantined. They remain
+    local after their scheduled kickoff until the provider resolves them; a
+    bad live/completed identity or conflicting duplicate is a hard failure.
+    This is classification of the persisted source, not proof of provider
+    pagination/completeness; consumers must not infer empty unlisted scopes.
+    """
+    observed_at = now or datetime.now(UTC)
+    validate_source_fixture_identity(rows)
+    scopes: dict[tuple[int, str], dict[str, Any]] = {}
+    eligible: list[dict[str, Any]] = []
+    quarantined: list[dict[str, Any]] = []
+    suppressed: list[dict[str, Any]] = []
+
+    def scope_for(row: dict[str, Any]) -> dict[str, Any]:
+        league_id = row.get("league_id")
+        started = row.get("starting_at")
+        if (
+            isinstance(league_id, bool) or not isinstance(league_id, int) or league_id <= 0
+            or not isinstance(started, datetime) or started.tzinfo is None
+            or not start.isoformat() <= iso_date(started) < end.isoformat()
+        ):
+            raise RuntimeError(f"fixture schedule has invalid scope: fixture_id={row.get('id')}")
+        key = (league_id, iso_date(started))
+        return scopes.setdefault(key, {
+            "league_id": key[0], "fixture_date": key[1], "source_rows": 0,
+            "accepted_rows": 0, "suppressed_rows": 0, "quarantined_rows": 0,
+        })
+
+    for row in sorted(rows, key=lambda value: int(value["id"])):
+        fixture_id = row.get("id")
+        if isinstance(fixture_id, bool) or not isinstance(fixture_id, int) or fixture_id <= 0:
+            raise RuntimeError("fixture schedule has an invalid fixture id")
+        scope = scope_for(row)
+        scope["source_rows"] += 1
+        if row["league_id"] in EXCLUDED_CUPS or is_hidden(row):
+            scope["suppressed_rows"] += 1
+            suppressed.append({
+                "fixture_id": fixture_id, "league_id": row["league_id"],
+                "fixture_date": iso_date(row["starting_at"]),
+                "reason": "excluded_cup" if row["league_id"] in EXCLUDED_CUPS else "hidden_status",
+            })
+            continue
+        if not row.get("league_name") or not isinstance(row.get("season_id"), int):
+            raise RuntimeError(f"fixture schedule has missing league/season metadata: fixture_id={fixture_id}")
+
+        reasons: list[str] = []
+        teams = (row.get("home_team_id"), row.get("away_team_id"))
+        if any(isinstance(team, bool) or not isinstance(team, int) or team <= 0 for team in teams):
+            reasons.append("missing_participants")
+        elif teams[0] == teams[1]:
+            reasons.append("identical_participants")
+        if not row.get("home_team_name") or not row.get("away_team_name"):
+            reasons.append("missing_participant_metadata")
+        if reasons:
+            not_started_unresolved = (
+                normalize_status(row.get("status")) == "NS"
+                and normalize_status(row.get("status_code")) == "NS"
+                and all(row.get(field) is None for field in (
+                    "home_score", "away_score", "home_ht_score", "away_ht_score",
+                ))
+            )
+            if not not_started_unresolved:
+                raise RuntimeError(
+                    f"unsafe fixture identity outside unscored NS quarantine: fixture_id={fixture_id} reasons={reasons}"
+                )
+            scope["quarantined_rows"] += 1
+            quarantined.append({
+                "fixture_id": fixture_id, "league_id": row["league_id"],
+                "fixture_date": iso_date(row["starting_at"]), "reason": reasons[0],
+                "reasons": reasons, "home_team_id": teams[0], "away_team_id": teams[1],
+                "kickoff_passed": row["starting_at"] <= observed_at,
+                "expected_unresolved": (
+                    reasons == ["identical_participants"]
+                    and str(row.get("home_team_name") or "").strip().upper() in {"TBC", "TBD"}
+                    and str(row.get("away_team_name") or "").strip().upper() in {"TBC", "TBD"}
+                ),
+            })
+            continue
+        eligible.append(row)
+
+    accepted, duplicates = reconcile_duplicate_fixtures(eligible, scope="schedule")
+    for item in duplicates:
+        row = next(row for row in eligible if int(row["id"]) == item["suppressed_fixture_id"])
+        scope_for(row)["suppressed_rows"] += 1
+        suppressed.append({
+            "fixture_id": item["suppressed_fixture_id"], "league_id": row["league_id"],
+            "fixture_date": iso_date(row["starting_at"]), "reason": "duplicate",
+            "kept_fixture_id": item["kept_fixture_id"],
+        })
+    for row in accepted:
+        scope_for(row)["accepted_rows"] += 1
+    rejection_limit = min(
+        MAX_SCHEDULE_QUARANTINED_ROWS,
+        max(1, int(len(rows) * MAX_SCHEDULE_QUARANTINED_FRACTION)),
+    )
+    # A future playoff/date scope can contain only explicit unresolved
+    # placeholders. Do not let its local 100% quarantine suppress healthy
+    # leagues. Identity equality plus unresolved metadata is required; names
+    # alone never make a valid fixture ineligible or grant this allowance.
+    expected_groups: dict[tuple[int, str], int] = defaultdict(int)
+    for item in quarantined:
+        if item["expected_unresolved"]:
+            expected_groups[(item["league_id"], item["fixture_date"])] += 1
+    unexpected_count = sum(not item["expected_unresolved"] for item in quarantined)
+    expected_count = sum(expected_groups.values())
+    manifest = {
+        "version": SCHEDULE_QUALITY_VERSION,
+        "policy_version": SCHEDULE_QUALITY_POLICY_VERSION,
+        "state": "degraded" if quarantined else "complete",
+        "requested_start": start.isoformat(), "requested_end": end.isoformat(),
+        "source_rows": len(rows), "accepted_rows": len(accepted),
+        "suppressed_rows": len(suppressed), "quarantined_rows": len(quarantined),
+        "quarantine_limit": rejection_limit,
+        "quarantine_limits": {
+            "unexpected_rows": rejection_limit,
+            "unresolved_rows_per_scope": MAX_UNRESOLVED_PLACEHOLDERS_PER_SCOPE,
+            "unresolved_rows_total": MAX_UNRESOLVED_PLACEHOLDERS_TOTAL,
+        },
+        "quarantined": quarantined, "suppressed": suppressed,
+        "scopes": [scopes[key] for key in sorted(scopes)],
+        "input_sha256": hashlib.sha256(json.dumps(
+            canonical_semantic_value([
+                {field: row.get(field) for field in SCHEDULE_SEMANTIC_FIELDS}
+                for row in sorted(rows, key=lambda value: int(value["id"]))
+            ]), sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest(),
+    }
+    if len(accepted) + len(quarantined) + len(suppressed) != len(rows):
+        raise RuntimeError("fixture schedule classification did not account for every source row")
+    if (
+        unexpected_count > rejection_limit
+        or expected_count > MAX_UNRESOLVED_PLACEHOLDERS_TOTAL
+        or any(count > MAX_UNRESOLVED_PLACEHOLDERS_PER_SCOPE for count in expected_groups.values())
+    ):
+        error = RuntimeError(
+            f"fixture schedule quarantine limit exceeded: unexpected={unexpected_count} "
+            f"unexpected_limit={rejection_limit} unresolved={expected_count} scopes={dict(expected_groups)}"
+        )
+        error.schedule_quality = manifest
+        raise error
+    return accepted, manifest, duplicates
+
+
+def validate_schedule_continuity(
+    cur, raw_rows: list[dict[str, Any]], quality: dict[str, Any],
+    start: date, end: date, leagues: list[int],
+) -> None:
+    """Refuse unexplained loss from the previous publication's overlapping scope."""
+    cur.execute(
+        """
+        select s.fixture_id
+          from public.fixture_delivery_current_publication p
+          join public.fixture_delivery_schedule s on s.release_id = p.release_id
+         where p.publication_key = 'fixtures' and s.fixture_date >= %s
+           and s.fixture_date < %s and s.league_id = any(%s)
+        """, (start, end, leagues),
+    )
+    previous_ids = {int(row[0]) for row in cur.fetchall()}
+    missing = previous_ids - {int(row["id"]) for row in raw_rows}
+    if not missing:
+        return
+    cur.execute(
+        "select id, starting_at, status, status_code, league_id from public.fixtures where id = any(%s)",
+        (sorted(missing),),
+    )
+    explained: set[int] = set()
+    for fixture_id, started, status, status_code, league_id in cur.fetchall():
+        if (
+            is_hidden({"status": status, "status_code": status_code})
+            or (isinstance(started, datetime) and not start.isoformat() <= iso_date(started) < end.isoformat())
+            or league_id in EXCLUDED_CUPS
+        ):
+            explained.add(int(fixture_id))
+    unexplained = missing - explained
+    if unexplained:
+        raise RuntimeError(f"fixture schedule lost previously published identities: {sorted(unexplained)[:20]}")
 
 
 def normalize_status(value: Any) -> str:
@@ -365,6 +563,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--leagues", default=None, help="Comma-separated supported league IDs")
     parser.add_argument("--report-out", default=None)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--assess-only", action="store_true",
+        help="Read a consistent source snapshot, classify the schedule and check continuity without locks, writes or publication.",
+    )
     parser.add_argument(
         "--skip-if-publication-active",
         action="store_true",
@@ -512,14 +714,14 @@ def validate_delivery_schema(cur) -> None:
         raise RuntimeError("fixture delivery schema mismatch: " + "; ".join(mismatches))
 
 
-def create_release(cur, start: date, end: date) -> str:
+def create_release(cur, start: date, end: date, metadata: dict[str, Any] | None = None) -> str:
     release_id = str(uuid4())
     cur.execute(
         """
-        insert into public.fixture_delivery_releases (id, requested_start, requested_end)
-        values (%s, %s, %s)
+        insert into public.fixture_delivery_releases (id, requested_start, requested_end, metadata)
+        values (%s, %s, %s, %s)
         """,
-        (release_id, start, end),
+        (release_id, start, end, Json(metadata or {})),
     )
     return release_id
 
@@ -755,6 +957,12 @@ def record_verified_noop(
             "odds_managed_by": "root-1a-targeted-reconciliation" if component == "odds" else None,
             "semantic_projection_fingerprint": fingerprint,
         }
+        if component == "schedule" and report.get("schedule_quality") is not None:
+            quality = report["schedule_quality"]
+            stats.update({
+                "rows_rejected": quality["quarantined_rows"] + quality["suppressed_rows"],
+                "schedule_quality": quality,
+            })
         finish_run(cur, run_id, "succeeded", stats)
         report["components"][component] = stats
 
@@ -773,6 +981,7 @@ def record_verified_noop(
                 "semantic_projection_fingerprint": fingerprint,
                 "last_semantic_noop_verified_at": datetime.now(UTC).isoformat(),
                 "last_source_freshness_evidence": source_freshness,
+                **({"schedule_quality": report["schedule_quality"]} if report.get("schedule_quality") is not None else {}),
             }),
             release_id,
         ),
@@ -926,6 +1135,7 @@ def publish_release(
     semantic_fingerprint: dict[str, Any] | None = None,
     pin_expires_at: datetime | None = None,
     source_freshness: dict[str, Any] | None = None,
+    schedule_quality: dict[str, Any] | None = None,
 ) -> None:
     """Switch the sole customer-visible pointer inside the caller's transaction."""
     publication_metadata: dict[str, Any] = {}
@@ -933,6 +1143,8 @@ def publish_release(
         publication_metadata["semantic_projection_fingerprint"] = semantic_fingerprint
     if source_freshness is not None:
         publication_metadata["last_source_freshness_evidence"] = source_freshness
+    if schedule_quality is not None:
+        publication_metadata["schedule_quality"] = schedule_quality
     cur.execute(
         """
         update public.fixture_delivery_releases
@@ -993,6 +1205,7 @@ def finalize_release(
         semantic_fingerprint,
         pin_expires_at,
         source_freshness,
+        report.get("schedule_quality"),
     )
     report["release_id"] = release_id
     report["published"] = True
@@ -1017,18 +1230,32 @@ def finalize_release(
         )
 
 
-def fail_release(release_id: str, error_message: str) -> None:
+def fail_release(release_id: str | None, error_message: str, report: dict[str, Any] | None = None) -> None:
     """Persist failure state after the build transaction has rolled back."""
     conn = connection()
     try:
         with conn.cursor() as cur:
+            failure_metadata = {
+                "failure_stage": (report or {}).get("stage", "unknown"),
+                **({"schedule_quality": report["schedule_quality"]} if report and report.get("schedule_quality") else {}),
+                **({"last_source_freshness_evidence": report["source_freshness"]} if report and report.get("source_freshness") else {}),
+            }
+            if release_id is None:
+                if not report:
+                    return
+                release_id = create_release(
+                    cur, date.fromisoformat(report["start_date"]),
+                    date.fromisoformat(report["end_date"]), failure_metadata,
+                )
+                report["release_id"] = release_id
             cur.execute(
                 """
                 update public.fixture_delivery_releases
-                   set status = 'failed', failed_at = now(), error_message = %s
+                   set status = 'failed', failed_at = now(), error_message = %s,
+                       metadata = coalesce(metadata, '{}'::jsonb) || %s::jsonb
                  where id = %s and status = 'building'
                 """,
-                (error_message[:4000], release_id),
+                (error_message[:4000], Json(failure_metadata), release_id),
             )
         conn.commit()
     finally:
@@ -1158,9 +1385,9 @@ def source_fixtures(cur, start: date, end: date, leagues: list[int]) -> list[dic
                at.image_path as away_team_image_path,
                f.updated_at as source_updated_at
           from public.fixtures f
-          join public.leagues l on l.id = f.league_id
-          join public.teams ht on ht.id = f.home_team_id
-          join public.teams at on at.id = f.away_team_id
+          left join public.leagues l on l.id = f.league_id
+          left join public.teams ht on ht.id = f.home_team_id
+          left join public.teams at on at.id = f.away_team_id
          where f.starting_at >= (%s::date at time zone 'Europe/London')
            and f.starting_at < (%s::date at time zone 'Europe/London')
            and f.league_id = any(%s)
@@ -1607,28 +1834,30 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "leagues": leagues,
         "excluded_cups": sorted(EXCLUDED_CUPS),
         "components": {},
+        "stage": "preflight",
     }
     if args.dry_run:
         LOG.info("dry-run: non-cup leagues=%s range=%s..%s", leagues, start, end)
         return report
 
+    assess_only = bool(getattr(args, "assess_only", False))
     conn = connection()
-    conn.set_session(isolation_level="REPEATABLE READ", readonly=False, autocommit=False)
+    conn.set_session(isolation_level="REPEATABLE READ", readonly=assess_only, autocommit=False)
     release_id: str | None = None
     try:
-        with conn.cursor() as cur:
-            if args.skip_if_publication_active:
-                if not try_lock_refresh_publication(cur):
-                    return guarded_skip_report(report, "publication_active")
-            else:
-                lock_refresh_publication_session(cur)
-        # A blocking lock query can begin with a pre-lock repeatable-read
-        # snapshot. Start a new transaction after ownership so the decision
-        # sees the preceding publisher's committed renewal or release.
-        conn.commit()
+        if not assess_only:
+            with conn.cursor() as cur:
+                if args.skip_if_publication_active:
+                    if not try_lock_refresh_publication(cur):
+                        return guarded_skip_report(report, "publication_active")
+                else:
+                    lock_refresh_publication_session(cur)
+            # Start a new snapshot after ownership, including after lock waits.
+            conn.commit()
 
         with conn.cursor() as cur:
             validate_delivery_schema(cur)
+            report["stage"] = "source_freshness"
             source_freshness = verify_fixture_source_freshness(
                 cur,
                 int(
@@ -1651,27 +1880,28 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 current_publication,
                 source_freshness,
                 pin_expires_at,
-                guarded=bool(args.skip_if_publication_active),
+                guarded=bool(args.skip_if_publication_active) and not assess_only,
                 min_interval_seconds=max(int(args.min_publish_interval_seconds or 0), 0),
             )
-            if skip_reason:
+            if skip_reason and not assess_only:
                 return guarded_skip_report(
                     report,
                     skip_reason,
                     current_release_id=current_publication["release_id"],
                     current_pin_expires_at=current_publication["pin_expires_at"].isoformat(),
                 )
+            report["stage"] = "schedule_validation"
             raw_source = source_fixtures(cur, start, end, leagues)
-            validate_source_fixture_identity(raw_source)
-            source, schedule_suppressions = reconcile_duplicate_fixtures(
-                raw_source,
-                scope="schedule",
-            )
-            valid_schedule = [
-                row
-                for row in source
-                if row["league_id"] not in EXCLUDED_CUPS and not is_hidden(row)
-            ]
+            valid_schedule, schedule_quality, schedule_suppressions = classify_schedule(raw_source, start, end)
+            report["schedule_quality"] = schedule_quality
+            validate_schedule_continuity(cur, raw_source, schedule_quality, start, end, leagues)
+            if assess_only:
+                report.update({
+                    "assessed_only": True, "published": False, "stage": "assessment_complete",
+                    "accepted_fixture_ids": [int(row["id"]) for row in valid_schedule],
+                })
+                return report
+            report["stage"] = "history_validation"
             raw_completed = all_completed_fixtures(cur, leagues)
             completed, completed_suppressions = reconcile_duplicate_fixtures(
                 raw_completed,
@@ -1687,6 +1917,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 start,
                 end,
                 leagues,
+                schedule_quality=schedule_quality,
             )
             report["semantic_projection_fingerprint"] = semantic_fingerprint
             current_release_id, stored_fingerprint = current_publication_semantic_state(cur)
@@ -1719,13 +1950,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
             # A missing, incompatible, or changed fingerprint preserves the
             # complete atomic publication path.
-            release_id = create_release(cur, start, end)
+            release_id = create_release(cur, start, end, {
+                "schedule_quality": schedule_quality,
+                "last_source_freshness_evidence": source_freshness,
+            })
+            report["release_id"] = release_id
         # Keep the build marker durable so a failed build can be marked failed
         # after its data transaction is rolled back. The source rows above stay
         # in memory and came from one repeatable-read snapshot.
         conn.commit()
 
         with conn.cursor() as cur:
+            report["stage"] = "schedule_write"
             schedule_run = start_run(cur, "schedule", start, end, release_id)
             rejected_cups = sum(row["league_id"] in EXCLUDED_CUPS for row in raw_source)
             schedule_written = upsert_schedule(cur, valid_schedule, start, end, release_id)
@@ -1734,14 +1970,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "rows_read": len(raw_source), "rows_written": schedule_written,
                 "rows_rejected": len(raw_source) - len(valid_schedule), "rejected_cup_rows": rejected_cups,
                 "duplicate_rows_suppressed": len(schedule_suppressions),
-                "source_watermark": max((row["starting_at"] for row in source), default=None),
+                "source_watermark": max((row["starting_at"] for row in raw_source), default=None),
+                "schedule_quality": schedule_quality,
             })
             report["components"]["schedule"] = {
                 "rows_read": len(raw_source),
                 "rows_written": schedule_written,
                 "rejected_cup_rows": rejected_cups,
                 "duplicate_rows_suppressed": len(schedule_suppressions),
+                "rows_rejected": schedule_quality["quarantined_rows"] + schedule_quality["suppressed_rows"],
+                "schedule_quality": schedule_quality,
             }
+            report["stage"] = "metrics_write"
             metrics_run = start_run(cur, "metrics", start, end, release_id)
             metrics_written, metrics_coverage = write_metrics(cur, valid_schedule, completed, release_id)
             finish_run(cur, metrics_run, "succeeded", {
@@ -1758,17 +1998,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "duplicate_rows_suppressed": len(completed_suppressions),
             }
 
+            report["stage"] = "odds_write"
             odds_run = start_run(cur, "odds", start, end, release_id)
             odds_source = source_odds(cur, [int(row["id"]) for row in valid_schedule], release_id)
             odds_written = write_odds(cur, odds_source, release_id)
             finish_run(cur, odds_run, "succeeded", {"rows_read": len(odds_source), "rows_written": odds_written})
             report["components"]["odds"] = {"rows_read": len(odds_source), "rows_written": odds_written}
+            report["stage"] = "release_validation"
             counts = validate_release_components(
                 cur,
                 release_id,
                 [int(row["id"]) for row in valid_schedule],
             )
-            source_watermark = max((row["starting_at"] for row in source), default=None)
+            source_watermark = max((row["starting_at"] for row in raw_source), default=None)
+            report["stage"] = "publication"
             finalize_release(
                 conn,
                 cur,
@@ -1780,11 +2023,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 pin_expires_at,
                 source_freshness,
             )
+            report["stage"] = "complete"
     except Exception as error:
         conn.rollback()
-        if release_id is not None:
+        if hasattr(error, "schedule_quality"):
+            report["schedule_quality"] = error.schedule_quality
+        report.update({"published": False, "error_class": type(error).__name__, "error": str(error)})
+        error.fixture_delivery_report = report
+        if not assess_only:
             try:
-                fail_release(release_id, str(error))
+                fail_release(release_id, str(error), report)
             except Exception:
                 LOG.exception("could not mark fixture delivery release %s failed", release_id)
         LOG.exception("fixtures delivery refresh failed")
@@ -1797,10 +2045,22 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 def main() -> int:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
     args = build_parser().parse_args()
-    report = run(args)
-    if args.report_out:
-        with open(args.report_out, "w", encoding="utf-8") as handle:
-            json.dump(report, handle, indent=2, default=str)
+    report: dict[str, Any] = {}
+    try:
+        report = run(args)
+    except Exception as error:
+        report = getattr(error, "fixture_delivery_report", {
+            "published": False, "stage": "connection_or_preflight",
+            "error_class": type(error).__name__, "error": str(error),
+        })
+        raise
+    finally:
+        if args.report_out:
+            try:
+                with open(args.report_out, "w", encoding="utf-8") as handle:
+                    json.dump(report, handle, indent=2, default=str)
+            except Exception:
+                LOG.exception("could not persist fixture delivery report")
     if report.get("skipped"):
         LOG.info("fixtures delivery refresh skipped: %s", json.dumps(report, default=str))
         return 2
