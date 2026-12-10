@@ -15,6 +15,12 @@ This handoff is a separate 45-minute publication continuity trial. It leaves
 the pinned baseline, sample requirements, resource ceilings, accepted data,
 capture queue, publication cursors, and history untouched. It is one-use and
 cannot be renewed by calling the handoff function again.
+An observed league 564 publication during this window is **temporary customer
+restoration**. It is not long-term source approval or launch readiness. The
+worker stops admitting new runs at expiry unless the separate ordinary
+20-sample and p95 gate has independently passed and the source baseline has
+been approved through its existing guarded path. A publication already made
+remains recorded, but new accepted changes can again outpace it.
 
 ## Preconditions and customer impact
 
