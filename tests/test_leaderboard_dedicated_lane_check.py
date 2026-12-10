@@ -187,6 +187,32 @@ def test_registered_candidate_failure_and_staleness_warn_while_accepted_data_con
     ]
 
 
+def test_emergency_handoff_expires_as_a_hard_admission_stop():
+    value = snapshot()
+    value["trial"] = {
+        "source_trial_release_id": "b" * 12,
+        "source_trial_expires_at": NOW - dt.timedelta(seconds=1),
+        "emergency_handoff_active": True,
+    }
+    value["source"]["latest_release_id"] = "b" * 12
+    with pytest.raises(RuntimeError, match="emergency source trial has expired"):
+        validate_before(value, RELEASE)
+
+
+def test_emergency_handoff_admits_only_registered_release_before_expiry():
+    value = snapshot()
+    value["trial"] = {
+        "source_trial_release_id": "b" * 12,
+        "source_trial_expires_at": NOW + dt.timedelta(minutes=30),
+        "emergency_handoff_active": True,
+    }
+    value["source"]["latest_release_id"] = "b" * 12
+    assert validate_before(value, RELEASE)["ok"] is True
+    value["source"]["latest_release_id"] = "c" * 12
+    with pytest.raises(RuntimeError, match="unregistered release"):
+        validate_before(value, RELEASE)
+
+
 def test_source_trial_does_not_admit_unknown_release_or_hard_resource_stop():
     value = snapshot()
     value["trial"] = {

@@ -115,8 +115,14 @@ def database_snapshot(connection) -> dict:
         """)
         source = dict(cursor.fetchone())
         cursor.execute("""
-            select source_trial_release_id,source_trial_expires_at
-            from leaderboard_shadow_v1.pipeline_state where singleton
+            select state.source_trial_release_id,state.source_trial_expires_at,
+                   exists (
+                     select 1 from leaderboard_shadow_v1.source_trial_handoffs handoff
+                     where handoff.new_trial_release_id=state.source_trial_release_id
+                       and handoff.new_trial_started_at=state.source_trial_started_at
+                       and handoff.rolled_back_at is null
+                   ) as emergency_handoff_active
+            from leaderboard_shadow_v1.pipeline_state state where singleton
         """)
         trial = dict(cursor.fetchone())
     return {"status": status, "database": database, "source": source, "trial": trial}
@@ -161,6 +167,11 @@ def validate_before(
     if trial_release is not None:
         if not isinstance(trial_release, str) or not re.fullmatch(r"[0-9a-f]{12}", trial_release):
             raise RuntimeError("registered source trial has an invalid release")
+        if trial.get("emergency_handoff_active") and (
+            trial.get("source_trial_expires_at") is None
+            or trial["source_trial_expires_at"] <= now
+        ):
+            raise RuntimeError("emergency source trial has expired")
         if source_release not in {guard.get("source_ingestion_release_id"), trial_release}:
             raise RuntimeError("latest source cycle has an unregistered release")
     elif source.get("latest_status") != "success" or source_release != guard.get("source_ingestion_release_id"):

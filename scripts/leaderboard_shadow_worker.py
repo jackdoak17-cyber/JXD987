@@ -8,6 +8,7 @@ paid provider API. Production activation is separately gated by pipeline_state.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import fcntl
 import hashlib
 import json
@@ -390,11 +391,59 @@ def mark_failed_statement_interval(conn) -> None:
             )
 
 
+def verify_locked_worker_admission(row: dict, release_sha: str, now: dt.datetime) -> None:
+    """Recheck the source pin while holding the control-row lock at run start."""
+    trial = row["source_trial_release_id"]
+    baseline = row["source_ingestion_release_id"]
+    latest = row["latest_release_id"]
+    if row["release_sha"] != release_sha:
+        raise RuntimeError("worker release changed before run admission")
+    if (not row["worker_enabled"] or not row["capture_enabled"]
+            or row["backfill_enabled"]
+            or (row["resource_paused"]
+                and row["resource_pause_reason"] != SOURCE_P95_BREACH)):
+        raise RuntimeError("worker control state changed before run admission")
+    if latest not in ({baseline, trial} if trial is not None else {baseline}):
+        raise RuntimeError("source release changed before run admission")
+    emergency = row["emergency_handoff_active"]
+    if trial == "d8a8788635c1" and not emergency:
+        raise RuntimeError("emergency source trial registration changed")
+    if emergency and (row["source_trial_expires_at"] is None
+                      or row["source_trial_expires_at"] <= now):
+        raise RuntimeError("emergency source trial expired before run admission")
+
+
 def start_worker_run(conn, worker_id: str) -> int:
     with conn:
         with conn.cursor() as cur:
             cur.execute(
                 "select set_config('oddssearch.worker_failed_statement','false',false)"
+            )
+            cur.execute("""
+                select state.release_sha,state.worker_enabled,state.capture_enabled,
+                       state.backfill_enabled,state.resource_paused,state.resource_pause_reason,
+                       state.source_ingestion_release_id,state.source_trial_release_id,
+                       state.source_trial_expires_at,source.latest_release_id,
+                       exists (
+                         select 1 from leaderboard_shadow_v1.source_trial_handoffs handoff
+                         where handoff.new_trial_release_id=state.source_trial_release_id
+                           and handoff.new_trial_started_at=state.source_trial_started_at
+                           and handoff.rolled_back_at is null
+                       ) emergency_handoff_active
+                from leaderboard_shadow_v1.pipeline_state state
+                cross join operations.pipeline_stats_reconciliation_performance_v1 source
+                where state.singleton for update of state
+            """)
+            row = cur.fetchone()
+            if row is None:
+                raise RuntimeError("worker control state missing at run admission")
+            verify_locked_worker_admission(
+                dict(zip(("release_sha", "worker_enabled", "capture_enabled",
+                          "backfill_enabled", "resource_paused", "resource_pause_reason",
+                          "source_ingestion_release_id", "source_trial_release_id",
+                          "source_trial_expires_at", "latest_release_id",
+                          "emergency_handoff_active"), row)),
+                RELEASE_SHA, dt.datetime.now(dt.timezone.utc),
             )
             cur.execute(
                 """
