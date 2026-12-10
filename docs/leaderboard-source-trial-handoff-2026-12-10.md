@@ -50,7 +50,10 @@ identities and manifest, worker pin, control flags, and lease state under the
    admission checker, test its manifest and exact new worker SHA, and use the
    documented worker pin transition. Do not touch the source cron or the
    Fixtures release. Before the handoff, its ordinary preflight should still
-   reject the unregistered source release.
+   reject the unregistered source release. The worker also rechecks source
+   registration and expiry under `pipeline_state FOR UPDATE` in the same
+   transaction that opens its run; a rollback cannot slip between the earlier
+   read-only preflight and the run insert.
 3. Save a read-only receipt of the entire `pipeline_state` row, scoped queue
    and publication cursors, current source run, active host manifest, and
    zero open worker/lease counts. Invoke
