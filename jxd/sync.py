@@ -1373,6 +1373,11 @@ class SyncService:
                     code = type_info.get("code") or (type_id and str(type_id))
                     name = type_info.get("name")
                     value = _extract_stat_value(d.get("data") or d.get("value"))
+                    # _store_lineup_details_stats already wrote these valued
+                    # rows. Preserve this path for null or malformed details,
+                    # whose existing overwrite behavior is distinct.
+                    if type_id and value is not None:
+                        continue
                     pk = (fixture_id, player_id, type_id, code)
                     obj_stat = self.session.get(FixturePlayerStatistic, pk)
                     payload_stat = {
