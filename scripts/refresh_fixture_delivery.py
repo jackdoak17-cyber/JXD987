@@ -58,9 +58,9 @@ MONEYLINE_MARKETS = {
 }
 MIN_FORM_SAMPLE = 5
 SEMANTIC_FINGERPRINT_VERSION = 1
-PROJECTION_ALGORITHM_VERSION = "fixture-delivery-v5-component-availability"
+PROJECTION_ALGORITHM_VERSION = "fixture-delivery-v6-provider-placeholder"
 SCHEDULE_QUALITY_VERSION = 1
-SCHEDULE_QUALITY_POLICY_VERSION = "schedule-identity-v1"
+SCHEDULE_QUALITY_POLICY_VERSION = "schedule-identity-v2"
 # A single unresolved fixture is allowed in a small scope. Larger losses must
 # satisfy both bounds; these limits never excuse an unexplained disappearance.
 MAX_SCHEDULE_QUARANTINED_ROWS = 5
@@ -78,6 +78,8 @@ RECOVERABLE_COMPONENT_SQLSTATES = {
 
 SCHEDULE_SEMANTIC_FIELDS = (
     "id",
+    "provider_placeholder",
+    "provider_participant_placeholder",
     "starting_at",
     "status",
     "status_code",
@@ -377,6 +379,10 @@ def classify_schedule(
             reasons.append("identical_participants")
         if not row.get("home_team_name") or not row.get("away_team_name"):
             reasons.append("missing_participant_metadata")
+        if row.get("provider_placeholder") is True or row.get("provider_participant_placeholder") is True:
+            reasons.append("provider_placeholder")
+        elif any(str(row.get(f"{side}_team_name") or "").strip().upper() in {"TBC", "TBD"} for side in ("home", "away")):
+            reasons.append("unresolved_participant_name")
         if reasons:
             not_started_unresolved = (
                 normalize_status(row.get("status")) == "NS"
@@ -396,9 +402,11 @@ def classify_schedule(
                 "reasons": reasons, "home_team_id": teams[0], "away_team_id": teams[1],
                 "kickoff_passed": row["starting_at"] <= observed_at,
                 "expected_unresolved": (
-                    reasons == ["identical_participants"]
-                    and str(row.get("home_team_name") or "").strip().upper() in {"TBC", "TBD"}
-                    and str(row.get("away_team_name") or "").strip().upper() in {"TBC", "TBD"}
+                    row.get("provider_placeholder") is True
+                    and row.get("provider_participant_placeholder") is True
+                    and isinstance(row.get("provider_observed_at"), datetime)
+                    and timedelta(0) <= observed_at - row["provider_observed_at"] <= timedelta(hours=36)
+                    and row["starting_at"] > observed_at
                 ),
             })
             continue
@@ -1499,7 +1507,8 @@ def source_fixtures(cur, start: date, end: date, leagues: list[int]) -> list[dic
                ht.image_path as home_team_image_path,
                at.name as away_team_name, at.short_code as away_team_short_code,
                at.image_path as away_team_image_path,
-               f.updated_at as source_updated_at
+               f.updated_at as source_updated_at,
+               f.provider_placeholder, f.provider_participant_placeholder, f.provider_observed_at
           from public.fixtures f
           left join public.leagues l on l.id = f.league_id
           left join public.teams ht on ht.id = f.home_team_id

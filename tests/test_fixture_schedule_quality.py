@@ -28,9 +28,11 @@ def fixture(fixture_id=101, league_id=8, **overrides):
 
 
 def incident():
-    # Recorded production identity, not a fabricated full provider response.
+    # Recorded production identity with provider placeholder evidence.
     return fixture(19914176, 779, home_team_id=260131, away_team_id=260131,
-                   home_team_name="TBC", away_team_name="TBC", league_name="Major League Soccer")
+                   home_team_name="TBC", away_team_name="TBC", league_name="Major League Soccer",
+                   provider_placeholder=True, provider_participant_placeholder=True,
+                   provider_observed_at=NOW)
 
 
 def assess(rows):
@@ -45,7 +47,7 @@ def test_real_incident_is_local_and_every_source_row_is_accounted():
     assert quality["source_rows"] == quality["accepted_rows"] + quality["quarantined_rows"] + quality["suppressed_rows"]
     assert quality["quarantined"] == [{
         "fixture_id": 19914176, "league_id": 779, "fixture_date": "2026-12-18",
-        "reason": "identical_participants", "reasons": ["identical_participants"],
+        "reason": "identical_participants", "reasons": ["identical_participants", "provider_placeholder"],
         "home_team_id": 260131, "away_team_id": 260131,
         "expected_unresolved": True,
         "kickoff_passed": False,
@@ -59,7 +61,8 @@ def test_real_incident_is_local_and_every_source_row_is_accounted():
 def test_corrected_fixture_automatically_returns_without_blacklist():
     rows = [fixture(), incident()]
     first, q1, _ = assess(rows)
-    rows[1].update(home_team_id=30, away_team_id=40, home_team_name="Resolved home", away_team_name="Resolved away")
+    rows[1].update(home_team_id=30, away_team_id=40, home_team_name="Resolved home", away_team_name="Resolved away",
+                   provider_placeholder=False, provider_participant_placeholder=False)
     second, q2, _ = assess(rows)
     assert len(first) == 1 and len(second) == 2
     assert q2["state"] == "complete" and q2["quarantined"] == []
@@ -69,6 +72,33 @@ def test_corrected_fixture_automatically_returns_without_blacklist():
 def test_team_name_text_does_not_control_identity_eligibility():
     accepted, quality, _ = assess([fixture(home_team_name="TBC Athletic")])
     assert len(accepted) == 1 and quality["quarantined_rows"] == 0
+
+
+def test_future_provider_placeholder_is_expected_without_fixture_id_allowlist():
+    row = fixture(998877, 8, home_team_id=31, away_team_id=32,
+                  home_team_name="Winner A", away_team_name="Winner B",
+                  provider_placeholder=True, provider_participant_placeholder=True,
+                  provider_observed_at=NOW)
+    accepted, quality, _ = assess([row])
+    assert accepted == []
+    assert quality["quarantined"][0]["reason"] == "provider_placeholder"
+    assert quality["quarantined"][0]["expected_unresolved"] is True
+
+
+@pytest.mark.parametrize("change", [
+    {"provider_placeholder": None},
+    {"provider_participant_placeholder": None},
+    {"provider_observed_at": datetime(2026, 12, 6, tzinfo=UTC)},
+    {"starting_at": datetime(2026, 12, 7, tzinfo=UTC)},
+])
+def test_unverified_or_expired_placeholder_still_warns(change):
+    row = fixture(998877, 8, home_team_id=31, away_team_id=31,
+                  home_team_name="TBC", away_team_name="TBC",
+                  provider_placeholder=True, provider_participant_placeholder=True,
+                  provider_observed_at=NOW)
+    row.update(change)
+    _, quality, _ = assess([row])
+    assert quality["quarantined"][0]["expected_unresolved"] is False
 
 
 @pytest.mark.parametrize("missing", ["home_team_id", "away_team_id", "home_team_name", "away_team_name"])

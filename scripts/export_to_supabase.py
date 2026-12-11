@@ -386,6 +386,23 @@ def extract_half_time_scores(extra_raw: object) -> Tuple[Optional[int], Optional
     return home_ht, away_ht
 
 
+def extract_placeholder_evidence(extra_raw: object) -> dict:
+    """Keep explicit Sportmonks identity evidence; missing fields stay unknown."""
+    try:
+        extra = json.loads(extra_raw) if isinstance(extra_raw, str) else extra_raw
+    except (TypeError, ValueError):
+        extra = None
+    if not isinstance(extra, dict):
+        extra = {}
+    participants = extra.get("participants")
+    participant_flags = [p.get("placeholder") for p in participants if isinstance(p, dict)] if isinstance(participants, list) else []
+    return {
+        "provider_placeholder": extra.get("placeholder") if isinstance(extra.get("placeholder"), bool) else None,
+        "provider_participant_placeholder": any(flag is True for flag in participant_flags) if participant_flags else None,
+        "provider_observed_at": extra.get("_provider_observed_at"),
+    }
+
+
 def fetch_fixtures(
     conn: sqlite3.Connection,
     keep_ids: Sequence[int],
@@ -451,6 +468,7 @@ def fetch_fixtures(
                 "lineup_confirmed": bool(row[10]) if row[10] is not None else None,
                 "home_ht_score": home_ht_score,
                 "away_ht_score": away_ht_score,
+                **extract_placeholder_evidence(row[11]),
             }
         )
     return fixtures
@@ -490,6 +508,7 @@ def fetch_fixtures_by_ids(conn: sqlite3.Connection, fixture_ids: Sequence[int]) 
                 "lineup_confirmed": bool(row[10]) if row[10] is not None else None,
                 "home_ht_score": home_ht_score,
                 "away_ht_score": away_ht_score,
+                **extract_placeholder_evidence(row[11]),
             }
         )
     found = {int(fixture["id"]) for fixture in fixtures}

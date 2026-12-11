@@ -56,6 +56,7 @@ def db():
                 id bigint primary key, starting_at timestamptz, status text, status_code text,
                 league_id bigint, season_id bigint, home_team_id bigint, away_team_id bigint,
                 home_score integer, away_score integer, home_ht_score integer, away_ht_score integer,
+                provider_placeholder boolean, provider_participant_placeholder boolean, provider_observed_at timestamptz,
                 updated_at timestamptz default now()
             );
             create table fixture_delivery_releases(
@@ -133,10 +134,12 @@ def reset(db):
         cur.execute("insert into operations.pipeline_job_runs(job_id,status,finished_at) values ('run_p3_fixture_core_export','failure',%s)", (NOW,))
         for row in [fixture(), fixture(102, 82), incident()]:
             cur.execute("""insert into fixtures(id,starting_at,status,status_code,league_id,season_id,
-                home_team_id,away_team_id,home_score,away_score,home_ht_score,away_ht_score)
-                values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""", tuple(row[key] for key in (
+                home_team_id,away_team_id,home_score,away_score,home_ht_score,away_ht_score,
+                provider_placeholder,provider_participant_placeholder,provider_observed_at)
+                values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""", tuple(row.get(key) for key in (
                     "id","starting_at","status","status_code","league_id","season_id",
                     "home_team_id","away_team_id","home_score","away_score","home_ht_score","away_ht_score",
+                    "provider_placeholder","provider_participant_placeholder","provider_observed_at",
                 )))
     certify(db)
     with patch.object(publisher, "connection", side_effect=lambda: psycopg2.connect(DATABASE_URL)), patch.object(publisher, "datetime", FixedDatetime):
@@ -197,7 +200,7 @@ def test_incident_constraint_reproduced_then_valid_leagues_publish_and_reenter(d
     assert unchanged["verified_noop"] and unchanged["release_id"] == result["release_id"]
     assert unchanged["components"]["schedule"]["rows_rejected"] == 1
     with db.cursor() as cur:
-        cur.execute("update fixtures set home_team_id=30,away_team_id=40 where id=19914176")
+        cur.execute("update fixtures set home_team_id=30,away_team_id=40,provider_placeholder=false,provider_participant_placeholder=false where id=19914176")
     certify(db, at=NOW + timedelta(seconds=1))
     recovered = run()
     assert recovered["published"] and recovered["schedule_quality"]["quarantined_rows"] == 0
