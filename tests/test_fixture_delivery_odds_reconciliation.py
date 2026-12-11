@@ -36,7 +36,7 @@ class FixtureDeliveryOddsReconciliationTests(unittest.TestCase):
         source = inspect.getsource(reconciliation.reconcile)
         self.assertIn("pg_try_advisory_xact_lock", source)
         self.assertEqual(reconciliation.LOCK_NAME, "fixture_delivery_refresh")
-        self.assertEqual(source.count("conn.commit()"), 2)  # no-op and changed paths
+        self.assertEqual(source.count("conn.commit()"), 1)
         self.assertNotIn("conn.commit()\n        cur.execute", source)
 
     def test_source_eligibility_is_shared_with_full_publisher(self) -> None:
@@ -49,11 +49,10 @@ class FixtureDeliveryOddsReconciliationTests(unittest.TestCase):
 
     def test_exact_match_is_a_zero_write_path(self) -> None:
         source = inspect.getsource(reconciliation.reconcile)
-        guard = 'if not result["affected_release_fixture_pairs"]:'
+        guard = 'if result["affected_release_fixture_pairs"]:'
         self.assertIn(guard, source)
-        guarded = source[source.index(guard):source.index('cur.execute(\n            """\n            delete')]
-        self.assertNotIn("delete from", guarded.lower())
-        self.assertNotIn("insert into", guarded.lower())
+        self.assertIn("delete from public.fixture_delivery_odds", source[source.index(guard):])
+        self.assertIn("release_metadata_updated", source)
 
     def test_projection_compares_all_mutable_card_odds_values(self) -> None:
         source = inspect.getsource(reconciliation.reconcile)

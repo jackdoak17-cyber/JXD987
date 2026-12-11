@@ -189,38 +189,37 @@ def reconcile(conn, *, commit: bool = True) -> dict[str, Any]:
             cur, "select count(distinct fixture_id) from mismatched_release_fixtures"
         )
 
-        if not result["affected_release_fixture_pairs"]:
-            if commit:
-                conn.commit()
-            result["status"] = "noop"
-            result["runtime_seconds"] = round(time.monotonic() - started, 3)
-            return result
+        if result["affected_release_fixture_pairs"]:
+            cur.execute(
+                """
+                delete from public.fixture_delivery_odds o
+                 using mismatched_release_fixtures m
+                 where o.release_id = m.release_id and o.fixture_id = m.fixture_id
+                """
+            )
+            result["deleted_rows"] = max(cur.rowcount, 0)
 
-        cur.execute(
-            """
-            delete from public.fixture_delivery_odds o
-             using mismatched_release_fixtures m
-             where o.release_id = m.release_id and o.fixture_id = m.fixture_id
-            """
-        )
-        result["deleted_rows"] = max(cur.rowcount, 0)
+            cur.execute(
+                """
+                insert into public.fixture_delivery_odds
+                  (release_id, fixture_id, bookmaker_id, market_key, selection_key, participant_type,
+                   participant_id, line, line_key, price_decimal, price_american,
+                   source_last_updated_at, observed_at)
+                select d.release_id, d.fixture_id, d.bookmaker_id, d.market_key, d.selection_key,
+                       d.participant_type, d.participant_id, d.line, d.line_key,
+                       d.price_decimal, d.price_american, d.source_last_updated_at,
+                       transaction_timestamp()
+                  from desired_fixture_delivery_odds d
+                  join mismatched_release_fixtures m
+                    on m.release_id = d.release_id and m.fixture_id = d.fixture_id
+                """
+            )
+            result["inserted_rows"] = max(cur.rowcount, 0)
 
-        cur.execute(
-            """
-            insert into public.fixture_delivery_odds
-              (release_id, fixture_id, bookmaker_id, market_key, selection_key, participant_type,
-               participant_id, line, line_key, price_decimal, price_american,
-               source_last_updated_at, observed_at)
-            select d.release_id, d.fixture_id, d.bookmaker_id, d.market_key, d.selection_key,
-                   d.participant_type, d.participant_id, d.line, d.line_key,
-                   d.price_decimal, d.price_american, d.source_last_updated_at,
-                   transaction_timestamp()
-              from desired_fixture_delivery_odds d
-              join mismatched_release_fixtures m
-                on m.release_id = d.release_id and m.fixture_id = d.fixture_id
-            """
-        )
-        result["inserted_rows"] = max(cur.rowcount, 0)
+        # Count the persisted projection even when every row already matches.
+        # A prior odds writer could have committed rows and odds_rows while
+        # leaving the component manifest stale; that drift needs a verified
+        # reconciliation without rewriting customer odds.
         cur.execute(
             """
             update public.fixture_delivery_releases r
@@ -229,19 +228,25 @@ def reconcile(conn, *, commit: bool = True) -> dict[str, Any]:
                      then jsonb_set(r.metadata, '{delivery_components,odds,rows}', to_jsonb(totals.odds_rows))
                      else r.metadata end
               from (
-                select m.release_id, count(o.*)::integer as odds_rows
-                  from (select distinct release_id from mismatched_release_fixtures) m
-                  left join public.fixture_delivery_odds o on o.release_id = m.release_id
-                 group by m.release_id
+                select rr.release_id, count(o.*)::integer as odds_rows
+                  from readable_fixture_releases rr
+                  left join public.fixture_delivery_odds o on o.release_id = rr.release_id
+                 group by rr.release_id
               ) totals
              where r.id = totals.release_id
-               and r.odds_rows is distinct from totals.odds_rows
+               and (r.odds_rows is distinct from totals.odds_rows
+                    or (r.metadata->'delivery_components'->>'version' = '1'
+                        and (r.metadata->'delivery_components'->'odds'->>'rows')::integer
+                            is distinct from totals.odds_rows))
             """
         )
         result["release_metadata_updated"] = max(cur.rowcount, 0)
         if commit:
             conn.commit()
-        result["status"] = "succeeded"
+        result["status"] = (
+            "succeeded" if result["affected_release_fixture_pairs"] or result["release_metadata_updated"]
+            else "noop"
+        )
         result["runtime_seconds"] = round(time.monotonic() - started, 3)
         return result
 
