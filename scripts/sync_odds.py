@@ -33,6 +33,7 @@ from jxd.db import get_engine, get_session
 from jxd.models import Base
 from jxd.odds_api_client import OddsApiClient, OddsApiError
 from scripts.odds_provider_run_metrics import summarize_fetch, write_run_metric
+from scripts.p3_report_handoff import write_report_atomic
 from scripts.odds_quote_verification import (
     is_verifiable_quote_row,
     observation_from_row,
@@ -3808,7 +3809,7 @@ def main() -> None:
             }
             if fixture_source_retrieval is not None:
                 report["fixture_source_retrieval"] = fixture_source_retrieval
-            Path(args.report_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+            write_report_atomic(Path(args.report_out), report)
         if args.priority in {"p1", "p2", "p3"} and os.getenv("ODDS_PROVIDER_METRICS_DIR") and not args.refresh_only:
             run_id = f"{args.priority}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
             try:
@@ -3879,7 +3880,7 @@ def main() -> None:
             }
             if fixture_source_retrieval is not None:
                 report["fixture_source_retrieval"] = fixture_source_retrieval
-            Path(args.report_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+            write_report_atomic(Path(args.report_out), report)
         return
 
     league_map = load_league_map(Path(__file__).resolve().parent.parent / "config" / "odds_api_leagues.json")
@@ -4270,7 +4271,7 @@ def main() -> None:
             "market_parse_gaps": list(market_parse_gap_by_book.values()),
             "unmatched_players": len(unmatched_details),
         }
-        Path(args.report_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        write_report_atomic(Path(args.report_out), report)
 
     observation_run_id = None
     if args.verification_out:
