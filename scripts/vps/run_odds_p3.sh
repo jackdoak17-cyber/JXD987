@@ -38,6 +38,7 @@ export REPO_ROOT
 # redirect an immutable release to a different SQLite spool.
 runtime_jxd_db_path="${JXD_DB_PATH:-}"
 runtime_lock_retry_attempts="${ODDS_SYNC_LOCK_RETRY_ATTEMPTS:-}"
+runtime_verify_only="${ODDS_P3_VERIFY_ONLY:-false}"
 if [[ -f "${REPO_ROOT}/.env" ]]; then
   set -a
   # shellcheck disable=SC1091
@@ -50,6 +51,7 @@ fi
 if [[ -n "${runtime_lock_retry_attempts}" ]]; then
   export ODDS_SYNC_LOCK_RETRY_ATTEMPTS="${runtime_lock_retry_attempts}"
 fi
+export ODDS_P3_VERIFY_ONLY="${runtime_verify_only}"
 
 export FIXTURE_CORE_CONTRACT_PATH="${FIXTURE_CORE_CONTRACT_PATH:-${REPO_ROOT}/config/fixture_core_contract.json}"
 contract_value() {
@@ -99,6 +101,21 @@ export ODDS_SYNC_LOCK_RETRY_ATTEMPTS="${ODDS_SYNC_LOCK_RETRY_ATTEMPTS:-${ODDS_P3
 export ODDS_SYNC_LOCK_RETRY_DELAY_SECONDS="${ODDS_SYNC_LOCK_RETRY_DELAY_SECONDS:-${ODDS_P3_LOCK_RETRY_DELAY_SECONDS:-15}}"
 export ODDS_SYNC_P3_MAX_DURATION_SECONDS="${ODDS_P3_APPLY_MAX_RUNTIME_SECONDS:-300}"
 export ODDS_SYNC_MIN_NORMAL_LEASE_SECONDS="${ODDS_P3_MIN_NORMAL_LEASE_SECONDS:-60}"
+
+# Exercise the helper contract before switching a scheduled P3 entrant. This
+# path performs no provider fetch, spool change, database write or heartbeat.
+if [[ "${ODDS_P3_VERIFY_ONLY:-false}" == "true" ]]; then
+  odds_league_csv >/dev/null
+  odds_bookmaker_csv >/dev/null
+  smoke_lock="$(mktemp "${TMPDIR:-/tmp}/odds-p3-smoke.XXXXXX")"
+  if run_with_dedicated_lock_and_timeout ':' "${smoke_lock}" 5 "P3 verify-only"; then
+    rm -f -- "${smoke_lock}"
+    log_info "P3 helper contract verified release=$(runtime_release_id)"
+    exit 0
+  fi
+  rm -f -- "${smoke_lock}"
+  exit 1
+fi
 
 if [[ "${RUN_COVERAGE:-false}" == "true" || "${RUN_COVERAGE:-false}" == "1" ]]; then
   export COVERAGE_ARGS=""
