@@ -47,7 +47,7 @@ f4a8a4db733710f8a585c3b9ceebf57b354cde2e  scripts/sync_odds.py
 3e5d91b90f119aba8d557e8c24c4ffdeec4dfa50  scripts/sync_official_standings.py
 249534958e7ac4a522ee7d437fcb007f08e822d6  scripts/fixture_core_contract.py
 4e7c392153edfed758050e4f198051db31d760b0  scripts/fixture_source_generation.py
-2e576c6eeecc4de803a875d1344cedad4e0ff164  scripts/vps/common.sh
+8038ed60b7cd8dba7abe7714f2c50fa4899e466c  scripts/vps/common.sh
 3dc8516ae3a2876b2eb66023d66e701ab026ca3d  scripts/vps/run_odds_delivery.sh
 9e146980eabe49848ee80d4ad87d7afe9df6f58d  scripts/vps/run_p1.sh
 471f5e0abb03ab23e541da65412a568c49cf9e62  scripts/vps/run_p2.sh
@@ -70,4 +70,4 @@ e29d15d482a516f9693b7299515090e1ae145040  scripts/reconcile_p3_fixture_scope.py
 9634a9ee451dbaa61aa168614ff07fef7240f0dc  scripts/odds_provider_run_metrics.py
 f17a062ff69a1054cda14d2801d98cab1a4181a3  scripts/validate_odds_api_market_catalog.py
 026e17600d0fd08c695f8d5f5b53c831a379c7ae  scripts/validate_moneyline_coverage.py
-1c921777277ca532c97ea80dd16660f7c2411639  scripts/vps/run_odds_p3.sh
+43dde099cb4fb720be7d66385eac7777082ad19c  scripts/vps/run_odds_p3.sh

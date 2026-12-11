@@ -236,6 +236,22 @@ print(",".join(str(league_id) for league_id in configured_ids if league_id in od
 PY
 }
 
+odds_bookmaker_csv() {
+  python3 - "${REPO_ROOT}/config/odds_api_bookmakers.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+raw = json.loads(path.read_text(encoding="utf-8"))
+items = raw.get("bookmakers") if isinstance(raw, dict) and raw.get("schemaVersion") == 1 else None
+names = [item.get("name", "").strip() for item in items] if isinstance(items, list) else []
+if not names or any(not name for name in names):
+    raise SystemExit(f"Invalid bookmaker configuration in {path}")
+print(",".join(names))
+PY
+}
+
 pipeline_job_status_name() {
   local status="$1"
   case "${status}" in
@@ -825,6 +841,38 @@ run_with_global_lock_and_timeout() {
       exit 1
     fi
     exit ${status}
+  ) 9>"${lock_file}"
+}
+
+run_with_dedicated_lock_and_timeout() {
+  local chain_command="$1"
+  local lock_file="${2:-/var/lock/models-experimental.lock}"
+  local max_runtime="${3:-${MODELS_MAX_DURATION_SECONDS:-900}}"
+  local job_label="${4:-experimental model}"
+
+  if [[ ! "${max_runtime}" =~ ^[1-9][0-9]*$ ]]; then
+    log_error "${job_label} dedicated lock timeout must be a positive integer"
+    return 1
+  fi
+
+  mkdir -p "$(dirname "${lock_file}")"
+  (
+    if ! flock --nonblock 9; then
+      log_info "[SKIPPED] ${job_label} dedicated lock unavailable, will retry next tick"
+      exit 2
+    fi
+
+    local status=0
+    timeout --signal=TERM --kill-after=5s "${max_runtime}" bash -lc "${chain_command}" || status=$?
+    if [[ "${status}" -eq 124 || "${status}" -eq 137 ]]; then
+      log_error "${job_label} process exceeded ${max_runtime}s bound"
+      exit 1
+    fi
+    if [[ "${status}" -eq 2 ]]; then
+      log_error "${job_label} process exited with usage/status code 2"
+      exit 1
+    fi
+    exit "${status}"
   ) 9>"${lock_file}"
 }
 
