@@ -95,6 +95,8 @@ class FixtureDeliveryMetricsTests(unittest.TestCase):
     def changed_value(value):
         if isinstance(value, datetime):
             return value.replace(minute=(value.minute + 1) % 60)
+        if isinstance(value, bool):
+            return not value
         if isinstance(value, int):
             return value + 1
         if value is None:
@@ -104,6 +106,8 @@ class FixtureDeliveryMetricsTests(unittest.TestCase):
     def semantic_fixture(self, fixture_id: int = 1) -> dict:
         return {
             "id": fixture_id,
+            "provider_placeholder": False,
+            "provider_participant_placeholder": False,
             "starting_at": datetime(2026, 10, 9, 14, 0, tzinfo=UTC),
             "status": "NS",
             "status_code": "NS",

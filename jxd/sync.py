@@ -1061,7 +1061,20 @@ class SyncService:
             "away_score": away_score,
             # The exporter reads half-time scores from fixture.extra; keep
             # only that small projection in compact detail mode.
-            "extra": raw if retain_raw else {"scores": raw.get("scores")},
+            "extra": {
+                **(raw if retain_raw else {
+                    "scores": raw.get("scores"),
+                    "placeholder": raw.get("placeholder"),
+                    "participants": [
+                        {"placeholder": p.get("placeholder"), "meta": p.get("meta")}
+                        for p in (raw.get("participants") or []) if isinstance(p, dict)
+                    ],
+                }),
+                "_provider_observed_at": datetime.now(timezone.utc).isoformat()
+                if raw.get("placeholder") is True
+                or any(p.get("placeholder") is True for p in (raw.get("participants") or []) if isinstance(p, dict))
+                else None,
+            },
         }
         if has_lineup_confirmed:
             payload["lineup_confirmed"] = lineup_confirmed

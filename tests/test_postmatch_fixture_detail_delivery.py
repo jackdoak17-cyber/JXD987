@@ -474,6 +474,8 @@ def test_compact_fixture_detail_storage_keeps_export_fields_without_raw_payloads
     session = Session()
 
     payload = provider_payload()
+    payload["placeholder"] = True
+    payload["participants"][0]["placeholder"] = True
     payload["scores"] = [
         {"description": "1ST_HALF", "score": {"participant": "home", "goals": 1}},
         {"description": "1ST_HALF", "score": {"participant": "away", "goals": 0}},
@@ -484,7 +486,12 @@ def test_compact_fixture_detail_storage_keeps_export_fields_without_raw_payloads
 
     fixture = session.get(Fixture, 9001)
     assert fixture is not None
-    assert fixture.extra == {"scores": payload["scores"]}
+    assert fixture.extra["scores"] == payload["scores"]
+    assert fixture.extra["placeholder"] is True
+    assert fixture.extra["participants"][0]["placeholder"] is True
+    assert fixture.extra["_provider_observed_at"]
+    from scripts.export_to_supabase import extract_placeholder_evidence
+    assert extract_placeholder_evidence(fixture.extra)["provider_participant_placeholder"] is True
     assert all(row.extra is None for row in session.query(FixturePlayer).filter_by(fixture_id=9001))
     assert all(
         row.extra is None
