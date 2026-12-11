@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -14,6 +15,7 @@ DATABASE_URL = os.environ.get("ROOT1A_POSTGRES_URL")
 UTC = timezone.utc
 CURRENT_RELEASE = "00000000-0000-4000-8000-000000000001"
 PINNED_RELEASE = "00000000-0000-4000-8000-000000000002"
+OLD_RELEASE = "00000000-0000-4000-8000-000000000003"
 
 
 @unittest.skipUnless(DATABASE_URL, "ROOT1A_POSTGRES_URL is required for PostgreSQL replay tests")
@@ -181,6 +183,135 @@ class FixtureDeliveryOddsPostgresTests(unittest.TestCase):
                 """
             )
             return bool(cur.fetchone()[0])
+
+    def set_manifest(self, release_id: str, rows: int, *, version: str = "1", state: str = "ready") -> None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                update public.fixture_delivery_releases
+                   set metadata = %s::jsonb
+                 where id = %s
+                """,
+                (json.dumps({
+                    "semantic_projection_fingerprint": {"sha256": f"schedule-{release_id}"},
+                    "delivery_components": {"version": version, "odds": {"state": state, "rows": rows}},
+                }), release_id),
+            )
+
+    def release_state(self, release_id: str):
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "select odds_rows, metadata from public.fixture_delivery_releases where id = %s",
+                (release_id,),
+            )
+            return cur.fetchone()
+
+    def test_changed_projection_updates_manifest_when_scalar_count_is_unchanged(self) -> None:
+        self.add_fixture(110)
+        self.add_canonical(110, "home", "2.10")
+        self.run_reconcile()
+        self.set_manifest(CURRENT_RELEASE, 0)
+        with self.conn.cursor() as cur:
+            cur.execute("update public.odds_outcomes set price_decimal = 2.20")
+        changed = self.run_reconcile()
+        self.assertEqual(changed["affected_release_fixture_pairs"], 2)
+        self.assertEqual(changed["release_metadata_updated"], 1)
+        odds_rows, metadata = self.release_state(CURRENT_RELEASE)
+        self.assertEqual((odds_rows, metadata["delivery_components"]["odds"]["rows"]), (1, 1))
+        self.assertEqual(metadata["semantic_projection_fingerprint"]["sha256"], f"schedule-{CURRENT_RELEASE}")
+
+    def test_added_outcome_updates_both_counts_in_one_reconciliation(self) -> None:
+        self.add_fixture(114)
+        self.add_canonical(114, "home", "2.10")
+        self.run_reconcile()
+        self.set_manifest(CURRENT_RELEASE, 1)
+        self.add_canonical(114, "away", "3.40", participant_id=20)
+        changed = self.run_reconcile()
+        self.assertEqual(changed["affected_release_fixture_pairs"], 2)
+        self.assertEqual(changed["release_metadata_updated"], 2)
+        odds_rows, metadata = self.release_state(CURRENT_RELEASE)
+        self.assertEqual((odds_rows, metadata["delivery_components"]["odds"]["rows"]), (2, 2))
+
+    def test_verified_noop_repairs_manifest_without_rewriting_odds(self) -> None:
+        self.add_fixture(111)
+        self.add_canonical(111, "home", "2.10")
+        self.run_reconcile()
+        self.set_manifest(CURRENT_RELEASE, 0)
+        baseline = self.projection()
+        repaired = self.run_reconcile()
+        self.assertEqual(repaired["status"], "succeeded")
+        self.assertEqual(repaired["affected_release_fixture_pairs"], 0)
+        self.assertEqual((repaired["deleted_rows"], repaired["inserted_rows"]), (0, 0))
+        self.assertEqual(repaired["release_metadata_updated"], 1)
+        self.assertEqual(self.projection(), baseline)
+        odds_rows, metadata = self.release_state(CURRENT_RELEASE)
+        self.assertEqual((odds_rows, metadata["delivery_components"]["odds"]["rows"]), (1, 1))
+        self.assertEqual(metadata["semantic_projection_fingerprint"]["sha256"], f"schedule-{CURRENT_RELEASE}")
+        self.assertEqual(self.run_reconcile()["status"], "noop")
+
+    def test_wrong_release_and_incompatible_manifest_are_not_repaired(self) -> None:
+        self.add_fixture(112)
+        self.add_canonical(112, "home", "2.10")
+        self.run_reconcile()
+        self.set_manifest(CURRENT_RELEASE, 0)
+        self.set_manifest(PINNED_RELEASE, 0, version="2")
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                insert into public.fixture_delivery_releases
+                  (id, status, pin_expires_at, odds_rows, metadata)
+                values (%s, 'published', now() - interval '1 hour', 7,
+                        '{"delivery_components":{"version":"1","odds":{"state":"ready","rows":8}}}'::jsonb)
+                """,
+                (OLD_RELEASE,),
+            )
+        result = self.run_reconcile()
+        self.assertEqual(result["release_count"], 1)
+        self.assertEqual(result["release_metadata_updated"], 1)
+        self.assertEqual(self.release_state(CURRENT_RELEASE)[1]["delivery_components"]["odds"]["rows"], 1)
+        self.assertEqual(self.release_state(PINNED_RELEASE)[1]["delivery_components"]["odds"]["rows"], 0)
+        self.assertEqual(self.release_state(OLD_RELEASE)[0], 7)
+        self.assertEqual(self.release_state(OLD_RELEASE)[1]["delivery_components"]["odds"]["rows"], 8)
+
+    def test_malformed_manifest_fails_closed_without_changing_projection(self) -> None:
+        self.add_fixture(115)
+        self.add_canonical(115, "home", "2.10")
+        self.run_reconcile()
+        self.set_manifest(CURRENT_RELEASE, 0)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                update public.fixture_delivery_releases
+                   set metadata = jsonb_set(metadata, '{delivery_components,odds,rows}', '"invalid"'::jsonb)
+                 where id = %s
+                """,
+                (CURRENT_RELEASE,),
+            )
+        baseline = self.projection()
+        baseline_release = self.release_state(CURRENT_RELEASE)
+        with self.assertRaises(Exception):
+            self.run_reconcile()
+        self.assertEqual(self.projection(), baseline)
+        self.assertEqual(self.release_state(CURRENT_RELEASE), baseline_release)
+
+    def test_uncommitted_reconciliation_rolls_back_rows_and_manifest(self) -> None:
+        self.add_fixture(113)
+        self.add_canonical(113, "home", "2.10")
+        self.run_reconcile()
+        self.set_manifest(CURRENT_RELEASE, 0)
+        baseline = self.projection()
+        baseline_release = self.release_state(CURRENT_RELEASE)
+        with self.conn.cursor() as cur:
+            cur.execute("update public.odds_outcomes set price_decimal = 2.20")
+        outer = psycopg2.connect(DATABASE_URL)
+        try:
+            result = reconcile(outer, commit=False)
+            self.assertEqual(result["release_metadata_updated"], 1)
+            outer.rollback()
+        finally:
+            outer.close()
+        self.assertEqual(self.projection(), baseline)
+        self.assertEqual(self.release_state(CURRENT_RELEASE), baseline_release)
 
     def test_insert_exact_match_and_timestamp_only_change(self) -> None:
         self.add_fixture(100)
