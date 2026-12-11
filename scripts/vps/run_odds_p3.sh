@@ -19,6 +19,7 @@ require_runtime_manifest_entries_or_exit "$0" \
   "jxd/sportmonks_client.py" \
   "jxd/sync.py" \
   "scripts/sync_odds.py" \
+  "scripts/p3_report_handoff.py" \
   "scripts/odds_quote_verification.py" \
   "scripts/odds_delivery_quote_verification.py" \
   "scripts/odds_atomic_publication.py" \
@@ -137,10 +138,13 @@ run_with_global_lock_and_retry "${SCOPE_COMMAND}"
 
 # Detect provider catalogue renames and response-shape changes explicitly,
 # before a missing market can be misreported as local data loss.
-python scripts/validate_odds_api_market_catalog.py \
+if ! python scripts/validate_odds_api_market_catalog.py \
   --sport football \
   --allow-provider-missing \
-  --report-out "/tmp/odds_api_market_catalog_p3.json"
+  --report-out "/tmp/odds_api_market_catalog_p3.json"; then
+  python scripts/p3_report_handoff.py --archive-failed "${P3_REPORT}"
+  exit 1
+fi
 
 # A previous interrupted publish leaves complete stages in place. Reuse them
 # within the bounded age contract instead of charging the provider twice.
@@ -195,10 +199,12 @@ if [[ "${stage_invalid}" -ne 0 ]]; then
 fi
 
 if [[ ! -f "${HISTORY_STAGE}" || ! -f "${P3_STAGE}" || ! -f "${VERIFICATION_STAGE}" || ! -f "${HISTORY_REPORT}" || ! -f "${P3_REPORT}" ]]; then
-  rm -f "${HISTORY_STAGE}" "${P3_STAGE}" "${VERIFICATION_STAGE}" "${HISTORY_STAGE}.sha256" "${P3_STAGE}.sha256" "${HISTORY_REPORT}" "${P3_REPORT}"
+  # Readers retain the last complete provider report while the next fetch is
+  # in flight. sync_odds.py replaces these reports atomically on completion.
+  rm -f "${HISTORY_STAGE}" "${P3_STAGE}" "${VERIFICATION_STAGE}" "${HISTORY_STAGE}.sha256" "${P3_STAGE}.sha256"
   # Fixture-core and post-match settlement own fixture identity/status. This
   # odds-only lane consumes their canonical snapshot and stages no SQLite write.
-  python scripts/sync_odds.py \
+  if ! python scripts/sync_odds.py \
     --leagues "${ODDS_LEAGUES}" \
     --days-back "${SETTLED_HISTORY_DAYS}" \
     --days-forward 0 \
@@ -206,9 +212,12 @@ if [[ ! -f "${HISTORY_STAGE}" || ! -f "${P3_STAGE}" || ! -f "${VERIFICATION_STAG
     --bookmakers "${ODDS_BOOKMAKERS}" \
     --stage-out "${HISTORY_STAGE}" \
     --report-out "${HISTORY_REPORT}" \
-    --unmatched-out "/tmp/unmatched_players_history_p3.json"
+    --unmatched-out "/tmp/unmatched_players_history_p3.json"; then
+    python scripts/p3_report_handoff.py --archive-failed "${P3_REPORT}"
+    exit 1
+  fi
 
-  python scripts/sync_odds.py \
+  if ! python scripts/sync_odds.py \
     --leagues "${ODDS_LEAGUES}" \
     --days-back "${ODDS_SYNC_DAYS_BACK}" \
     --days-forward "${DAYS_FORWARD}" \
@@ -217,7 +226,10 @@ if [[ ! -f "${HISTORY_STAGE}" || ! -f "${P3_STAGE}" || ! -f "${VERIFICATION_STAG
     --stage-out "${P3_STAGE}" \
     --verification-out "${VERIFICATION_STAGE}" \
     --report-out "${P3_REPORT}" \
-    --unmatched-out "/tmp/unmatched_players_p3.json"
+    --unmatched-out "/tmp/unmatched_players_p3.json"; then
+    python scripts/p3_report_handoff.py --archive-failed "${P3_REPORT}"
+    exit 1
+  fi
 else
   log_info "reusing complete P3 stages after an interrupted publish"
 fi
