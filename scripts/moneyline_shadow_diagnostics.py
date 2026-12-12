@@ -163,6 +163,8 @@ def diagnose(
             fixture.get("provider_placeholder") is True
             and fixture.get("provider_participant_placeholder") is True
             and fixture.get("status") == "NS"
+            and fixture.get("home_score") is None
+            and fixture.get("away_score") is None
             and placeholder_time is not None
             and timedelta(0) <= now - placeholder_time <= max_age
         )

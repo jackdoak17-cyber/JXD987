@@ -24,8 +24,8 @@ neither condition changes the existing coverage verdict.
 
 - `fixture-source.json`: `generated_at`, `complete: true`, `commitments` with
   `league_ids` and `bookmakers`, and `fixtures`. Each fixture has `fixture_id`,
-  `league_id`, `starting_at`, `status`, and the provider placeholder flags and
-  observation time. This must come from audited provider fixture evidence, not
+  `league_id`, `starting_at`, `status`, home and away scores, and the provider
+  placeholder flags and observation time. This must come from audited provider fixture evidence, not
   the published customer schedule.
 - `customer-schedule.json`: `generated_at`, `complete: true`, `fixture_ids`.
   It must identify the exact published schedule release. The comparison checks

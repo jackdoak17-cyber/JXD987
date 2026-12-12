@@ -29,6 +29,8 @@ def snapshots():
                 "league_id": league_id,
                 "starting_at": "2026-12-18T00:00:00Z",
                 "status": "NS",
+                "home_score": None,
+                "away_score": None,
                 "provider_placeholder": placeholder,
                 "provider_participant_placeholder": placeholder,
                 "provider_observed_at": STAMP,
@@ -110,6 +112,14 @@ class MoneylineShadowDiagnosticsTests(unittest.TestCase):
         result = run(source, schedule, coverage, stored)
         row = next(row for row in result["findings"] if row["fixture_id"] == 19727555)
         self.assertTrue(row["schedule_omission"])
+        self.assertEqual(row["state"], "unknown_offer_evidence")
+
+    def test_scored_fixture_cannot_use_placeholder_exemption(self):
+        source, schedule, coverage, stored = snapshots()
+        fixture = next(row for row in source["fixtures"] if row["fixture_id"] == 19914176)
+        fixture["home_score"] = 1
+        result = run(source, schedule, coverage, stored)
+        row = next(row for row in result["findings"] if row["fixture_id"] == 19914176)
         self.assertEqual(row["state"], "unknown_offer_evidence")
 
     def test_complete_stored_price_is_positive_control(self):
