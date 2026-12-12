@@ -234,7 +234,8 @@ def replay(postgres, tmp_path):
           create table teams(id bigint primary key);
           create table fixtures(id bigint primary key, home_team_id bigint, away_team_id bigint,
             league_id bigint, season_id bigint, starting_at timestamptz, status text, status_code text,
-            home_score int, away_score int, home_ht_score int, away_ht_score int);
+            home_score int, away_score int, home_ht_score int, away_ht_score int,
+            detail_finish_evidence_at timestamptz);
           create table players(id bigint primary key, name text, display_name text, short_name text,
             common_name text, team_id bigint, team_updated_at timestamptz, image_path text);
           create table fixture_players(fixture_id bigint, player_id bigint, team_id bigint, is_starter bool,
