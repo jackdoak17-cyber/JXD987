@@ -39,19 +39,39 @@ neither condition changes the existing coverage verdict.
 - `independently-decoded-raw-odds.json`: `observations` with fixture and league
   IDs, observation time, `source_kind: independently_decoded_raw_response`,
   digest of the captured raw response, matched event ID and event start time,
-  independently verified event identity, complete event and
-  moneyline-market response flags, the full requested and responded bookmaker
-  lists, and decoded `offers` with bookmaker, side, and decimal price. The
+  independently verified event identity, HTTP 200 and `full_snapshot` response
+  scope, `event_ids_requested`, `bookmakers_requested`, optional
+  `markets_requested`, `response_complete`, `event_present`, and
+  `bookmakers_payload_kind: object`. Decoded `offers` contain bookmaker, side,
+  and decimal price. The provider only lists bookmakers that priced an event;
+  it does not acknowledge every requested bookmaker separately. Never invent
+  a `bookmakers_responded` list from missing keys. The
   collector must verify the digest and response envelope before producing this
   file. This script checks the contract fields, not the provider's signature.
+  See the provider's [market response description](https://odds-api.io/markets).
 
 The missing producer dependency is an immutable raw response capture plus a
 separate decoder and an audited fixture-source snapshot with explicit scope
 completeness. The current P3 `moneyline_coverage` summary is useful context,
 but it cannot meet that independent raw evidence contract. Until those inputs
-exist, no-offer remains unknown in shadow output. A complete three-way offer
+exist, no-offer remains unknown in shadow output. A verified full event
+snapshot with no supported ML offer is only `scoped_no_offer_observed` for its
+requested bookmaker, event, market, and observation window. An omitted event,
+partial batch, failed request, delta response, or absent response envelope is
+unknown. A complete three-way offer
 with incomplete stored odds is `offered_but_missing`; a partial offer is
 `partial_offer_unknown` and cannot certify a complete moneyline obligation.
+
+The current client returns decoded JSON and discards HTTP status, headers, and
+the raw response bytes. Its optional debug odds output contains bookmaker
+payloads but not the request/response envelope. A safe producer follow-up
+would capture only already-budgeted `/odds/multi` full snapshots needed for
+missing fixtures and a small positive-control sample. Keep the raw artifact
+private on the VPS, strip the API key and URL query from metadata, use mode
+0600, cap bytes and age, and mark truncated or evicted evidence unknown. The
+provider's [terms](https://odds-api.io/terms) prohibit redistribution, so raw evidence must not enter the
+repository, PR, public report, or customer API. The exact cap and retention
+job need review with the P3 owner before any producer patch or installation.
 
 ## Incident replay and rollout
 

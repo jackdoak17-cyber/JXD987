@@ -67,17 +67,20 @@ def complete_raw_observation(row: dict, now: datetime, max_age: timedelta, fixtu
     fixture_start = timestamp(fixture.get("starting_at"))
     if row.get("event_identity_verified") is not True or event_start is None or fixture_start is None or abs(event_start - fixture_start) > timedelta(hours=2):
         return False
-    if row.get("event_response_complete") is not True or row.get("market_response_complete") is not True:
+    if row.get("response_kind") != "full_snapshot" or row.get("http_status") != 200 or row.get("response_complete") is not True:
+        return False
+    if row.get("event_present") is not True or row.get("bookmakers_payload_kind") != "object":
         return False
     if row.get("source_kind") != "independently_decoded_raw_response" or not re.fullmatch(r"[0-9a-f]{64}", str(row.get("raw_response_sha256", ""))):
         return False
-    if row.get("market") != "moneyline":
+    requested_events = row.get("event_ids_requested")
+    if not isinstance(requested_events, list) or row["event_id"] not in requested_events or len(requested_events) > 10:
+        return False
+    market_filter = row.get("markets_requested")
+    if market_filter is not None and (not isinstance(market_filter, list) or "ML" not in market_filter):
         return False
     requested = row.get("bookmakers_requested")
-    returned = row.get("bookmakers_responded")
     if not isinstance(requested, list) or len(requested) != len(bookmakers) or set(requested) != bookmakers:
-        return False
-    if not isinstance(returned, list) or len(returned) != len(bookmakers) or set(returned) != bookmakers:
         return False
     offers = row.get("offers")
     return isinstance(offers, list) and all(
@@ -185,7 +188,7 @@ def diagnose(
             else:
                 offered_sides = {offer["side"] for offer in raw["offers"]}
                 state = "offered_but_missing" if offered_sides == SIDES else (
-                    "verified_no_offer" if not offered_sides else "partial_offer_unknown"
+                    "scoped_no_offer_observed" if not offered_sides else "partial_offer_unknown"
                 )
         findings.append({
             "fixture_id": fixture_id,

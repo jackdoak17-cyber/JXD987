@@ -54,11 +54,14 @@ def raw(fixture_id, league_id, offers):
         "event_id": 72342482,
         "event_starting_at": "2026-12-18T00:00:00Z",
         "event_identity_verified": True,
-        "event_response_complete": True,
-        "market_response_complete": True,
-        "market": "moneyline",
+        "response_kind": "full_snapshot",
+        "http_status": 200,
+        "response_complete": True,
+        "event_present": True,
+        "bookmakers_payload_kind": "object",
+        "event_ids_requested": [72342482],
+        "markets_requested": None,
         "bookmakers_requested": BOOKS,
-        "bookmakers_responded": BOOKS,
         "offers": offers,
     }
 
@@ -80,7 +83,7 @@ class MoneylineShadowDiagnosticsTests(unittest.TestCase):
     def test_complete_raw_no_offer_is_only_shadow_unavailable(self):
         result = run(*snapshots(), raw_observations={"observations": [raw(19727555, 14, [])]})
         states = {row["fixture_id"]: row["state"] for row in result["findings"]}
-        self.assertEqual(states[19727555], "verified_no_offer")
+        self.assertEqual(states[19727555], "scoped_no_offer_observed")
         self.assertEqual(states[19725985], "unknown_offer_evidence")
 
     def test_offered_three_way_price_dropped_from_storage_is_detected(self):
@@ -91,10 +94,20 @@ class MoneylineShadowDiagnosticsTests(unittest.TestCase):
 
     def test_partial_or_stale_response_cannot_prove_no_offer(self):
         incomplete = raw(19727555, 14, [])
-        incomplete["bookmakers_responded"] = BOOKS[:-1]
+        incomplete["response_complete"] = False
         stale = raw(19725985, 208, [])
         stale["observed_at"] = (NOW - timedelta(hours=7)).isoformat()
         result = run(*snapshots(), raw_observations={"observations": [incomplete, stale]})
+        states = {row["fixture_id"]: row["state"] for row in result["findings"]}
+        self.assertEqual(states[19727555], "unknown_offer_evidence")
+        self.assertEqual(states[19725985], "unknown_offer_evidence")
+
+    def test_omitted_event_or_non_ml_market_scope_is_unknown(self):
+        omitted = raw(19727555, 14, [])
+        omitted["event_present"] = False
+        wrong_market = raw(19725985, 208, [])
+        wrong_market["markets_requested"] = ["Totals"]
+        result = run(*snapshots(), raw_observations={"observations": [omitted, wrong_market]})
         states = {row["fixture_id"]: row["state"] for row in result["findings"]}
         self.assertEqual(states[19727555], "unknown_offer_evidence")
         self.assertEqual(states[19725985], "unknown_offer_evidence")
