@@ -502,3 +502,35 @@ def test_compact_fixture_detail_storage_keeps_export_fields_without_raw_payloads
         for row in session.query(FixtureStatistic).filter_by(fixture_id=9001)
     )
     session.close()
+
+
+def test_lineup_detail_store_keeps_valued_and_null_provider_rows(tmp_path) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'source.sqlite'}", future=True)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, future=True)
+    session = Session()
+    payload = provider_payload()
+    payload["lineups"][0]["details"] = [
+        {"type_id": 119, "data": {"value": 90}},
+        {"type_id": 120, "data": {}},
+    ]
+    service = SyncService(client=object(), session=session)
+    service._store_fixture_raw(payload, full_detail=True, retain_raw=False)
+    session.commit()
+    first = {
+        row.type_id: row.value
+        for row in session.query(FixturePlayerStatistic).filter_by(fixture_id=9001, player_id=11)
+        if row.type_id in (119, 120)
+    }
+    assert first == {119: 90, 120: None}
+
+    payload["lineups"][0]["details"][0]["data"]["value"] = 45
+    service._store_fixture_raw(payload, full_detail=True, retain_raw=False)
+    session.commit()
+    second = {
+        row.type_id: row.value
+        for row in session.query(FixturePlayerStatistic).filter_by(fixture_id=9001, player_id=11)
+        if row.type_id in (119, 120)
+    }
+    assert second == {119: 45, 120: None}
+    session.close()
