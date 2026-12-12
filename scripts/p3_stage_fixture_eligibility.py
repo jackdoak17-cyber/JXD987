@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from jxd.db import get_engine, get_session
+from scripts.p3_identity_isolation import certify as certify_p3_isolation
 from scripts.sync_odds import (NEAR_KICKOFF_HOURS, filter_fixtures_by_priority,
                                load_fixtures, p3_eligibility_snapshot)
 
@@ -29,8 +30,12 @@ def event_dates_match_source(report: dict, scope: dict) -> bool:
             return False
         # An unresolved current-date probe cannot make a staged run reusable,
         # even if other fixtures have valid quote rows.
-        if row.get("matching_status") in {"identity_conflict", "identity_unresolved"}:
+        if row.get("matching_status") == "identity_unresolved":
             return False
+        if row.get("matching_status") == "identity_conflict":
+            if not report.get("identity_isolation_conflicts"):
+                return False
+            continue
         if row.get("matching_status") != "matched":
             continue
         fixture_id = str(row["fixture_id"])
@@ -73,7 +78,11 @@ def main() -> int:
     args = parser.parse_args()
     report = json.loads(args.report.read_text(encoding="utf-8"))
     scope = json.loads(args.scope_report.read_text(encoding="utf-8"))
-    if not event_dates_match_source(report, scope):
+    try:
+        conflicts = certify_p3_isolation(report, scope, datetime.now(timezone.utc))
+    except (TypeError, ValueError):
+        return 1
+    if report.get("identity_isolation_conflicts") != conflicts or not event_dates_match_source(report, scope):
         return 1
     engine = get_engine()
     session = get_session(engine)

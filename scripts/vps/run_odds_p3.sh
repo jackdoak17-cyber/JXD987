@@ -29,6 +29,7 @@ require_runtime_manifest_entries_or_exit "$0" \
   "scripts/p3_stage_evidence_freshness.py" \
   "scripts/fixture_placeholder_policy.py" \
   "scripts/p3_stage_fixture_eligibility.py" \
+  "scripts/p3_active_conflict_retry.py" \
   "scripts/reconcile_p3_fixture_scope.py" \
   "scripts/validate_odds_api_market_catalog.py" \
   "scripts/export_odds_to_supabase_psql.py" \
@@ -274,7 +275,15 @@ APPLY_COMMAND=$(printf \
   "${P3_STAGE}" "${ODDS_P3_STAGE_MAX_AGE_MINUTES}")
 run_with_global_lock_and_retry "${APPLY_COMMAND}"
 
+# A previously isolated fixture can age into P2/P1 before the providers fix
+# their dates. Retry only that exact fixture during this ordinary P3 entrant.
+RETRY_REPORT="${ODDS_P3_STAGE_DIR}/active-conflict-retry.json"
+python scripts/p3_active_conflict_retry.py \
+  --scope-report "${SCOPE_REPORT}" --report-out "${RETRY_REPORT}"
+
 export ODDS_SYNC_REPORT_PATH="${P3_REPORT}"
+export ODDS_P3_SOURCE_SCOPE_REPORT="${SCOPE_REPORT}"
+export ODDS_P3_ACTIVE_RETRY_REPORT="${RETRY_REPORT}"
 PUBLISH_ARGS=(python scripts/export_odds_to_supabase_psql.py \
   --leagues "${ODDS_LEAGUES}" \
   --days-back "${ODDS_EXPORT_DAYS_BACK}" \

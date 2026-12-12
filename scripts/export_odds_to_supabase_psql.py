@@ -2277,6 +2277,9 @@ def main() -> None:
         "atomic_quote_verification": (
             atomic_context.quote_report if atomic_context is not None else None
         ),
+        "atomic_identity_isolation": (
+            atomic_context.identity_report if atomic_context is not None else None
+        ),
         "fixture_delivery_odds_sync": (
             atomic_context.release_report if atomic_context is not None else None
         ),

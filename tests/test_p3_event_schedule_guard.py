@@ -68,6 +68,7 @@ def test_missing_schedule_or_event_date_fails_closed():
 
 def test_wrapper_checks_scope_before_replay_apply_and_publish():
     wrapper = (Path(__file__).resolve().parents[1] / "scripts/vps/run_odds_p3.sh").read_text()
-    assert wrapper.count("--scope-report") == 2
+    assert wrapper.count("--scope-report") == 3
+    assert "p3_active_conflict_retry.py" in wrapper
     assert 'APPLY_COMMAND=$(printf' in wrapper and '${ELIGIBILITY_COMMAND}' in wrapper
     assert 'VERIFICATION_HANDOFF_COMMAND' in wrapper

@@ -10,16 +10,22 @@ open until all publication checks pass.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import psycopg2
+
+try:
+    from .p3_identity_isolation import certify as certify_p3_isolation
+except ImportError:
+    from p3_identity_isolation import certify as certify_p3_isolation
 
 try:
     from .odds_delivery_quote_verification import (
@@ -125,6 +131,13 @@ class AtomicOddsPublication:
         self.moneyline_report: dict[str, Any] | None = None
         self.release_report: dict[str, Any] | None = None
         self.quote_report: dict[str, int] | None = None
+        self.identity_report: dict[str, Any] | None = None
+        self.identity_conflicts: list[dict[str, Any]] = []
+        self.identity_source_report: dict[str, Any] | None = None
+        self.identity_source_scope: dict[str, Any] | None = None
+        self.identity_active_before: dict[int, dict[str, Any]] = {}
+        self.identity_retry: dict[str, Any] | None = None
+        self.identity_retry_sha256: str | None = None
         self.phase_trace = PublicationPhaseTrace()
 
     def phase_step(self, name: str):
@@ -284,7 +297,9 @@ class AtomicOddsPublication:
             os.environ.get("ODDS_SYNC_REPORT_PATH", ""), datetime.now(timezone.utc), max_evidence_age_hours
         )
         coverage = moneyline.fetch_league_coverage(
-            self.connection, leagues, days_forward, min_price, max_price, placeholder_candidates
+            self.connection, leagues, days_forward, min_price, max_price, placeholder_candidates,
+            identity_conflicts=list({row["fixture_id"]: row for row in
+                                     [*self.identity_active_before.values(), *self.identity_conflicts]}.values()),
         )
         evidence, errors = moneyline.load_provider_evidence(
             reports, max_evidence_age_hours
@@ -304,6 +319,7 @@ class AtomicOddsPublication:
             "provider_report_paths": reports,
             "provider_report_max_age_hours": float(os.environ.get("MONEYLINE_PROVIDER_REPORT_MAX_AGE_HOURS", "6")),
             "placeholder_exclusion_candidates": placeholder_candidates,
+            "identity_conflict_exclusion_ids": sorted({*self.identity_active_before, *(row["fixture_id"] for row in self.identity_conflicts)}),
             "provider_evidence_fixture_count": len(evidence),
             "provider_evidence_errors": errors,
             "provider_gaps": gaps,
@@ -314,8 +330,275 @@ class AtomicOddsPublication:
         if not self.moneyline_report["ok"]:
             raise RuntimeError("moneyline coverage validation failed")
 
+    def _prepare_p3_identity(self) -> None:
+        report_path = Path(os.environ["ODDS_SYNC_REPORT_PATH"])
+        scope_path = Path(os.environ["ODDS_P3_SOURCE_SCOPE_REPORT"])
+        report_bytes = report_path.read_bytes()
+        report = json.loads(report_bytes)
+        scope = json.loads(scope_path.read_text(encoding="utf-8"))
+        conflicts = certify_p3_isolation(report, scope, datetime.now(timezone.utc))
+        if report.get("identity_isolation_conflicts") != conflicts:
+            raise RuntimeError("P3 identity isolation report differs from certified scope")
+        self.identity_source_report = report
+        self.identity_source_scope = scope
+        self.identity_conflicts = conflicts
+        with self.connection.cursor() as cur:
+            cur.execute("""select fixture_id, league_id, source_starting_at, provider_event_id,
+                                  provider_starting_at, source_observed_at, provider_observed_at,
+                                  source_scope_sha256, provider_report_sha256
+                           from public.fixture_odds_active_conflicts order by fixture_id""")
+            active_rows = cur.fetchall()
+        if len(active_rows) > 1:
+            raise RuntimeError("P3 active identity conflicts exceed the one-fixture isolation limit")
+        self.identity_active_before = {int(row[0]): dict(zip(
+            ("fixture_id", "league_id", "source_starting_at", "provider_event_id",
+             "provider_starting_at", "source_observed_at", "provider_observed_at",
+             "source_scope_sha256", "provider_report_sha256"), row)) for row in active_rows}
+        retry_path = os.environ.get("ODDS_P3_ACTIVE_RETRY_REPORT")
+        if retry_path:
+            retry_bytes = Path(retry_path).read_bytes()
+            retry_document = json.loads(retry_bytes)
+            retry_time = datetime.fromisoformat(str(retry_document["generated_at"]).replace("Z", "+00:00"))
+            if (retry_document.get("version") != 1 or retry_time.tzinfo is None
+                    or not timedelta(0) <= datetime.now(timezone.utc) - retry_time <= timedelta(minutes=30)
+                    or retry_document.get("active_fixture_ids") != sorted(self.identity_active_before)):
+                raise RuntimeError("P3 exact-fixture retry evidence is stale or mismatched")
+            self.identity_retry = retry_document.get("retry")
+            self.identity_retry_sha256 = hashlib.sha256(retry_bytes).hexdigest()
+        elif self.identity_active_before:
+            raise RuntimeError("P3 active conflict has no exact-fixture retry evidence")
+        self.identity_report = {
+            "source_scope_sha256": report["canonical_scope_sha256"],
+            "provider_report_sha256": hashlib.sha256(report_bytes).hexdigest(),
+            "source_observed_at": scope["observed_at"],
+            "provider_observed_at": report["generated_at"],
+            "conflict_fixture_ids": [row["fixture_id"] for row in conflicts],
+            "resolved_fixture_ids": [],
+            "deleted_conflict_odds_rows": 0,
+            "retried_fixture_ids": [],
+        }
+        # A fixture with no CSV rows has no exporter deletion scope. Remove its
+        # prior live odds explicitly, inside this same publication transaction.
+        with self.connection.cursor() as cur:
+            for conflict in conflicts:
+                source_start = datetime.fromisoformat(conflict["source_starting_at"]).replace(tzinfo=None)
+                cur.execute(
+                    """select exists (
+                         select 1 from public.fixtures f
+                         where f.id = %s and f.league_id = %s and f.starting_at = %s
+                           and upper(regexp_replace(coalesce(f.status, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
+                           and upper(regexp_replace(coalesce(f.status_code, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
+                           and f.home_score is null and f.away_score is null
+                           and f.home_ht_score is null and f.away_ht_score is null
+                       )""",
+                    (conflict["fixture_id"], conflict["league_id"], source_start),
+                )
+                if not cur.fetchone()[0]:
+                    raise RuntimeError("P3 conflicted fixture changed before atomic publication")
+                cur.execute(
+                    """delete from public.odds_outcomes o
+                       using public.fixtures f
+                       where o.fixture_id = f.id and f.id = %s and f.league_id = %s
+                         and f.starting_at = %s
+                         and upper(regexp_replace(coalesce(f.status, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
+                         and upper(regexp_replace(coalesce(f.status_code, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
+                         and f.home_score is null and f.away_score is null
+                         and f.home_ht_score is null and f.away_ht_score is null""",
+                    (conflict["fixture_id"], conflict["league_id"], source_start),
+                )
+                self.identity_report["deleted_conflict_odds_rows"] += cur.rowcount
+
+    @staticmethod
+    def _next_p3_tick(now: datetime) -> datetime:
+        for hours_ahead in range(0, 25):
+            candidate = (now + timedelta(hours=hours_ahead)).replace(minute=24, second=0, microsecond=0)
+            if candidate > now and candidate.hour in {1, 5, 9, 13, 17, 21}:
+                return candidate
+        raise RuntimeError("next P3 tick could not be determined")
+
+    @staticmethod
+    def _fresh_rollover_report(fixture_id: int, event_id: int, source_starting_at: object) -> tuple[str, int] | None:
+        """Require a current P1/P2 producer observation for a re-priced fixture."""
+        now = datetime.now(timezone.utc)
+        expected = datetime.fromisoformat(str(source_starting_at).replace("Z", "+00:00"))
+        if expected.tzinfo is None:
+            expected = expected.replace(tzinfo=timezone.utc)
+        for lane in ("p1", "p2"):
+            path = Path(os.environ.get(f"ODDS_{lane.upper()}_REPORT_PATH", f"/tmp/odds_sync_report_{lane}.json"))
+            try:
+                report = json.loads(path.read_text(encoding="utf-8"))
+                observed = datetime.fromisoformat(str(report["generated_at"]).replace("Z", "+00:00"))
+                if (report.get("priority") != lane or observed.tzinfo is None
+                        or not timedelta(0) <= now - observed <= timedelta(hours=6)
+                        or report.get("errors") or report.get("coverage_gaps") or report.get("market_parse_gaps")):
+                    continue
+                rows = [row for row in report.get("moneyline_coverage", []) if row.get("fixture_id") == fixture_id]
+                if len(rows) != 1:
+                    continue
+                row = rows[0]
+                event = row.get("event")
+                event_at = datetime.fromisoformat(str(event["date"]).replace("Z", "+00:00")) if isinstance(event, dict) else None
+                if (row.get("matching_status") == "matched" and row.get("event_id") == event_id
+                        and row.get("odds_response_status") == "received" and event_at is not None
+                        and event_at.tzinfo is not None and abs(event_at - expected) <= timedelta(hours=3)):
+                    supported = row.get("supported_moneyline_bookmakers")
+                    if not isinstance(supported, list) or not all(isinstance(value, str) for value in supported):
+                        continue
+                    return observed.isoformat(), len(supported)
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+        return None
+
+    def _record_p3_identity(self) -> None:
+        assert self.identity_report is not None and self.identity_source_report is not None and self.identity_source_scope is not None
+        report = self.identity_source_report
+        conflict_ids = {row["fixture_id"] for row in self.identity_conflicts}
+        now = datetime.now(timezone.utc)
+        next_tick = self._next_p3_tick(now)
+        coverage = {row["fixture_id"]: row for row in report["moneyline_coverage"]}
+        with self.connection.cursor() as cur:
+            for conflict in self.identity_conflicts:
+                cur.execute("select count(*) from public.odds_outcomes where fixture_id = %s", (conflict["fixture_id"],))
+                if int(cur.fetchone()[0]) != 0:
+                    raise RuntimeError("conflicted fixture retained canonical odds")
+                cur.execute(
+                    """insert into public.fixture_odds_identity_observations
+                       (fixture_id, league_id, state, source_starting_at, provider_event_id,
+                        provider_starting_at, source_observed_at, provider_observed_at,
+                        source_scope_sha256, provider_report_sha256, next_retry_at)
+                       values (%s, %s, 'conflict', %s, %s, %s, %s, %s, %s, %s, %s)""",
+                    (conflict["fixture_id"], conflict["league_id"], conflict["source_starting_at"],
+                     conflict["provider_event_id"], conflict["provider_starting_at"],
+                     conflict["source_observed_at"], conflict["provider_observed_at"],
+                     self.identity_report["source_scope_sha256"],
+                     self.identity_report["provider_report_sha256"], next_tick),
+                )
+            cur.execute("select fixture_id from public.fixture_odds_active_conflicts")
+            active_ids = {int(row[0]) for row in cur.fetchall()}
+            if len(active_ids) > 1:
+                raise RuntimeError("P3 active identity conflicts exceed the one-fixture isolation limit")
+            for fixture_id in sorted(active_ids - conflict_ids):
+                row = coverage.get(fixture_id)
+                prior = self.identity_active_before.get(fixture_id)
+                retry = self.identity_retry if isinstance(self.identity_retry, dict) and self.identity_retry.get("fixture_id") == fixture_id else None
+                source_start = self.identity_source_scope["canonical_p3_starting_at"].get(str(fixture_id))
+                source_observed = self.identity_report["source_observed_at"]
+                provider_observed = self.identity_report["provider_observed_at"]
+                scope_hash = self.identity_report["source_scope_sha256"]
+                provider_hash = self.identity_report["provider_report_sha256"]
+                resolution_reason = "matched_fresh_quote"
+                if row is None and prior is not None:
+                    cur.execute("""select league_id, starting_at, status, status_code, home_score, away_score
+                                   from public.fixtures where id = %s""", (fixture_id,))
+                    canonical = cur.fetchone()
+                    if canonical and int(canonical[0]) == int(prior["league_id"]):
+                        current_start = canonical[1].replace(tzinfo=timezone.utc) if canonical[1].tzinfo is None else canonical[1]
+                        source_start = current_start.isoformat()
+                        source_observed = retry.get("source_observed_at") if retry and retry.get("source_observed_at") else prior["source_observed_at"]
+                        provider_observed = retry.get("provider_observed_at") if retry and retry.get("provider_observed_at") else prior["provider_observed_at"]
+                        scope_hash = prior["source_scope_sha256"]
+                        provider_hash = self.identity_retry_sha256 if retry and self.identity_retry_sha256 else prior["provider_report_sha256"]
+                        if retry and retry.get("status") == "official_final" and \
+                                str(canonical[2]).upper() in {"FT", "AET", "PEN", "FT_PEN"} and \
+                                str(canonical[3]).upper() in {"FT", "AET", "PEN", "FT_PEN"} and \
+                                canonical[4] is not None and canonical[5] is not None and current_start <= now:
+                            cur.execute("select count(*) from public.odds_outcomes where fixture_id = %s", (fixture_id,))
+                            if int(cur.fetchone()[0]) == 0:
+                                row = {"league_id": prior["league_id"], "event_id": prior["provider_event_id"],
+                                       "event": {"date": prior["provider_starting_at"]},
+                                       "matching_status": "official_final", "odds_response_status": "empty"}
+                                resolution_reason = "official_final_no_odds"
+                        elif retry and retry.get("status") == "matched" and isinstance(retry.get("event"), dict):
+                            event = retry["event"]
+                            try:
+                                event_at = datetime.fromisoformat(str(event["date"]).replace("Z", "+00:00"))
+                                valid_event = (event_at.tzinfo is not None and abs(event_at - current_start) <= timedelta(hours=3)
+                                               and type(event.get("event_id")) is int)
+                            except (KeyError, TypeError, ValueError):
+                                valid_event = False
+                            if valid_event and retry.get("odds_response_status") == "empty":
+                                cur.execute("select count(*) from public.odds_outcomes where fixture_id = %s", (fixture_id,))
+                                if int(cur.fetchone()[0]) == 0:
+                                    row = {"league_id": prior["league_id"], "event_id": event["event_id"],
+                                           "event": {"date": event["date"]}, "matching_status": "matched",
+                                           "odds_response_status": "empty"}
+                                    resolution_reason = "matched_no_price"
+                            elif valid_event and retry.get("odds_response_status") == "received":
+                                p12_evidence = self._fresh_rollover_report(fixture_id, event["event_id"], current_start)
+                                if p12_evidence:
+                                    cur.execute("select count(*) from public.odds_outcomes where fixture_id = %s and market_key = any(%s)",
+                                                (fixture_id, list(CUSTOMER_MARKETS)))
+                                    live_customer_rows = int(cur.fetchone()[0])
+                                    if live_customer_rows or p12_evidence[1] == 0:
+                                        row = {"league_id": prior["league_id"], "event_id": event["event_id"],
+                                               "event": {"date": event["date"]}, "matching_status": "matched",
+                                               "odds_response_status": "received"}
+                                        provider_observed = p12_evidence[0]
+                                        if live_customer_rows == 0:
+                                            resolution_reason = "matched_no_price"
+                if not row or row.get("matching_status") not in {"matched", "official_final"} or row.get("odds_response_status") not in {"received", "empty"}:
+                    if prior is not None:
+                        cur.execute("""insert into public.fixture_odds_identity_observations
+                            (fixture_id, league_id, state, source_starting_at, provider_event_id,
+                             provider_starting_at, source_observed_at, provider_observed_at,
+                             source_scope_sha256, provider_report_sha256, next_retry_at)
+                            values (%s,%s,'retry',%s,%s,%s,%s,%s,%s,%s,%s)""",
+                            (fixture_id, prior["league_id"], source_start if retry and retry.get("status") in {"unmatched", "ambiguous", "matched", "official_final", "source_not_open"} else prior["source_starting_at"], prior["provider_event_id"],
+                             prior["provider_starting_at"], source_observed, provider_observed,
+                             scope_hash, provider_hash, next_tick))
+                        self.identity_report["retried_fixture_ids"].append(fixture_id)
+                    continue
+                if row["odds_response_status"] == "empty" and resolution_reason == "matched_fresh_quote":
+                    resolution_reason = "matched_no_price"
+                if row["odds_response_status"] == "empty":
+                    cur.execute("select count(*) from public.odds_outcomes where fixture_id = %s", (fixture_id,))
+                    if int(cur.fetchone()[0]) != 0:
+                        raise RuntimeError("no-price fixture retained stale canonical odds")
+                elif fixture_id in coverage:
+                    supported = row.get("supported_moneyline_bookmakers")
+                    if not isinstance(supported, list):
+                        raise RuntimeError("resolved fixture lacks supported-bookmaker evidence")
+                    if supported:
+                        cur.execute("select count(*) from public.odds_outcomes where fixture_id = %s and market_key = any(%s)",
+                                    (fixture_id, list(CUSTOMER_MARKETS)))
+                        if int(cur.fetchone()[0]) == 0:
+                            raise RuntimeError("resolved fixture dropped supported canonical odds")
+                cur.execute(
+                    """select count(*) from public.odds_outcomes o
+                       where o.fixture_id = %s and o.market_key = any(%s)
+                         and not exists (
+                           select 1 from public.odds_quote_verifications v
+                           where v.fixture_id = o.fixture_id and v.bookmaker_id = o.bookmaker_id
+                             and v.market_key = o.market_key and v.selection_key = o.selection_key
+                             and v.participant_type = coalesce(o.participant_type, 'team')
+                             and v.participant_id = coalesce(o.participant_id, 0)
+                             and v.line_key = coalesce(o.line, -9999::numeric)
+                             and v.price_decimal = o.price_decimal
+                             and v.source_last_updated_at is not distinct from o.last_updated_at
+                             and v.last_verified_at between %s::timestamptz - interval '5 minutes'
+                                                        and statement_timestamp() + interval '2 minutes'
+                         )""",
+                    (fixture_id, list(CUSTOMER_MARKETS), provider_observed),
+                )
+                if int(cur.fetchone()[0]) != 0:
+                    raise RuntimeError("resolved fixture has unverified canonical prices")
+                event = row["event"]
+                cur.execute(
+                    """insert into public.fixture_odds_identity_observations
+                       (fixture_id, league_id, state, resolution_reason, source_starting_at, provider_event_id,
+                        provider_starting_at, source_observed_at, provider_observed_at,
+                        source_scope_sha256, provider_report_sha256, next_retry_at)
+                       values (%s, %s, 'resolved', %s, %s, %s, %s, %s, %s, %s, %s, null)""",
+                    (fixture_id, row["league_id"], resolution_reason, source_start,
+                     row["event_id"], event["date"],
+                     source_observed, provider_observed, scope_hash, provider_hash),
+                )
+                self.identity_report["resolved_fixture_ids"].append(fixture_id)
+
     def before_commit(self) -> None:
         if self.mode == "p3":
+            with self.phase_step("identity_isolation_prepare"):
+                self._prepare_p3_identity()
             with self.phase_step("moneyline_validation"):
                 self._validate_p3_moneyline()
         with self.phase_step("release_reconcile"):
@@ -332,6 +615,9 @@ class AtomicOddsPublication:
             self.quote_report = record_claimed(self.connection, self.prepared)
         with self.phase_step("prior_usable_assert"):
             self._assert_prior_usable_remains_exact()
+        if self.mode == "p3":
+            with self.phase_step("identity_isolation_record"):
+                self._record_p3_identity()
 
     def mark_committed(self) -> None:
         self.committed = True

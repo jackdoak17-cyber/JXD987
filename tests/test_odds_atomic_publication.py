@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import subprocess
 import socket
@@ -10,7 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from scripts import export_odds_to_supabase_psql as exporter
 from scripts import odds_delivery_quote_verification as quotes
@@ -18,6 +19,30 @@ from scripts.odds_atomic_publication import AtomicOddsPublication
 
 
 class AtomicOddsPublicationTests(unittest.TestCase):
+    def test_p3_conflict_deletes_stale_live_odds_inside_publication_transaction(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "report.json"
+            scope_path = Path(directory) / "scope.json"
+            report_path.write_text(json.dumps({"identity_isolation_conflicts": [{"fixture_id": 1}]}))
+            scope_path.write_text(json.dumps({"observed_at": "2026-12-12T17:25:33Z"}))
+            cursor = MagicMock()
+            cursor.fetchone.return_value = (True,)
+            cursor.fetchall.return_value = []
+            cursor.rowcount = 2
+            connection = MagicMock()
+            connection.cursor.return_value.__enter__.return_value = cursor
+            publication = object.__new__(AtomicOddsPublication)
+            publication.connection = connection
+            conflict = {"fixture_id": 1, "league_id": 591, "source_starting_at": "2026-12-20T15:30:00+00:00"}
+            with patch.dict(os.environ, {"ODDS_SYNC_REPORT_PATH": str(report_path), "ODDS_P3_SOURCE_SCOPE_REPORT": str(scope_path)}), patch(
+                "scripts.odds_atomic_publication.certify_p3_isolation", return_value=[conflict]
+            ):
+                report_path.write_text(json.dumps({"identity_isolation_conflicts": [conflict], "canonical_scope_sha256": "a" * 64, "generated_at": "2026-12-12T17:26:33Z"}))
+                publication._prepare_p3_identity()
+            statements = [call.args[0] for call in cursor.execute.call_args_list]
+            self.assertTrue(any("delete from public.odds_outcomes" in statement and "using public.fixtures" in statement for statement in statements))
+            self.assertEqual(publication.identity_report["deleted_conflict_odds_rows"], 2)
+
     def test_invalid_atomic_export_mode_fails_before_opening_any_source(self) -> None:
         with patch.dict(os.environ, {"ODDS_ATOMIC_PUBLISH_MODE": "invalid"}), patch.object(
             sys, "argv", ["export_odds_to_supabase_psql.py"]
