@@ -783,16 +783,20 @@ def candidate_target_fixture_ids(
           end
         """
         live_query = f"""
-            select live.id,live.deadline_priority
+            select live.id,live.deadline_priority,live.league_id,live.season_id
               from (
                 select f.id, f.league_id, f.season_id,
                        {live_due} as due_at,
                        finish.finished_at,
                        f.detail_finish_evidence_at,
                        case
-                         when coalesce(finish.finished_at, f.detail_finish_evidence_at)
+                         when f.league_id in (8,9,82,301,384,564)
+                          and coalesce(finish.finished_at, f.detail_finish_evidence_at)
                               <= now() - interval '45 minutes' then 0
-                         else 1
+                         when f.league_id in (8,9,82,301,384,564) then 1
+                         when coalesce(finish.finished_at, f.detail_finish_evidence_at)
+                              <= now() - interval '45 minutes' then 2
+                         else 3
                        end as deadline_priority,
                        row_number() over (
                          partition by f.league_id, f.season_id
@@ -847,7 +851,10 @@ def candidate_target_fixture_ids(
         """
         with target_conn.cursor() as cur:
             cur.execute(live_query, [*params, requested])
-            live_candidates = [(int(row[0]), int(row[1])) for row in cur.fetchall()]
+            live_candidates = [
+                (int(row[0]), int(row[1]), int(row[2]), int(row[3]))
+                for row in cur.fetchall()
+            ]
 
         new_candidates = fetch_candidates(
             target_conn,
@@ -1077,12 +1084,32 @@ def candidate_target_fixture_ids(
         # The fifth window reserves ordinary progress only when no verified
         # finish is already close to its deadline. Urgent source confirmations
         # retain their bounded two-fixture prefix in every window.
-        urgent_live = [fixture_id for fixture_id, rank in live_candidates if rank == 0]
-        priority = (
-            urgent_live[:2]
+        live_pool = (
+            [row for row in live_candidates if row[1] in (0, 2)]
             if int(utc_now().timestamp()) // 900 % 5 == 4
-            else [fixture_id for fixture_id, _rank in live_candidates[:2]]
+            else live_candidates
         )
+        # The downstream projection cap is two cohorts. Fill those places
+        # from distinct due cohorts before allowing a second fixture from one
+        # cohort; otherwise a duplicate can hide another launch deadline.
+        priority = []
+        for tier in (
+            [row for row in live_pool if row[1] in (0, 1)],
+            [row for row in live_pool if row[1] in (2, 3)],
+        ):
+            seen_cohorts = {(row[2], row[3]) for row in live_pool if row[0] in priority}
+            for row in tier:
+                cohort = (row[2], row[3])
+                if cohort not in seen_cohorts:
+                    priority.append(row[0])
+                    seen_cohorts.add(cohort)
+                if len(priority) == 2:
+                    break
+            if len(priority) < 2:
+                priority.extend(row[0] for row in tier if row[0] not in priority)
+                priority = priority[:2]
+            if len(priority) == 2:
+                break
         priority_set = set(priority)
         selected = priority + [fixture_id for fixture_id in selected if fixture_id not in priority_set]
     return selected[:requested]
