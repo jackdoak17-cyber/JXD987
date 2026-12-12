@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Bring P3's separate SQLite fixture copy up to canonical provider evidence.
 
-Missing identities, drifted kickoffs, and outdated placeholder evidence are
-fetched by ID from SportMonks under the existing SQLite writer lock. Odds are
-never copied, and a remaining kickoff conflict blocks the odds fetch.
+Missing identities, kickoffs that change P3 ownership, and outdated placeholder
+evidence are fetched by ID from SportMonks under the existing SQLite writer
+lock. Other kickoff differences are reported for the stage date guard.
 """
 
 from __future__ import annotations
@@ -74,12 +74,16 @@ def local_kickoffs(db_path: str, ids: list[int]) -> dict[int, datetime | None]:
         }
 
 
+def _p3_time(kickoff: datetime | None, now: datetime) -> bool:
+    return kickoff is not None and timedelta(hours=24) < kickoff - now <= timedelta(days=14)
+
+
 def kickoff_drift_ids(source: dict[int, datetime | None],
-                      local: dict[int, datetime | None]) -> list[int]:
+                      local: dict[int, datetime | None], now: datetime) -> list[int]:
+    """Refresh only kickoff differences that change P3 ownership."""
     return sorted(fixture_id for fixture_id, kickoff in source.items()
                   if fixture_id in local and
-                  (kickoff is None or local[fixture_id] is None or
-                   abs(kickoff - local[fixture_id]) > KICKOFF_TOLERANCE))
+                  _p3_time(kickoff, now) != _p3_time(local[fixture_id], now))
 
 
 def _observed(value: object) -> datetime | None:
@@ -157,7 +161,13 @@ def main() -> int:
     refresh = evidence_refresh_ids(source_evidence,
                                    local_placeholder_evidence(_db_path(), p3_ids), now)
     local_before = local_kickoffs(_db_path(), source_ids)
-    drift = kickoff_drift_ids(source_kickoffs, local_before)
+    drift = kickoff_drift_ids(source_kickoffs, local_before, now)
+    same_scope_drift = sorted(
+        fixture_id for fixture_id, kickoff in source_kickoffs.items()
+        if fixture_id in local_before and fixture_id not in drift
+        and kickoff is not None and local_before[fixture_id] is not None
+        and abs(kickoff - local_before[fixture_id]) > KICKOFF_TOLERANCE
+    )
     requested = sorted(set(missing) | set(refresh) | set(drift))
     reconciled = 0
     over_budget = len(requested) > MAX_RECONCILE_IDS
@@ -176,7 +186,11 @@ def main() -> int:
     unresolved = sorted(set(source_ids) - local_ids(_db_path(), source_ids))
     provider_refresh_incomplete = over_budget or reconciled != len(requested)
     local_after = local_kickoffs(_db_path(), source_ids)
-    unresolved_kickoffs = kickoff_drift_ids(source_kickoffs, local_after)
+    unresolved_kickoffs = sorted(set(kickoff_drift_ids(source_kickoffs, local_after, now)) | {
+        fixture_id for fixture_id in drift
+        if source_kickoffs[fixture_id] is None or local_after.get(fixture_id) is None
+        or abs(source_kickoffs[fixture_id] - local_after[fixture_id]) > KICKOFF_TOLERANCE
+    })
     after = local_placeholder_evidence(_db_path(), p3_ids)
     unresolved_evidence = sorted(fixture_id for fixture_id in refresh if (
         fixture_id not in after or
@@ -192,6 +206,11 @@ def main() -> int:
         "placeholder_evidence_refresh_ids": refresh,
         "kickoff_drift_refresh_ids": drift,
         "unresolved_kickoff_drift_ids": unresolved_kickoffs,
+        "same_scope_kickoff_difference_ids": same_scope_drift,
+        "canonical_p3_starting_at": {
+            str(fixture_id): source_kickoffs[fixture_id].isoformat()
+            if source_kickoffs[fixture_id] else None for fixture_id in p3_ids
+        },
         "kickoff_drift_comparison": [
             {"fixture_id": fixture_id,
              "canonical_starting_at": source_kickoffs[fixture_id].isoformat() if source_kickoffs[fixture_id] else None,
