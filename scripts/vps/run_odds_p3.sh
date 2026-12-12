@@ -26,6 +26,8 @@ require_runtime_manifest_entries_or_exit "$0" \
   "scripts/reconcile_fixture_delivery_odds.py" \
   "scripts/validate_moneyline_coverage.py" \
   "scripts/p3_stage_evidence_freshness.py" \
+  "scripts/fixture_placeholder_policy.py" \
+  "scripts/p3_stage_fixture_eligibility.py" \
   "scripts/reconcile_p3_fixture_scope.py" \
   "scripts/validate_odds_api_market_catalog.py" \
   "scripts/export_odds_to_supabase_psql.py" \
@@ -197,14 +199,23 @@ if [[ "${stage_invalid}" -eq 0 && -f "${P3_REPORT}" ]]; then
   fi
 fi
 if [[ "${stage_invalid}" -eq 0 && -f "${P3_REPORT}" ]]; then
+  if ! python scripts/p3_stage_fixture_eligibility.py \
+    --report "${P3_REPORT}" --leagues "${ODDS_LEAGUES}" \
+    --days-back "${ODDS_SYNC_DAYS_BACK}" --days-forward "${DAYS_FORWARD}" \
+    --remaining-runtime-seconds "${ODDS_P3_PIPELINE_MAX_DURATION_SECONDS}"; then
+    stage_invalid=1
+  fi
+fi
+if [[ "${stage_invalid}" -eq 0 && -f "${P3_REPORT}" ]]; then
   if ! python - "${SCOPE_REPORT}" "${P3_REPORT}" <<'PY'
 import json
 import sys
 scope = json.load(open(sys.argv[1], encoding="utf-8"))
 provider = json.load(open(sys.argv[2], encoding="utf-8"))
-required_ids = set(scope["p3_fixture_ids"])
+excluded_ids = {row["fixture_id"] for row in provider["fixture_eligibility"]["excluded"]}
+required_ids = set(scope["p3_fixture_ids"]) - excluded_ids
 evidenced_ids = {row["fixture_id"] for row in provider["moneyline_coverage"]}
-sys.exit(0 if required_ids <= evidenced_ids else 1)
+sys.exit(0 if excluded_ids <= set(scope["p3_fixture_ids"]) and required_ids <= evidenced_ids else 1)
 PY
   then
     stage_invalid=1
@@ -251,8 +262,12 @@ else
   log_info "reusing complete P3 stages after an interrupted publish"
 fi
 
+printf -v ELIGIBILITY_COMMAND \
+  'python scripts/p3_stage_fixture_eligibility.py --report %q --leagues %q --days-back %q --days-forward %q --remaining-runtime-seconds %q' \
+  "${P3_REPORT}" "${ODDS_LEAGUES}" "${ODDS_SYNC_DAYS_BACK}" "${DAYS_FORWARD}" "${ODDS_P3_PIPELINE_MAX_DURATION_SECONDS}"
 APPLY_COMMAND=$(printf \
-  'python scripts/sync_odds.py --apply-stage %q --stage-max-age-minutes %q && python scripts/sync_odds.py --apply-stage %q --stage-max-age-minutes %q' \
+  '%s && python scripts/sync_odds.py --apply-stage %q --stage-max-age-minutes %q && python scripts/sync_odds.py --apply-stage %q --stage-max-age-minutes %q' \
+  "${ELIGIBILITY_COMMAND}" \
   "${HISTORY_STAGE}" "${ODDS_P3_STAGE_MAX_AGE_MINUTES}" \
   "${P3_STAGE}" "${ODDS_P3_STAGE_MAX_AGE_MINUTES}")
 run_with_global_lock_and_retry "${APPLY_COMMAND}"
@@ -281,8 +296,8 @@ printf -v PUBLISH_COMMAND '%q ' "${PUBLISH_ARGS[@]}"
 # The stable pending name is intentionally overwritten on a retry; the atomic
 # publisher restores failed claims and the P3 overlap lock prevents two P3
 # runs from racing this handoff.
-printf -v VERIFICATION_HANDOFF_COMMAND 'cp -- %q %q && ODDS_ATOMIC_PUBLISH_MODE=p3 %s' \
-  "${VERIFICATION_STAGE}" "${VERIFICATION_PENDING}" "${PUBLISH_COMMAND}"
+printf -v VERIFICATION_HANDOFF_COMMAND '%s && cp -- %q %q && ODDS_ATOMIC_PUBLISH_MODE=p3 %s' \
+  "${ELIGIBILITY_COMMAND}" "${VERIFICATION_STAGE}" "${VERIFICATION_PENDING}" "${PUBLISH_COMMAND}"
 run_with_global_lock_and_retry "${VERIFICATION_HANDOFF_COMMAND}"
 
 python scripts/odds_retention_psql.py \

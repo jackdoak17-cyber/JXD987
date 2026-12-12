@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 import psycopg2
 from psycopg2.extensions import parse_dsn
 from psycopg2.extras import Json, execute_values
+from scripts.fixture_placeholder_policy import expected_unresolved_placeholder
 
 
 LOG = logging.getLogger("refresh_fixture_delivery")
@@ -401,13 +402,7 @@ def classify_schedule(
                 "fixture_date": iso_date(row["starting_at"]), "reason": reasons[0],
                 "reasons": reasons, "home_team_id": teams[0], "away_team_id": teams[1],
                 "kickoff_passed": row["starting_at"] <= observed_at,
-                "expected_unresolved": (
-                    row.get("provider_placeholder") is True
-                    and row.get("provider_participant_placeholder") is True
-                    and isinstance(row.get("provider_observed_at"), datetime)
-                    and timedelta(0) <= observed_at - row["provider_observed_at"] <= timedelta(hours=36)
-                    and row["starting_at"] > observed_at
-                ),
+                "expected_unresolved": expected_unresolved_placeholder(row, observed_at),
             })
             continue
         eligible.append(row)

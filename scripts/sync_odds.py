@@ -34,6 +34,7 @@ from jxd.models import Base
 from jxd.odds_api_client import OddsApiClient, OddsApiError
 from scripts.odds_provider_run_metrics import summarize_fetch, write_run_metric
 from scripts.p3_report_handoff import write_report_atomic
+from scripts.fixture_placeholder_policy import POLICY_VERSION, expected_unresolved_placeholder
 from scripts.odds_quote_verification import (
     is_verifiable_quote_row,
     observation_from_row,
@@ -1251,6 +1252,7 @@ def load_fixtures(
                f.away_team_id,
                f.home_score,
                f.away_score,
+               f.extra,
                th.name as home_name,
                th.short_code as home_short,
                ta.name as away_name,
@@ -1288,6 +1290,14 @@ def load_fixtures(
             start_val = None
         home_alias = team_aliases(str(row.home_name or ""), str(row.home_short or ""))
         away_alias = team_aliases(str(row.away_name or ""), str(row.away_short or ""))
+        try:
+            extra = json.loads(row.extra) if isinstance(row.extra, str) else row.extra
+        except (TypeError, ValueError):
+            extra = None
+        extra = extra if isinstance(extra, dict) else {}
+        participants = extra.get("participants")
+        participant_flags = [item.get("placeholder") for item in participants
+                             if isinstance(item, dict)] if isinstance(participants, list) else []
         fixtures.append(
             {
                 "fixture_id": int(row.id),
@@ -1297,8 +1307,14 @@ def load_fixtures(
                 "status_code": row.status_code,
                 "home_team_id": row.home_team_id,
                 "away_team_id": row.away_team_id,
+                "home_team_name": row.home_name,
+                "away_team_name": row.away_name,
                 "home_score": row.home_score,
                 "away_score": row.away_score,
+                "provider_placeholder": extra.get("placeholder") if isinstance(extra.get("placeholder"), bool) else None,
+                "provider_participant_placeholder": any(flag is True for flag in participant_flags) if participant_flags else None,
+                "provider_observed_at": extra.get("_provider_observed_at"),
+                "has_provider_scores": bool(extra.get("scores")),
                 "home_alias": home_alias,
                 "away_alias": away_alias,
                 "has_complete_moneyline_odds": int(row.id) in complete_moneyline_fixture_ids,
@@ -1375,6 +1391,31 @@ def filter_fixtures_by_priority(
             )
             filtered.append(fixture)
     return filtered
+
+
+def p3_eligibility_snapshot(fixtures: List[Dict[str, object]], now: datetime) -> tuple[List[Dict[str, object]], Dict[str, object]]:
+    """Account for every P3 fixture before the league coverage guard runs."""
+    fields = ("fixture_id", "league_id", "starting_at", "status", "status_code",
+              "home_team_id", "away_team_id", "home_team_name", "away_team_name",
+              "home_score", "away_score", "provider_placeholder",
+              "provider_participant_placeholder", "provider_observed_at", "has_provider_scores")
+    rows = [{key: value.isoformat() if isinstance(value, datetime) else value
+             for key in fields for value in [fixture.get(key)]}
+            for fixture in sorted(fixtures, key=lambda item: int(item["fixture_id"]))]
+    digest = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+    excluded = sorted((fixture for fixture in fixtures if expected_unresolved_placeholder(fixture, now)),
+                      key=lambda item: int(item["fixture_id"]))
+    excluded_ids = {int(fixture["fixture_id"]) for fixture in excluded}
+    eligible = [fixture for fixture in fixtures if int(fixture["fixture_id"]) not in excluded_ids]
+    report = {
+        "policy_version": POLICY_VERSION,
+        "scope_sha256": digest,
+        "eligible_fixture_ids": sorted(int(fixture["fixture_id"]) for fixture in eligible),
+        "excluded": [{"fixture_id": int(fixture["fixture_id"]), "league_id": int(fixture["league_id"]),
+                      "reason": "fresh_provider_placeholder", "provider_observed_at": fixture["provider_observed_at"]}
+                     for fixture in excluded],
+    }
+    return eligible, report
 
 
 def estimate_api_calls_for_scope(
@@ -3783,6 +3824,11 @@ def main() -> None:
         before = len(fixtures)
         fixtures = filter_fixtures_by_priority(fixtures, args.priority)
         log.info("Priority filter=%s fixtures_in_scope=%s/%s", args.priority, len(fixtures), before)
+    p3_eligibility = None
+    if args.priority == "p3":
+        fixtures, p3_eligibility = p3_eligibility_snapshot(fixtures, datetime.now(timezone.utc))
+        log.info("P3 fixture eligibility: eligible=%s excluded_placeholders=%s",
+                 len(fixtures), len(p3_eligibility["excluded"]))
     if not fixtures:
         log.info("No fixtures found for odds window")
         if args.stage_out:
@@ -3792,6 +3838,16 @@ def main() -> None:
                 calendar_history=calendar_history,
             )
             writer.complete()
+        if args.verification_out and args.priority == "p3":
+            write_observation_document(
+                Path(args.verification_out),
+                run_id=f"p3-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-{os.getpid()}",
+                lane="p3", quotes=[],
+                offer_evidence=finish_offer_evidence(
+                    [], [], [], book_total=0, selection_total=0,
+                    fetch_failed=False, diagnostic_failed=False,
+                ),
+            )
         if args.report_out:
             report = {
                 "generated_at": utc_now_iso(),
@@ -3805,6 +3861,7 @@ def main() -> None:
                 "events_matched": 0,
                 "outcomes_written": 0,
                 "moneyline_coverage": [],
+                **({"fixture_eligibility": p3_eligibility} if p3_eligibility is not None else {}),
                 "errors": [],
             }
             if fixture_source_retrieval is not None:
@@ -4257,6 +4314,7 @@ def main() -> None:
             "events_matched": events_matched_total,
             "events_unmatched_samples": events_unmatched_samples,
             "moneyline_coverage": moneyline_coverage,
+            **({"fixture_eligibility": p3_eligibility} if p3_eligibility is not None else {}),
             "league_stats": league_stats,
             "outcomes_written": outcomes_total,
             "api_calls_total": api_calls_total,
