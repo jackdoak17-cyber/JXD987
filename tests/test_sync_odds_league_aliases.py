@@ -180,3 +180,46 @@ def test_settled_history_ignores_unrelated_live_catalogue_events() -> None:
         "aliases": ["england-premier-league"],
     }
     assert sync_odds.league_coverage_gap(result, calendar_history=True) is None
+
+
+def test_settled_exact_match_with_existing_complete_moneyline_is_not_a_new_fetch_gap(monkeypatch) -> None:
+    row = fixture()
+    row.update({
+        "fixture_id": 19744938,
+        "league_id": 567,
+        "starting_at": datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=2),
+        "home_alias": sync_odds.team_aliases("Las Palmas", None),
+        "away_alias": sync_odds.team_aliases("Celta Fortuna", None),
+        "has_complete_moneyline_odds": True,
+    })
+    provider_event = {
+        "id": 72477684,
+        "home": "UD Las Palmas",
+        "away": "RC Celta Fortuna",
+        "date": row["starting_at"].replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z"),
+        "status": "settled",
+    }
+    FakeOddsClient.responses = {"spain-laliga-2": [provider_event]}
+    FakeOddsClient.calls = []
+    monkeypatch.setattr(sync_odds, "OddsApiClient", FakeOddsClient)
+    result = sync_odds.fetch_league_odds_payload(
+        567, ["spain-laliga-2"], [row], "football", 1, 1, ["Bet365"], 0,
+    )
+    assert result.error is None
+    assert result.events_matched == 0
+    assert result.settled_prequoted_fixture_ids == {19744938}
+    assert result.moneyline_coverage[0]["event_id"] == 72477684
+    assert result.moneyline_coverage[0]["odds_response_status"] == "not_requested"
+    assert sync_odds.league_coverage_gap(result) is None
+    assert [path for path, _ in FakeOddsClient.calls] == ["events"]
+
+    unmatched = dict(row, fixture_id=19744939,
+        home_alias=sync_odds.team_aliases("Unrelated Home", None),
+        away_alias=sync_odds.team_aliases("Unrelated Away", None))
+    FakeOddsClient.calls = []
+    partial = sync_odds.fetch_league_odds_payload(
+        567, ["spain-laliga-2"], [row, unmatched], "football", 1, 1, ["Bet365"], 0,
+    )
+    assert partial.error is None
+    assert partial.settled_prequoted_fixture_ids == {19744938}
+    assert sync_odds.league_coverage_gap(partial)["reason"] == "provider_events_but_no_fixture_matches"
