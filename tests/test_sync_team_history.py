@@ -84,6 +84,24 @@ class TeamHistoryTests(unittest.TestCase):
         self.assertFalse(session.get(Season, 25583).is_current)
         self.assertTrue(session.get(Season, 28083).is_current)
 
+    def test_fixture_season_omissions_keep_known_name_and_current_flag(self):
+        service, session = make_service(FakeClient({}))
+        fixture = {"season_id": 28083, "league_id": 8}
+        session.add(Season(id=28083, league_id=8, name="2026/2027", is_current=True))
+        session.flush()
+
+        service._store_fixture_season(fixture)
+        service._store_fixture_season({**fixture, "season": {"name": " "}})
+        stored = session.get(Season, 28083)
+        self.assertEqual(stored.name, "2026/2027")
+        self.assertTrue(stored.is_current)
+
+        service._store_fixture_season({
+            **fixture, "season": {"name": "2026/27", "is_current": False, "current": True},
+        })
+        self.assertEqual(stored.name, "2026/27")
+        self.assertFalse(stored.is_current)
+
     def test_backfill_uses_team_endpoint_and_persists_season_metadata(self):
         now = datetime.utcnow()
         client = FakeClient({})
