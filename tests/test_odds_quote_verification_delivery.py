@@ -19,6 +19,22 @@ from scripts.odds_quote_verification import (
 
 class OddsQuoteVerificationDeliveryTests(unittest.TestCase):
     @staticmethod
+    def recorder_connection(*, matched: int, settled: bool = False, kickoff_passed: bool = False,
+                            fixture_present: bool = True,
+                            kickoff: datetime | None = None) -> MagicMock:
+        cursor = MagicMock()
+        cursor.__enter__.return_value = cursor
+        cursor.fetchall.return_value = (
+            [(19728194, kickoff or datetime.now(timezone.utc) + timedelta(days=1),
+              settled, kickoff_passed)] if fixture_present else []
+        )
+        cursor.fetchone.return_value = (1, matched, matched)
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        connection.cursor.return_value = cursor
+        return connection
+
+    @staticmethod
     def sqlite_database(directory: str, *, price: float = 5.0) -> Path:
         path = Path(directory) / "jxd.sqlite"
         with sqlite3.connect(path) as connection:
@@ -117,12 +133,7 @@ class OddsQuoteVerificationDeliveryTests(unittest.TestCase):
             evidence = pending / "p1.json"
             evidence.write_text(json.dumps(self.document()))
 
-            cursor = MagicMock()
-            cursor.__enter__.return_value = cursor
-            cursor.fetchone.return_value = (1, 0, 0)
-            connection = MagicMock()
-            connection.__enter__.return_value = connection
-            connection.cursor.return_value = cursor
+            connection = self.recorder_connection(matched=0)
 
             with patch("psycopg2.connect", return_value=connection):
                 with self.assertRaisesRegex(RuntimeError, "matched 0 of 1"):
@@ -130,6 +141,7 @@ class OddsQuoteVerificationDeliveryTests(unittest.TestCase):
 
             self.assertTrue(evidence.exists())
             self.assertFalse((Path(directory) / "processed" / evidence.name).exists())
+            self.assertIsNotNone(connection.__exit__.call_args.args[0])
 
     def test_complete_future_match_is_not_counted_as_superseded(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -139,12 +151,7 @@ class OddsQuoteVerificationDeliveryTests(unittest.TestCase):
             evidence = pending / "p1.json"
             evidence.write_text(json.dumps(self.document()))
 
-            cursor = MagicMock()
-            cursor.__enter__.return_value = cursor
-            cursor.fetchone.return_value = (1, 1, 1)
-            connection = MagicMock()
-            connection.__enter__.return_value = connection
-            connection.cursor.return_value = cursor
+            connection = self.recorder_connection(matched=1)
 
             with patch("psycopg2.connect", return_value=connection):
                 result = record_spool(Path(directory), "postgresql://test", sqlite_db, [8])
@@ -152,7 +159,7 @@ class OddsQuoteVerificationDeliveryTests(unittest.TestCase):
             self.assertEqual(result["matched"], 1)
             self.assertEqual(result["superseded"], 0)
 
-    def test_started_fixture_unmatched_frozen_quote_is_superseded(self) -> None:
+    def test_canonical_kickoff_passed_unmatched_frozen_quote_is_superseded(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             sqlite_db = self.sqlite_database(directory)
             with sqlite3.connect(sqlite_db) as connection:
@@ -165,12 +172,10 @@ class OddsQuoteVerificationDeliveryTests(unittest.TestCase):
             evidence = pending / "p1.json"
             evidence.write_text(json.dumps(self.document()))
 
-            cursor = MagicMock()
-            cursor.__enter__.return_value = cursor
-            cursor.fetchone.return_value = (1, 0, 0)
-            connection = MagicMock()
-            connection.__enter__.return_value = connection
-            connection.cursor.return_value = cursor
+            connection = self.recorder_connection(
+                matched=0, kickoff_passed=True,
+                kickoff=datetime.now(timezone.utc) - timedelta(minutes=1),
+            )
 
             with patch("psycopg2.connect", return_value=connection):
                 result = record_spool(Path(directory), "postgresql://test", sqlite_db, [8])
@@ -178,6 +183,87 @@ class OddsQuoteVerificationDeliveryTests(unittest.TestCase):
             self.assertEqual(result["superseded"], 1)
             self.assertFalse(evidence.exists())
             self.assertTrue((Path(directory) / "processed" / evidence.name).exists())
+
+    def test_pre_kickoff_observation_still_records_after_canonical_kickoff(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            sqlite_db = self.sqlite_database(directory)
+            pending = Path(directory) / "pending"
+            pending.mkdir()
+            document = self.document()
+            document["quotes"][0]["observed_at"] = (
+                datetime.now(timezone.utc) - timedelta(hours=2)
+            ).isoformat()
+            (pending / "a.json").write_text(json.dumps(document))
+            connection = self.recorder_connection(
+                matched=1, kickoff_passed=True,
+                kickoff=datetime.now(timezone.utc) - timedelta(hours=1),
+            )
+            with patch("psycopg2.connect", return_value=connection):
+                result = record_spool(Path(directory), "postgresql://test", sqlite_db, [8])
+            self.assertEqual((result["matched"], result["superseded"]), (1, 0))
+            self.assertTrue((Path(directory) / "processed" / "a.json").exists())
+
+    def test_canonical_settlement_overrides_stale_local_future_and_keeps_other_receipts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            sqlite_db = self.sqlite_database(directory)
+            with sqlite3.connect(sqlite_db) as connection:
+                connection.execute("insert into fixtures values (19744939,8,?)", (
+                    (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+                ))
+                connection.execute(
+                    "insert into odds_outcomes values (19744939,2,'moneyline','home','team',51,null,5,?)",
+                    ("2026-12-12T14:47:24Z",),
+                )
+            document = self.document()
+            stale_local_future = {**document["quotes"][0], "fixture_id": 19744939,
+                                  "source_last_updated_at": "2026-12-12T14:47:24Z"}
+            document["quotes"].append(stale_local_future)
+            pending = Path(directory) / "pending"
+            pending.mkdir()
+            (pending / "mixed.json").write_text(json.dumps(document))
+            connection = self.recorder_connection(matched=1)
+            cursor = connection.cursor.return_value
+            cursor.fetchall.return_value = [
+                (19728194, datetime.now(timezone.utc) + timedelta(days=1), False, False),
+                (19744939, datetime.now(timezone.utc) - timedelta(hours=1), True, True),
+            ]
+            cursor.fetchone.return_value = (1, 1, 1)
+            with patch("psycopg2.connect", return_value=connection):
+                result = record_spool(Path(directory), "postgresql://test", sqlite_db, [8])
+            self.assertEqual((result["matched"], result["superseded"]), (1, 1))
+            self.assertEqual(cursor.execute.call_count, 2)
+            connection.set_session.assert_called_once_with(isolation_level="REPEATABLE READ")
+
+    def test_real_mismatch_stays_pending_and_later_file_advances(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            sqlite_db = self.sqlite_database(directory)
+            pending = Path(directory) / "pending"
+            pending.mkdir()
+            first = self.document()
+            later = {**first, "run_id": "p1-20261021T121500-456"}
+            (pending / "a.json").write_text(json.dumps(first))
+            (pending / "b.json").write_text(json.dumps(later))
+            blocked = self.recorder_connection(matched=0)
+            valid = self.recorder_connection(matched=1)
+            with patch("psycopg2.connect", side_effect=[blocked, valid]):
+                with self.assertRaisesRegex(RuntimeError, '"failed_files": 1.*"files": 1.*"matched": 1.*matched 0 of 1'):
+                    record_spool(Path(directory), "postgresql://test", sqlite_db, [8])
+            self.assertTrue((pending / "a.json").exists())
+            self.assertTrue((Path(directory) / "processed" / "b.json").exists())
+            self.assertIsNotNone(blocked.__exit__.call_args.args[0])
+            self.assertIsNone(valid.__exit__.call_args.args[0])
+
+    def test_absent_canonical_fixture_does_not_become_settled(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            sqlite_db = self.sqlite_database(directory)
+            pending = Path(directory) / "pending"
+            pending.mkdir()
+            (pending / "a.json").write_text(json.dumps(self.document()))
+            connection = self.recorder_connection(matched=1, fixture_present=False)
+            with patch("psycopg2.connect", return_value=connection):
+                with self.assertRaisesRegex(RuntimeError, "canonical fixture lookup incomplete"):
+                    record_spool(Path(directory), "postgresql://test", sqlite_db, [8])
+            self.assertTrue((pending / "a.json").exists())
 
 
 if __name__ == "__main__":

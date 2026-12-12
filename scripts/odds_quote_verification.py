@@ -11,10 +11,16 @@ import os
 import re
 import sqlite3
 import socket
+from contextlib import closing
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
+
+try:
+    from .export_odds_to_supabase_psql import SETTLED_FIXTURE_STATUSES_SQL
+except ImportError:  # Direct invocation from scripts/vps/run_odds_delivery.sh.
+    from export_odds_to_supabase_psql import SETTLED_FIXTURE_STATUSES_SQL
 
 SCHEMA_VERSION = 1
 SOURCE = "odds_api_provider_response"
@@ -244,36 +250,42 @@ def current_customer_quotes(
 
 
 def partition_customer_quotes(
-    sqlite_db: Path,
-    quotes: List[Dict[str, Any]],
-    league_ids: List[int],
+    connection,
+    eligible: List[Dict[str, Any]],
 ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Separate mutable future quotes from fixtures whose publication is frozen."""
-    eligible = current_customer_quotes(sqlite_db, quotes, league_ids)
+    """Use the exporter's canonical fixture state and kickoff for this batch."""
     fixture_ids = sorted({int(quote["fixture_id"]) for quote in eligible})
-    kickoffs: Dict[int, datetime] = {}
-    uri = f"file:{sqlite_db.resolve(strict=True)}?mode=ro"
-    with sqlite3.connect(uri, uri=True) as connection:
+    fixture_state: Dict[int, tuple[bool, datetime | None]] = {}
+    with connection.cursor() as cursor:
         for offset in range(0, len(fixture_ids), 400):
             chunk = fixture_ids[offset : offset + 400]
-            slots = ",".join("?" for _ in chunk)
-            for fixture_id, starting_at in connection.execute(
-                f"select id, starting_at from fixtures where id in ({slots})", chunk,
-            ):
-                try:
-                    parsed = datetime.fromisoformat(str(starting_at).replace("Z", "+00:00"))
-                    if parsed.tzinfo is None:
-                        parsed = parsed.replace(tzinfo=timezone.utc)
-                    kickoffs[int(fixture_id)] = parsed.astimezone(timezone.utc)
-                except (TypeError, ValueError):
-                    # Unknown kickoff stays in the strict future group.
-                    continue
-    now = utc_now()
-    frozen_fixture_ids = {
-        fixture_id for fixture_id, kickoff in kickoffs.items() if kickoff <= now
-    }
-    frozen = [quote for quote in eligible if int(quote["fixture_id"]) in frozen_fixture_ids]
-    future = [quote for quote in eligible if int(quote["fixture_id"]) not in frozen_fixture_ids]
+            cursor.execute(f"""
+                select f.id, f.starting_at,
+                  (upper(regexp_replace(coalesce(f.status, ''), '[^A-Z0-9]+', '_', 'g'))
+                       in ({SETTLED_FIXTURE_STATUSES_SQL})
+                   or upper(regexp_replace(coalesce(f.status_code, ''), '[^A-Z0-9]+', '_', 'g'))
+                       in ({SETTLED_FIXTURE_STATUSES_SQL})
+                   or (f.home_score is not null and f.away_score is not null
+                       and f.starting_at < (now() at time zone 'utc'))) as is_settled,
+                  (f.starting_at <= now()) as kickoff_passed
+                from public.fixtures f where f.id = any(%s)
+                """, (chunk,))
+            rows = cursor.fetchall()
+            found = {int(row[0]) for row in rows}
+            if found != set(chunk):
+                raise RuntimeError(f"canonical fixture lookup incomplete: {len(found)} of {len(chunk)}")
+            for fixture_id, kickoff, settled, kickoff_passed in rows:
+                if (settled or kickoff_passed) and kickoff is None:
+                    raise RuntimeError(f"canonical kickoff unavailable for frozen fixture {fixture_id}")
+                fixture_state[int(fixture_id)] = (bool(settled or kickoff_passed), kickoff)
+    future = []
+    frozen = []
+    for quote in eligible:
+        is_frozen, kickoff = fixture_state[int(quote["fixture_id"])]
+        if not is_frozen:
+            future.append(quote)
+        elif datetime.fromisoformat(_timestamp_key(quote["observed_at"])) < kickoff:
+            frozen.append(quote)
     return future, frozen
 
 
@@ -318,8 +330,11 @@ def record_spool(
         original = pending / original_name
         if not original.exists():
             os.replace(claimed, original)
-    totals = {"files": 0, "observed": 0, "superseded": 0, "supplied": 0, "matched": 0, "written": 0}
+    totals = {"files": 0, "observed": 0, "superseded": 0, "supplied": 0,
+              "matched": 0, "written": 0, "failed_files": 0, "failed_observed": 0}
+    failures = []
     for path in sorted((*pending.glob("*.json"), *pending.glob("*.json.gz"))):
+        observed = []
         claimed = path.with_name(f".{path.name}.processing-{socket.gethostname()}-{os.getpid()}")
         try:
             os.replace(path, claimed)
@@ -328,9 +343,11 @@ def record_spool(
         try:
             document = load_document(claimed)
             observed = validate_document(document)
-            future, frozen = partition_customer_quotes(sqlite_db, observed, league_ids)
+            eligible = current_customer_quotes(sqlite_db, observed, league_ids)
             frozen_matched = 0
-            with psycopg2.connect(database_url, connect_timeout=10) as connection:
+            with closing(psycopg2.connect(database_url, connect_timeout=10)) as connection, connection:
+                connection.set_session(isolation_level="REPEATABLE READ")
+                future, frozen = partition_customer_quotes(connection, eligible)
                 result = {"supplied": 0, "matched": 0, "written": 0}
                 if future:
                     future_result = record_document(connection, {**document, "quotes": future})
@@ -352,9 +369,14 @@ def record_spool(
             totals["superseded"] += len(observed) - len(future) - frozen_matched
             for key in ("supplied", "matched", "written"):
                 totals[key] += result[key]
-        except Exception:
+        except Exception as exc:
             os.replace(claimed, path)
-            raise
+            totals["failed_files"] += 1
+            totals["failed_observed"] += len(observed)
+            failures.append(f"{path.name}: {type(exc).__name__}: {exc}")
+            continue
+    if failures:
+        raise RuntimeError(f"quote verification incomplete totals={json.dumps(totals, sort_keys=True)}; failures={' | '.join(failures)}")
     cutoff = utc_now() - timedelta(hours=48)
     for path in (*processed.glob("*.json"), *processed.glob("*.json.gz")):
         if datetime.fromtimestamp(path.stat().st_mtime, timezone.utc) < cutoff:
