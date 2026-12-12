@@ -35,6 +35,7 @@ required_runtime_entries=(
   "scripts/sync_official_standings.py"
   "scripts/fixture_delivery_dirty_state.py"
   "scripts/reconcile_fixture_delivery_odds.py"
+  "scripts/fixture_odds_receipts.py"
   "scripts/vps/run_odds_delivery.sh"
   "scripts/vps/run_p3.sh"
   "scripts/vps/run_postmatch_settlement.sh"

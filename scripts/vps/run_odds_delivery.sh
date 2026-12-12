@@ -8,6 +8,7 @@ source "${ODDS_DELIVERY_RUNTIME}/scripts/vps/common.sh"
 verify_runtime_manifest_or_exit "${ODDS_DELIVERY_RUNTIME}/scripts/vps/run_odds_p3.sh"
 require_runtime_manifest_entries_or_exit "$0" "scripts/export_odds_to_supabase_psql.py"
 require_runtime_manifest_entries_or_exit "$0" "scripts/reconcile_fixture_delivery_odds.py"
+require_runtime_manifest_entries_or_exit "$0" "scripts/fixture_odds_receipts.py"
 require_runtime_manifest_entries_or_exit "$0" "scripts/odds_quote_verification.py"
 require_runtime_manifest_entries_or_exit "$0" "scripts/validate_odds_delivery_source.py"
 export REPO_ROOT
@@ -31,6 +32,7 @@ from pathlib import Path
 for path in (
     Path("scripts/export_odds_to_supabase_psql.py"),
     Path("scripts/reconcile_fixture_delivery_odds.py"),
+    Path("scripts/fixture_odds_receipts.py"),
     Path("scripts/odds_quote_verification.py"),
     Path("scripts/validate_odds_delivery_source.py"),
 ):

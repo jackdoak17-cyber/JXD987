@@ -243,6 +243,7 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
             patch.object(publisher, "connection", return_value=conn),
             patch.object(publisher, "try_lock_refresh_publication", return_value=True),
             patch.object(publisher, "validate_delivery_schema"),
+            patch("scripts.fixture_source_generation.lock_source_writes"),
             patch.object(publisher, "verify_fixture_source_freshness", return_value={
                 "verified_at": (now - timedelta(hours=7)).isoformat(),
             }),
@@ -277,7 +278,8 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
         pin_expires_at = datetime(2026, 10, 7, 14, 1, tzinfo=UTC)
         cursor.fetchone.side_effect = [("run-id",)] * 3 + [(pin_expires_at,)]
 
-        record_verified_noop(
+        with patch.object(publisher, "require_matching_receipt", return_value=(30, "a" * 64)):
+          record_verified_noop(
             cursor,
             "00000000-0000-4000-8000-000000000001",
             datetime(2026, 10, 7, tzinfo=UTC).date(),
@@ -289,7 +291,7 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
             {"schedule": 10, "metrics": 880, "odds": 30},
             pin_expires_at,
             report,
-        )
+          )
 
         queries = "\n".join(str(call.args[0]) for call in cursor.execute.call_args_list)
         self.assertNotIn("insert into public.fixture_delivery_schedule", queries)
@@ -349,12 +351,14 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
         cursor = Mock()
         cursor.rowcount = 1
 
-        publish_release(
-            cursor,
-            "00000000-0000-4000-8000-000000000001",
-            {"schedule": 1, "metrics": 44, "odds": 0},
-            datetime(2026, 8, 22, tzinfo=UTC),
-        )
+        with patch.object(publisher, "record_receipt"):
+            publish_release(
+                cursor,
+                "00000000-0000-4000-8000-000000000001",
+                {"schedule": 1, "metrics": 44, "odds": 0},
+                datetime(2026, 8, 22, tzinfo=UTC),
+                source_freshness={"generation_id": "test-generation"},
+            )
 
         self.assertEqual(cursor.execute.call_count, 2)
         queries = [call.args[0] for call in cursor.execute.call_args_list]
@@ -364,12 +368,14 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
     def test_full_publication_persists_source_evidence(self) -> None:
         cursor = Mock()
         cursor.rowcount = 1
-        evidence = {"verified_at": "2026-11-08T15:33:53+00:00", "max_age_minutes": 540}
-        publish_release(
-            cursor, "release-id", {"schedule": 1}, None,
-            semantic_fingerprint={"sha256": "abc"},
-            source_freshness=evidence,
-        )
+        evidence = {"verified_at": "2026-11-08T15:33:53+00:00", "max_age_minutes": 540,
+                    "generation_id": "test-generation"}
+        with patch.object(publisher, "record_receipt"):
+            publish_release(
+                cursor, "release-id", {"schedule": 1}, None,
+                semantic_fingerprint={"sha256": "abc"},
+                source_freshness=evidence,
+            )
         metadata = json.loads(cursor.execute.call_args_list[0].args[1][-2])
         self.assertEqual(metadata["last_source_freshness_evidence"], evidence)
 
@@ -392,14 +398,13 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
         cursor.execute.side_effect = execute
         report = {}
 
-        finalize_release(
-            connection,
-            cursor,
-            "00000000-0000-4000-8000-000000000001",
-            {"schedule": 1, "metrics": 44, "odds": 0},
-            datetime(2026, 8, 22, tzinfo=UTC),
-            report,
-        )
+        with patch.object(publisher, "record_receipt"):
+            finalize_release(
+                connection, cursor, "00000000-0000-4000-8000-000000000001",
+                {"schedule": 1, "metrics": 44, "odds": 0},
+                datetime(2026, 8, 22, tzinfo=UTC), report,
+                source_freshness={"generation_id": "test-generation"},
+            )
 
         self.assertEqual(connection.commit.call_count, 1)
         connection.rollback.assert_called_once_with()
@@ -414,14 +419,13 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
         cursor.fetchone.return_value = (3,)
         report = {}
 
-        finalize_release(
-            connection,
-            cursor,
-            "00000000-0000-4000-8000-000000000001",
-            {"schedule": 1, "metrics": 44, "odds": 0},
-            datetime(2026, 8, 22, tzinfo=UTC),
-            report,
-        )
+        with patch.object(publisher, "record_receipt"):
+            finalize_release(
+                connection, cursor, "00000000-0000-4000-8000-000000000001",
+                {"schedule": 1, "metrics": 44, "odds": 0},
+                datetime(2026, 8, 22, tzinfo=UTC), report,
+                source_freshness={"generation_id": "test-generation"},
+            )
 
         self.assertEqual(connection.commit.call_count, 2)
         connection.rollback.assert_not_called()

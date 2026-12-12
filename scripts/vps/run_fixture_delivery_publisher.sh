@@ -12,7 +12,8 @@ require_runtime_manifest_entries_or_exit "$0" \
   "scripts/fixture_core_contract.py" \
   "scripts/fixture_source_generation.py" \
   "scripts/fixture_delivery_dirty_state.py" \
-  "scripts/refresh_fixture_delivery.py"
+  "scripts/refresh_fixture_delivery.py" \
+  "scripts/fixture_odds_receipts.py"
 
 if [[ -f "${REPO_ROOT}/.env" ]]; then
   set -a

@@ -104,6 +104,18 @@ class FixtureDeliveryNoopPostgresTests(unittest.TestCase):
                   release_id uuid not null,
                   fixture_id bigint not null
                 );
+                create function operations.fixture_odds_fingerprint(p_release_id uuid)
+                returns table(row_count bigint, content_sha256 text, source_sha256 text)
+                language sql stable as $$
+                  select count(*)::bigint,
+                    encode(sha256(convert_to(coalesce(jsonb_agg(fixture_id order by fixture_id)::text,'[]'),'UTF8')),'hex'),
+                    encode(sha256(convert_to(coalesce(jsonb_agg(fixture_id order by fixture_id)::text,'[]'),'UTF8')),'hex')
+                  from public.fixture_delivery_odds where release_id=p_release_id;
+                $$;
+                create table public.fixture_delivery_odds_receipts (
+                  id bigint generated always as identity primary key,
+                  release_id uuid not null, row_count bigint not null, content_sha256 text not null
+                );
                 """
             )
 
@@ -122,7 +134,8 @@ class FixtureDeliveryNoopPostgresTests(unittest.TestCase):
         with self.conn.cursor() as cur:
             cur.execute(
                 """
-                truncate operations.pipeline_job_runs,
+                truncate public.fixture_delivery_odds_receipts,
+                         operations.pipeline_job_runs,
                          public.fixture_delivery_refresh_runs,
                          public.fixture_delivery_odds,
                          public.fixture_delivery_metrics,
@@ -154,6 +167,15 @@ class FixtureDeliveryNoopPostgresTests(unittest.TestCase):
                 cur,
                 "insert into public.fixture_delivery_metrics values %s",
                 metric_rows,
+            )
+            cur.execute(
+                """
+                insert into public.fixture_delivery_odds_receipts
+                  (release_id,row_count,content_sha256)
+                select %s, row_count, content_sha256
+                  from operations.fixture_odds_fingerprint(%s::uuid)
+                """,
+                (RELEASE_ID, RELEASE_ID),
             )
 
     def test_verified_noop_renews_same_complete_release_without_projection_writes(self) -> None:
@@ -214,6 +236,26 @@ class FixtureDeliveryNoopPostgresTests(unittest.TestCase):
         self.assertTrue(report["verified_noop"])
         self.assertEqual(report["projection_rows_written"], 0)
         self.assertEqual(report["projection_rows_verified"]["metrics"], 88)
+
+    def test_noop_cannot_create_a_missing_receipt_or_renew_a_changed_projection(self) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute("select pin_expires_at from public.fixture_delivery_releases where id=%s", (RELEASE_ID,))
+            before = cur.fetchone()[0]
+            cur.execute("delete from public.fixture_delivery_odds_receipts where release_id=%s", (RELEASE_ID,))
+            with self.assertRaisesRegex(RuntimeError, "receipt missing"):
+                record_verified_noop(cur, RELEASE_ID, date(2026, 10, 20), date(2026, 12, 2),
+                    1, 1, {}, {}, {"schedule": 1, "metrics": 88, "odds": 0},
+                    datetime.now(UTC) + timedelta(hours=2), {"components": {}})
+            cur.execute("select pin_expires_at from public.fixture_delivery_releases where id=%s", (RELEASE_ID,))
+            self.assertEqual(cur.fetchone()[0], before)
+            cur.execute("insert into public.fixture_delivery_odds_receipts (release_id,row_count,content_sha256) values (%s,0,%s)",
+                (RELEASE_ID, "0" * 64))
+            with self.assertRaisesRegex(RuntimeError, "changed after its receipt"):
+                record_verified_noop(cur, RELEASE_ID, date(2026, 10, 20), date(2026, 12, 2),
+                    1, 1, {}, {}, {"schedule": 1, "metrics": 88, "odds": 0},
+                    datetime.now(UTC) + timedelta(hours=2), {"components": {}})
+            cur.execute("select pin_expires_at from public.fixture_delivery_releases where id=%s", (RELEASE_ID,))
+            self.assertEqual(cur.fetchone()[0], before)
 
     def test_stale_source_cannot_renew_the_release(self) -> None:
         with self.conn.cursor() as cur:

@@ -14,6 +14,7 @@ scripts/export_odds_to_supabase_psql.py
 scripts/odds_quote_verification.py
 scripts/validate_odds_delivery_source.py
 scripts/reconcile_fixture_delivery_odds.py
+scripts/fixture_odds_receipts.py
 scripts/export_to_supabase.py
 scripts/fixture_detail_export_policy.py
 scripts/refresh_fixture_delivery.py
