@@ -90,3 +90,54 @@ def test_failed_install_restores_exact_cron_and_clears_owned_hold(tmp_path, monk
     assert cutover.execute("install", cutover.guard.digest(before), cutover.guard.digest(after),
                            target, old, new, **kwargs) == "installed"
     assert current == after and not hold.exists()
+
+
+def test_uncertain_result_holds_cron_until_exact_recovery(tmp_path, monkeypatch):
+    old, new, worker = (tmp_path / name for name in ("old", "new", "worker"))
+    for path in (old, new, worker):
+        path.mkdir()
+    before, after = schedules(old, new, worker)
+    target = tmp_path / "reviewed"
+    target.write_bytes(after)
+    target.chmod(0o600)
+    frozen = tmp_path / "frozen"
+    frozen.write_bytes(before)
+    frozen.chmod(0o600)
+    hold = tmp_path / "cron-transition.hold"
+    monkeypatch.setattr(cutover, "HOLD", hold)
+    monkeypatch.setattr(cutover.guard, "verify_endpoint", lambda _path: None)
+    monkeypatch.setattr(cutover.guard, "open_lock", lambda *_args, **_kwargs: 9)
+    monkeypatch.setattr(cutover.guard, "recheck_barrier", lambda *_args: None)
+    monkeypatch.setattr(cutover.guard, "sync_directory", lambda *_args: None)
+    monkeypatch.setattr(cutover.fcntl, "flock", lambda *_args: None)
+    current = before
+
+    def read():
+        return current
+
+    def uncertain(_value):
+        nonlocal current
+        current = b"unexpected crontab\n"
+        return 1, current
+
+    kwargs = dict(owner=tmp_path.stat().st_uid, read=read, write=uncertain,
+                  acquire=lambda *_args: {}, process_check=lambda: None)
+    with pytest.raises(ValueError, match="held"):
+        cutover.execute("install", cutover.guard.digest(before), cutover.guard.digest(after),
+                        target, old, new, **kwargs)
+    assert hold.exists() and current == b"unexpected crontab\n"
+
+    def restore(value):
+        nonlocal current
+        current = value
+        return 0, current
+
+    kwargs["write"] = restore
+    with pytest.raises(ValueError, match="unrecognized source cron"):
+        cutover.execute("recover", cutover.guard.digest(before), cutover.guard.digest(after),
+                        frozen, old, new, **kwargs)
+    assert hold.exists()
+    current = after
+    assert cutover.execute("recover", cutover.guard.digest(before), cutover.guard.digest(after),
+                           frozen, old, new, **kwargs) == "recovered"
+    assert current == before and not hold.exists()
