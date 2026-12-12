@@ -40,6 +40,7 @@ for path in (
 
 import reconcile_fixture_delivery_odds  # noqa: F401, E402
 PY
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${REPO_ROOT}" python scripts/reconcile_fixture_delivery_odds.py --help >/dev/null
   DELIVERY_DB_PATH="${ODDS_DELIVERY_DB_PATH:-${JXD_DB_PATH:-}}"
   if [[ -z "${DELIVERY_DB_PATH}" || "${DELIVERY_DB_PATH}" != /* ]]; then
     log_error "odds delivery requires an explicit absolute ODDS_DELIVERY_DB_PATH"
@@ -56,6 +57,7 @@ export ODDS_SYNC_LOCK_RETRY_DELAY_SECONDS=15
 CHAIN_COMMAND=$(cat <<'CHAIN'
 set -euo pipefail
 cd "${REPO_ROOT}"
+export PYTHONPATH="${REPO_ROOT}"
 source .venv/bin/activate
 set -a
 source .env

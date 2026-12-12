@@ -49,7 +49,7 @@ a1b2e580c78cc5cbc26705c9144fd6b4d2d2b05b  scripts/rest_preflight.py
 249534958e7ac4a522ee7d437fcb007f08e822d6  scripts/fixture_core_contract.py
 4e7c392153edfed758050e4f198051db31d760b0  scripts/fixture_source_generation.py
 8038ed60b7cd8dba7abe7714f2c50fa4899e466c  scripts/vps/common.sh
-9e9d5528f4bf9f8a698eccc8b949a353497067c5  scripts/vps/run_odds_delivery.sh
+c47ccdb9149964838be2bd239896576700d0cf55  scripts/vps/run_odds_delivery.sh
 9e146980eabe49848ee80d4ad87d7afe9df6f58d  scripts/vps/run_p1.sh
 471f5e0abb03ab23e541da65412a568c49cf9e62  scripts/vps/run_p2.sh
 ab0790293d39ae522fbb6c2da146524193fedd53  scripts/vps/run_p3.sh
