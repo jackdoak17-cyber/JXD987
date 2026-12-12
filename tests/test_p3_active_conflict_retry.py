@@ -56,6 +56,15 @@ def test_wrong_date_keeps_hold_and_final_fixture_needs_no_odds_api():
     assert final_odds.calls == []
 
 
+def test_exact_odds_response_accepts_string_id_but_rejects_unrelated_event():
+    string_id = capture({"fixture_id": 19719930}, FIXTURE, SCOPE, Source(),
+                        Odds([CORRECT], [{"id": "9001", "bookmakers": {}}]))
+    assert string_id["odds_response_status"] == "received"
+    wrong_event = capture({"fixture_id": 19719930}, FIXTURE, SCOPE, Source(),
+                          Odds([CORRECT], [{"id": "9002", "bookmakers": {}}]))
+    assert wrong_event["status"] == "source_or_provider_error"
+
+
 def test_source_identity_or_scope_mismatch_cannot_release_hold():
     source = Source()
     odds = Odds([CORRECT], [{"id": 9001}])

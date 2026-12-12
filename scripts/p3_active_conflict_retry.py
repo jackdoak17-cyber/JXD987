@@ -112,7 +112,11 @@ def capture(active: dict, fixture: dict, scope: dict, sportmonks: SportMonksClie
             raise ValueError("exact provider odds response was not a list")
         report["provider_observed_at"] = datetime.now(timezone.utc).isoformat()
         report["event"] = event
-        report["odds_response_status"] = "received" if any(isinstance(row, dict) and row.get("id") == event["event_id"] for row in response) else "empty"
+        matching_odds = [row for row in response if isinstance(row, dict)
+                         and str(row.get("id")) == str(event["event_id"])]
+        if response and (len(matching_odds) != 1 or len(response) != 1):
+            raise ValueError("exact provider odds response did not identify only the selected event")
+        report["odds_response_status"] = "received" if matching_odds else "empty"
         report["status"] = "matched"
         return report
     except Exception as error:
