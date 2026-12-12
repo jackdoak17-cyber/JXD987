@@ -289,7 +289,7 @@ record_pipeline_job_run() {
     return 0
   fi
 
-  local run_status release_id evidence evidence_file evidence_payload
+  local run_status release_id evidence evidence_file evidence_payload evidence_json
   run_status="$(pipeline_job_status_name "${status_code}")"
   release_id="$(runtime_release_id)"
   evidence="exit status: ${status_code}; completion status: ${run_status}"
@@ -297,6 +297,7 @@ record_pipeline_job_run() {
     evidence="${evidence}; queue_wait_ms=${queue_wait_ms:-unknown}; execution_duration_ms=${execution_duration_ms:-unknown}; provider_duration_ms=${provider_duration_ms:-unknown}; processing_duration_ms=${processing_duration_ms:-unknown}; work_units=${work_units:-unknown}"
   fi
   evidence_file="${PIPELINE_EVIDENCE_FILE:-}"
+  evidence_json='{}'
   if [[ -n "${evidence_file}" && -f "${evidence_file}" ]]; then
     # Do not use a truncating pipeline here. With pipefail enabled, `tr | head`
     # can return 141 when the report is large, aborting the wrapper before it
@@ -311,6 +312,39 @@ PY
 )"
     if [[ -n "${evidence_payload}" ]]; then
       evidence="${evidence}; report: ${evidence_payload}"
+    fi
+    if [[ "${job_id}" == run_stats_reconciliation ]]; then
+      # Keep the accepted source transition as typed evidence. The bounded
+      # human summary is intentionally truncated and cannot prove acceptance.
+      evidence_json="$(python3 - "${evidence_file}" "${release_id}" <<'PY'
+import json
+import sys
+
+try:
+    report = json.load(open(sys.argv[1], encoding="utf-8"))
+    accepted = report.get("fixtures_accepted")
+    selected = report.get("fixtures_selected")
+    cohorts = report.get("projection_rows")
+    if (report.get("release_id") != sys.argv[2]
+            or report.get("status") not in ("success", "failed")
+            or type(accepted) is not int or accepted < 0
+            or type(selected) is not int or not 0 <= accepted <= selected
+            or not isinstance(cohorts, dict)
+            or len(cohorts) > 2):
+        raise ValueError("invalid source report")
+    value = {"source_reconciliation": {
+        "release_id": report["release_id"],
+        "status": report["status"],
+        "lane": report.get("lane"),
+        "fixtures_selected": selected,
+        "fixtures_accepted": accepted,
+        "cohorts": sorted(cohorts),
+    }}
+    print(json.dumps(value, separators=(",", ":")))
+except (OSError, ValueError, TypeError, json.JSONDecodeError):
+    print("{}")
+PY
+)"
     fi
   fi
   # operations.pipeline_job_runs.evidence_summary is intentionally bounded so
@@ -332,15 +366,17 @@ PY
     -v provider_duration_ms="${provider_duration_ms}" \
     -v processing_duration_ms="${processing_duration_ms}" \
     -v release_id="${release_id}" \
-    -v evidence="${evidence}" <<'SQL' >/dev/null
+    -v evidence="${evidence}" \
+    -v evidence_json="${evidence_json}" <<'SQL' >/dev/null
 insert into operations.pipeline_job_runs (
   job_id, job_name, status, started_at, finished_at, duration_ms,
-  release_id, evidence_summary, queue_wait_ms, execution_duration_ms, work_units,
+  release_id, evidence_summary, evidence, queue_wait_ms, execution_duration_ms, work_units,
   provider_duration_ms, processing_duration_ms
 )
 values (
   :'job_id', :'job_name', :'run_status', :'started_at'::timestamptz,
   :'finished_at'::timestamptz, :'duration_ms'::integer, :'release_id', :'evidence',
+  :'evidence_json'::jsonb,
   nullif(:'queue_wait_ms', '')::integer,
   nullif(:'execution_duration_ms', '')::integer,
   nullif(:'work_units', '')::integer,
