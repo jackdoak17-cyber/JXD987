@@ -21,6 +21,7 @@ import logging
 import os
 import sqlite3
 import time
+from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -1029,6 +1030,41 @@ def delete_fixture_rows(table: str, fixture_ids: Sequence[int], dry_run: bool) -
     return total, sorted(set(missed_fixture_ids))
 
 
+def upsert_season_metadata(target_conn, rows: Sequence[Dict]) -> None:
+    """Merge fixture-derived season stubs without replacing known metadata."""
+    from psycopg2.extras import execute_values
+
+    values = []
+    for row in sorted(rows, key=lambda row: row["id"]):
+        fields = []
+        for column in ("name", "start_date", "end_date"):
+            value = row.get(column)
+            if isinstance(value, str):
+                value = value.strip() or None
+            fields.append(value)
+        values.append((row["id"], row["league_id"], *fields, row.get("is_current")))
+
+    with target_conn.cursor() as cursor:
+        # The fixture feed can send a season ID without metadata, and its
+        # SQLite stub defaults is_current to false. Use that flag only when
+        # the incoming season includes its dates.
+        execute_values(cursor, """
+            insert into public.seasons as existing
+                (id, league_id, name, start_date, end_date, is_current)
+            values %s
+            on conflict (id) do update set
+                league_id = excluded.league_id,
+                name = coalesce(excluded.name, existing.name),
+                start_date = coalesce(excluded.start_date, existing.start_date),
+                end_date = coalesce(excluded.end_date, existing.end_date),
+                is_current = case
+                    when excluded.start_date is not null and excluded.end_date is not null
+                    then coalesce(excluded.is_current, existing.is_current)
+                    else existing.is_current
+                end
+        """, values, page_size=500)
+
+
 def upsert_fixture_core(target_conn, rows: Sequence[Dict]) -> None:
     """Discovery updates identity/status, but cannot certify quarantined results."""
     from psycopg2 import sql
@@ -1337,6 +1373,12 @@ def upsert_table(table: str, rows: List[Dict], on_conflict: str, dry_run: bool) 
     if not rows:
         return 0, 0
     if dry_run:
+        return len(rows), 0
+    if table == "seasons":
+        if not SUPABASE_DB_URL or psycopg2 is None:
+            raise RuntimeError("Season export requires PostgreSQL for safe partial metadata updates")
+        with closing(psycopg2.connect(SUPABASE_DB_URL, connect_timeout=20)) as target_conn, target_conn:
+            upsert_season_metadata(target_conn, rows)
         return len(rows), 0
     if table == "fixtures":
         if not SUPABASE_DB_URL or psycopg2 is None:

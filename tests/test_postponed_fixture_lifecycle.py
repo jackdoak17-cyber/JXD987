@@ -31,7 +31,7 @@ from jxd.models import Base, Fixture, FixturePlayer, FixturePlayerStatistic, Fix
 from jxd.sync import SyncService
 from scripts import postmatch_fixture_detail_delivery as delivery
 from scripts.export_to_supabase import atomic_fixture_detail_publish, upsert_fixture_core
-from scripts.export_to_supabase import fetch_fixtures
+from scripts.export_to_supabase import fetch_fixtures, upsert_season_metadata
 from scripts.refresh_fixture_delivery import is_hidden
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,6 +155,45 @@ def test_disposable_connection_ignores_poisoned_libpq_environment(postgres, monk
     connect_owned_postgres(url, data).close()
     assert os.environ["PGHOSTADDR"] == "127.0.0.1"
     assert os.environ["PGSERVICE"] == "missing_disposable_test_service"
+
+
+def test_fixture_season_stubs_preserve_authoritative_metadata(postgres):
+    url, data = postgres
+    conn = connect_owned_postgres(url, data)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                create table public.seasons(
+                    id bigint primary key, league_id bigint not null, name text,
+                    start_date date, end_date date, is_current boolean
+                )
+            """)
+
+        current = {
+            "id": 28083, "league_id": 8, "name": "2026/2027",
+            "start_date": "2026-08-21", "end_date": "2027-05-23",
+            "is_current": True,
+        }
+        upsert_season_metadata(conn, [current])
+        stub = {**current, "name": " ", "start_date": None, "end_date": "", "is_current": False}
+        upsert_season_metadata(conn, [stub, {**stub, "id": 28084}])
+
+        with conn.cursor() as cur:
+            cur.execute("select id, name, start_date, end_date, is_current from public.seasons order by id")
+            assert cur.fetchall() == [
+                (28083, "2026/2027", date(2026, 8, 21), date(2027, 5, 23), True),
+                (28084, None, None, None, False),
+            ]
+
+        correction = {**current, "name": "2026/27", "start_date": "2026-08-22",
+                      "end_date": "2027-05-24", "is_current": False}
+        upsert_season_metadata(conn, [correction])
+
+        with conn.cursor() as cur:
+            cur.execute("select name, start_date, end_date, is_current from public.seasons where id = 28083")
+            assert cur.fetchone() == ("2026/27", date(2026, 8, 22), date(2027, 5, 24), False)
+    finally:
+        conn.close()
 
 
 @pytest.fixture
