@@ -14,7 +14,7 @@ import psycopg2
 import pytest
 
 
-MIGRATION = Path(__file__).resolve().parents[1] / "supabase/migrations/20261212104001_fixture_detail_finish_evidence.sql"
+MIGRATION = Path(__file__).resolve().parents[1] / "supabase/migrations/20261212105018_fixture_detail_finish_evidence.sql"
 
 
 def _unused_loopback_port() -> int:
