@@ -45,7 +45,8 @@ def _run(monkeypatch, tmp_path, reconciled):
 
     monkeypatch.setattr(scope.psycopg2, "connect", lambda *_a, **_kw: _Connection())
     monkeypatch.setattr(scope, "get_db_url", lambda: "postgres://unused")
-    monkeypatch.setattr(scope, "canonical_ids", lambda *_a: ([19912651], [19912651], {}))
+    monkeypatch.setattr(scope, "canonical_ids", lambda *_a: ([19912651], [19912651],
+                                                       {19912651: datetime.now(timezone.utc) + timedelta(days=3)}))
     monkeypatch.setattr(scope, "canonical_placeholder_evidence", lambda *_a: {})
     monkeypatch.setattr(scope, "local_ids", lambda *_a: set(existing))
     monkeypatch.setattr(scope, "local_kickoffs", lambda *_a: {})
@@ -93,7 +94,8 @@ def test_refreshes_present_old_placeholder_and_verifies_new_observation(monkeypa
 
     monkeypatch.setattr(scope.psycopg2, "connect", lambda *_a, **_kw: _Connection())
     monkeypatch.setattr(scope, "get_db_url", lambda: "postgres://unused")
-    monkeypatch.setattr(scope, "canonical_ids", lambda *_a: ([19914176], [19914176], {}))
+    monkeypatch.setattr(scope, "canonical_ids", lambda *_a: ([19914176], [19914176],
+                                                       {19914176: datetime.now(timezone.utc) + timedelta(days=3)}))
     monkeypatch.setattr(scope, "canonical_placeholder_evidence", lambda *_a: {19914176: (True, now)})
     monkeypatch.setattr(scope, "local_ids", lambda *_a: {19914176})
     monkeypatch.setattr(scope, "local_kickoffs", lambda *_a: {})
@@ -126,7 +128,8 @@ def test_unanswered_provider_refresh_fails_even_if_old_flags_were_fresh(monkeypa
 
     monkeypatch.setattr(scope.psycopg2, "connect", lambda *_a, **_kw: _Connection())
     monkeypatch.setattr(scope, "get_db_url", lambda: "postgres://unused")
-    monkeypatch.setattr(scope, "canonical_ids", lambda *_a: ([19914176], [19914176], {}))
+    monkeypatch.setattr(scope, "canonical_ids", lambda *_a: ([19914176], [19914176],
+                                                       {19914176: datetime.now(timezone.utc) + timedelta(days=3)}))
     monkeypatch.setattr(scope, "canonical_placeholder_evidence", lambda *_a: {19914176: (False, None)})
     monkeypatch.setattr(scope, "local_ids", lambda *_a: {19914176})
     monkeypatch.setattr(scope, "local_kickoffs", lambda *_a: {})
@@ -245,7 +248,15 @@ def test_six_kickoff_conflicts_are_selected_without_unrelated_rows():
     local = {fixture_id: datetime(2026, 12, 13, tzinfo=timezone.utc)
              for fixture_id in range(19744935, 19744941)}
     local[19800000] = source[19800000]
-    assert scope.kickoff_drift_ids(source, local) == list(range(19744935, 19744941))
+    now = datetime(2026, 12, 12, 9, 24, tzinfo=timezone.utc)
+    assert scope.kickoff_drift_ids(source, local, now) == list(range(19744935, 19744941))
+
+
+def test_same_lane_kickoff_change_is_not_a_p3_scope_refresh():
+    now = datetime(2026, 12, 12, 9, 24, tzinfo=timezone.utc)
+    source = {19744924: datetime(2026, 12, 14, 20, tzinfo=timezone.utc)}
+    local = {19744924: datetime(2026, 12, 14, tzinfo=timezone.utc)}
+    assert scope.kickoff_drift_ids(source, local, now) == []
 
 
 def test_p3_cutoff_uses_same_clock_as_source_window():

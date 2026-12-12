@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject P3 stage replay when its provider fixture scope changed or expired."""
+"""Reject P3 stages with changed fixture scope or mismatched event dates."""
 
 from __future__ import annotations
 
@@ -9,7 +9,40 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from jxd.db import get_engine, get_session
-from scripts.sync_odds import filter_fixtures_by_priority, load_fixtures, p3_eligibility_snapshot
+from scripts.sync_odds import (NEAR_KICKOFF_HOURS, filter_fixtures_by_priority,
+                               load_fixtures, p3_eligibility_snapshot)
+
+MAX_EVENT_SCHEDULE_DELTA = timedelta(hours=NEAR_KICKOFF_HOURS)
+
+
+def event_dates_match_source(report: dict, scope: dict) -> bool:
+    """A matched odds event must represent the fixture shown in the schedule."""
+    starts = scope.get("canonical_p3_starting_at")
+    scope_ids = scope.get("p3_fixture_ids")
+    rows = report.get("moneyline_coverage")
+    if not isinstance(starts, dict) or not isinstance(scope_ids, list) or not isinstance(rows, list):
+        return False
+    if set(starts) != {str(value) for value in scope_ids if type(value) is int and value > 0}:
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("fixture_id")) is not int:
+            return False
+        if row.get("matching_status") != "matched":
+            continue
+        fixture_id = str(row["fixture_id"])
+        event = row.get("event")
+        if fixture_id not in starts or not isinstance(event, dict):
+            return False
+        try:
+            source_dt = datetime.fromisoformat(str(starts[fixture_id]).replace("Z", "+00:00"))
+            event_dt = datetime.fromisoformat(str(event["date"]).replace("Z", "+00:00"))
+            if source_dt.tzinfo is None or event_dt.tzinfo is None:
+                return False
+            if abs(source_dt - event_dt) > MAX_EVENT_SCHEDULE_DELTA:
+                return False
+        except (KeyError, TypeError, ValueError):
+            return False
+    return True
 
 
 def reusable(saved: dict, fixtures: list[dict], now: datetime, remaining_seconds: int) -> bool:
@@ -28,12 +61,16 @@ def reusable(saved: dict, fixtures: list[dict], now: datetime, remaining_seconds
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--scope-report", type=Path, required=True)
     parser.add_argument("--leagues", required=True)
     parser.add_argument("--days-back", type=int, required=True)
     parser.add_argument("--days-forward", type=int, required=True)
     parser.add_argument("--remaining-runtime-seconds", type=int, required=True)
     args = parser.parse_args()
     report = json.loads(args.report.read_text(encoding="utf-8"))
+    scope = json.loads(args.scope_report.read_text(encoding="utf-8"))
+    if not event_dates_match_source(report, scope):
+        return 1
     engine = get_engine()
     session = get_session(engine)
     try:

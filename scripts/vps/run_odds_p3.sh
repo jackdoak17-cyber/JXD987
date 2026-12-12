@@ -200,7 +200,7 @@ if [[ "${stage_invalid}" -eq 0 && -f "${P3_REPORT}" ]]; then
 fi
 if [[ "${stage_invalid}" -eq 0 && -f "${P3_REPORT}" ]]; then
   if ! python scripts/p3_stage_fixture_eligibility.py \
-    --report "${P3_REPORT}" --leagues "${ODDS_LEAGUES}" \
+    --report "${P3_REPORT}" --scope-report "${SCOPE_REPORT}" --leagues "${ODDS_LEAGUES}" \
     --days-back "${ODDS_SYNC_DAYS_BACK}" --days-forward "${DAYS_FORWARD}" \
     --remaining-runtime-seconds "${ODDS_P3_PIPELINE_MAX_DURATION_SECONDS}"; then
     stage_invalid=1
@@ -263,8 +263,8 @@ else
 fi
 
 printf -v ELIGIBILITY_COMMAND \
-  'python scripts/p3_stage_fixture_eligibility.py --report %q --leagues %q --days-back %q --days-forward %q --remaining-runtime-seconds %q' \
-  "${P3_REPORT}" "${ODDS_LEAGUES}" "${ODDS_SYNC_DAYS_BACK}" "${DAYS_FORWARD}" "${ODDS_P3_PIPELINE_MAX_DURATION_SECONDS}"
+  'python scripts/p3_stage_fixture_eligibility.py --report %q --scope-report %q --leagues %q --days-back %q --days-forward %q --remaining-runtime-seconds %q' \
+  "${P3_REPORT}" "${SCOPE_REPORT}" "${ODDS_LEAGUES}" "${ODDS_SYNC_DAYS_BACK}" "${DAYS_FORWARD}" "${ODDS_P3_PIPELINE_MAX_DURATION_SECONDS}"
 APPLY_COMMAND=$(printf \
   '%s && python scripts/sync_odds.py --apply-stage %q --stage-max-age-minutes %q && python scripts/sync_odds.py --apply-stage %q --stage-max-age-minutes %q' \
   "${ELIGIBILITY_COMMAND}" \
