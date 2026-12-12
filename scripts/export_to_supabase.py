@@ -24,7 +24,7 @@ import time
 from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import requests
@@ -1159,6 +1159,50 @@ def reviewed_abandoned_result(fixture_id: int, fixture: Sequence,
             and exclusion[4] == "stats_integrity_audit")
 
 
+def verified_abandoned_reschedule(cur, fixture_id: int, fixture: Sequence,
+                                  data: Dict, observed_at: datetime) -> bool:
+    """Require an archived earlier abandoned kickoff and a proved later replay."""
+    from psycopg2.extras import Json
+    from scripts.postmatch_fixture_detail_delivery import strict_status_identity
+
+    kickoff_epoch = data.get("starting_at_timestamp")
+    if type(kickoff_epoch) is not int or (data.get("league_id"), data.get("season_id")) != tuple(fixture[2:4]):
+        return False
+
+    cur.execute("""
+        select f.starting_at,
+               leaderboard_shadow_v1.fixture_verified_finished_at_v1(
+                   %s::jsonb, f.status, f.starting_at, %s::timestamptz
+               )
+        from public.fixtures f where f.id = %s
+    """, (Json(data), observed_at, fixture_id))
+    kickoff, verified_finish = cur.fetchone()
+    if (kickoff is None or verified_finish is None
+            or int(kickoff.timestamp()) != kickoff_epoch):
+        return False
+
+    cur.execute("""
+        select payload, fetched_at from public.fixture_detail_snapshots
+        where fixture_id = %s and provider_status = 'ABANDONED'
+          and fetched_at < %s
+          and payload->>'starting_at_timestamp' <> %s
+        order by fetched_at desc limit 1
+    """, (fixture_id, kickoff, str(kickoff_epoch)))
+    archived = cur.fetchone()
+    if not archived:
+        return False
+    previous, fetched_at = archived
+    identity = {"fixture_id": fixture_id, "home_team_id": fixture[0], "away_team_id": fixture[1]}
+    strict_status_identity(previous, identity)
+    previous_epoch = previous.get("starting_at_timestamp")
+    return (
+        type(previous_epoch) is int and 0 < previous_epoch < kickoff_epoch
+        and (previous.get("league_id"), previous.get("season_id")) == tuple(fixture[2:4])
+        and datetime.fromtimestamp(previous_epoch, timezone.utc) <= fetched_at
+        and datetime.fromtimestamp(previous_epoch, timezone.utc).date() < kickoff.astimezone(timezone.utc).date()
+    )
+
+
 def lock_fixture_recovery(cur, fixture_id: int, snapshot_id: int | None,
                           appearances: Sequence[Dict], team_stats: Sequence[Dict],
                           player_stats: Sequence[Dict]) -> bool:
@@ -1184,7 +1228,10 @@ def lock_fixture_recovery(cur, fixture_id: int, snapshot_id: int | None,
         raise ValueError("Fixture quarantine cannot be released by this export")
     old_status = (exclusion[1] or {}).get("provider_status")
     reviewed_abandoned = reviewed_abandoned_result(fixture_id, fixture, exclusion)
-    if old_status and str(old_status).upper() not in {"POST", "POSTP", "POSTPONED"} and not reviewed_abandoned:
+    needs_reschedule_proof = bool(
+        old_status and str(old_status).upper() not in {"POST", "POSTP", "POSTPONED"} and not reviewed_abandoned
+    )
+    if needs_reschedule_proof and (old_status != "ABANDONED" or exclusion[4] != "stats_integrity_audit"):
         raise ValueError("Non-postponement status quarantine requires separate review")
     cur.execute("""select payload, quality_status, last_seen_at, normalized_hash from public.fixture_detail_snapshots
                    where id = %s and fixture_id = %s for update""", (snapshot_id, fixture_id))
@@ -1266,6 +1313,11 @@ def lock_fixture_recovery(cur, fixture_id: int, snapshot_id: int | None,
         raise ValueError("Recovery requires explicit completed-match scores")
     if reviewed_abandoned and (home_score, away_score) != (4, 0):
         raise ValueError("Adjudicated match score differs from the KNVB final result")
+    if needs_reschedule_proof and (
+        (home_score, away_score) != tuple(fixture[5:7])
+        or not verified_abandoned_reschedule(cur, fixture_id, fixture, data, snapshot[2])
+    ):
+        raise ValueError("Abandoned fixture recovery requires a verified rescheduled match")
     revision_contexts = begin_core_revision(cur)
     cur.execute("update public.fixtures set home_score = %s, away_score = %s where id = %s",
                 (home_score, away_score, fixture_id))

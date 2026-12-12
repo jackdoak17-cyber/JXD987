@@ -18,7 +18,7 @@ import sys
 import threading
 import tempfile
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -684,6 +684,47 @@ def test_reviewed_abandoned_league_result_recovers_only_with_matching_provider_d
     assert replay.sql("select count(*) from fixture_stats_quality_exclusions where fixture_id=%s", (data["id"],)) == [(0,)]
     assert replay.sql("select status,home_score,away_score from fixtures where id=%s", (data["id"],)) == [("FT", 4, 0)]
     assert replay.shots(fixture_id=data["id"]) == [(2,)]
+
+
+@pytest.mark.parametrize("case", ["replayed", "unchanged kickoff", "unproved finish", "different opponent"])
+def test_audited_abandoned_fixture_requires_a_verified_replay(replay, case):
+    old_kickoff = datetime(2026, 10, 9, 12, tzinfo=timezone.utc)
+    kickoff = datetime(2026, 10, 10, 12, tzinfo=timezone.utc)
+    original = payload("ABANDONED")
+    original["starting_at_timestamp"] = int((kickoff if case == "unchanged kickoff" else old_kickoff).timestamp())
+    if case == "different opponent":
+        original["participants"][1]["id"] = 303
+    finished = payload()
+    finished["starting_at"] = "2026-10-10 12:00:00"
+    finished["starting_at_timestamp"] = int(kickoff.timestamp())
+    if case != "unproved finish":
+        finished["periods"] = [{"type_id": 2, "ended": int(kickoff.timestamp()) + 6240}]
+    replay.discover(finished)
+    replay.sql("update fixtures set starting_at=%s where id=%s", (kickoff, FIXTURE))
+    replay.quarantine()
+    replay.sql("""
+      update fixture_stats_quality_exclusions
+      set source='stats_integrity_audit', evidence='{"provider_status":"ABANDONED"}'::jsonb
+      where fixture_id=%s
+    """, (FIXTURE,))
+    snapshot_id = delivery.persist_provider_snapshot(
+        replay.url, FIXTURE, 8, 10, original, delivery.assess_provider_payload(original),
+        delivery.provider_payload_hash(original), delivery.normalized_provider_hash(original),
+    )
+    replay.sql("""
+      update fixture_detail_snapshots
+      set fetched_at='2026-10-09 14:01+00', last_seen_at='2026-10-09 14:01+00'
+      where id=%s
+    """, (snapshot_id,))
+    if case == "replayed":
+        assert replay.publish(finished)
+        assert replay.sql("select count(*) from fixture_stats_quality_exclusions") == [(0,)]
+        assert replay.shots() == [(2,)]
+    else:
+        with pytest.raises(ValueError, match="verified rescheduled match|identities differ"):
+            replay.publish(finished)
+        assert replay.sql("select count(*) from fixture_stats_quality_exclusions") == [(1,)]
+        assert replay.shots() == []
 
 
 def test_reviewed_abandoned_guard_rejects_other_results_and_quarantines():
