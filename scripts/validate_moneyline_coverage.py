@@ -12,12 +12,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
+
+try:
+    from scripts.fixture_placeholder_policy import MAX_EVIDENCE_AGE, POLICY_VERSION
+except ModuleNotFoundError:  # Direct execution as scripts/validate_moneyline_coverage.py.
+    from fixture_placeholder_policy import MAX_EVIDENCE_AGE, POLICY_VERSION
 
 
 MONEYLINE_MARKET_KEYS = [
@@ -86,6 +92,64 @@ def parse_report_timestamp(value: object) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def p3_placeholder_candidates(
+    report_path: str, now: datetime, max_age_hours: float
+) -> List[Dict[str, object]]:
+    """Return only exclusions certified by a fresh, complete P3 scope report.
+
+    The coverage query separately rechecks the current public fixture flags,
+    status, scores, and observation age. A report alone cannot exclude a row.
+    """
+    try:
+        report = json.loads(Path(report_path).read_text(encoding="utf-8"))
+        generated = parse_report_timestamp(report.get("generated_at"))
+        scope = report.get("fixture_eligibility")
+        if not isinstance(scope, dict) or scope.get("policy_version") != POLICY_VERSION:
+            return []
+        if not isinstance(scope.get("scope_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", scope["scope_sha256"]):
+            return []
+        if generated is None or not timedelta(0) <= now - generated <= timedelta(hours=max_age_hours):
+            return []
+        eligible = scope.get("eligible_fixture_ids")
+        rows = report.get("moneyline_coverage")
+        excluded = scope.get("excluded")
+        if not isinstance(eligible, list) or not isinstance(rows, list) or not isinstance(excluded, list):
+            return []
+        eligible_ids = {value for value in eligible if type(value) is int and value > 0}
+        evidenced_ids = {
+            row.get("fixture_id") for row in rows if isinstance(row, dict)
+            and type(row.get("fixture_id")) is int and row["fixture_id"] > 0
+        }
+        if len(eligible_ids) != len(eligible) or len(evidenced_ids) != len(rows) or eligible_ids != evidenced_ids:
+            return []
+        candidates: List[Dict[str, object]] = []
+        seen: set[int] = set()
+        for row in excluded:
+            if not isinstance(row, dict) or row.get("reason") != "fresh_provider_placeholder":
+                return []
+            fixture_id, league_id = row.get("fixture_id"), row.get("league_id")
+            observed = parse_report_timestamp(row.get("provider_observed_at"))
+            if (
+                type(fixture_id) is not int or fixture_id <= 0 or
+                type(league_id) is not int or league_id <= 0 or
+                fixture_id in seen or fixture_id in eligible_ids or
+                observed is None or not timedelta(0) <= now - observed <= MAX_EVIDENCE_AGE
+            ):
+                return []
+            seen.add(fixture_id)
+            candidates.append({
+                "fixture_id": fixture_id,
+                "league_id": league_id,
+                "provider_observed_at": observed.isoformat(),
+                "report_generated_at": generated.isoformat(),
+                "scope_sha256": scope["scope_sha256"],
+                "policy_version": POLICY_VERSION,
+            })
+        return candidates
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        return []
 
 
 def load_provider_evidence(
@@ -193,6 +257,7 @@ def fetch_league_coverage(
     days_forward: int,
     min_price: float,
     max_price: float,
+    placeholder_candidates: List[Dict[str, object]] | None = None,
 ) -> List[Dict[str, object]]:
     excluded_league_ids = load_excluded_league_ids()
     league_ids = [league_id for league_id in league_ids if league_id not in excluded_league_ids]
@@ -207,6 +272,8 @@ def fetch_league_coverage(
             excluded_league_ids,
             HIDDEN_FIXTURE_STATUSES,
             HIDDEN_FIXTURE_STATUSES,
+            [row["fixture_id"] for row in (placeholder_candidates or [])],
+            [row["league_id"] for row in (placeholder_candidates or [])],
             min_price,
             max_price,
             min_price,
@@ -230,6 +297,19 @@ with visible_fixtures as (
     and f.league_id <> all(%s)
     and upper(regexp_replace(coalesce(f.status, ''), '[^A-Z0-9]+', '_', 'g')) <> all(%s)
     and upper(regexp_replace(coalesce(f.status_code, ''), '[^A-Z0-9]+', '_', 'g')) <> all(%s)
+    and not exists (
+      select 1
+      from unnest(%s::bigint[], %s::bigint[]) as certified(fixture_id, league_id)
+      where certified.fixture_id = f.id and certified.league_id = f.league_id
+        and f.provider_placeholder is true
+        and f.provider_participant_placeholder is true
+        and f.provider_observed_at between statement_timestamp() - interval '{int(MAX_EVIDENCE_AGE.total_seconds())} seconds' and statement_timestamp()
+        and f.starting_at > statement_timestamp()
+        and upper(regexp_replace(coalesce(f.status, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
+        and upper(regexp_replace(coalesce(f.status_code, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
+        and f.home_score is null and f.away_score is null
+        and f.home_ht_score is null and f.away_ht_score is null
+    )
 ), moneyline_by_fixture as (
   select
     o.fixture_id,
@@ -643,9 +723,20 @@ def main() -> None:
     min_price = float(os.environ.get("ODDS_MIN_PRICE", "1.0"))
     max_price = float(os.environ.get("ODDS_MAX_PRICE", "500"))
 
+    observed_at = datetime.now(timezone.utc)
+    placeholder_candidates: List[Dict[str, object]] = []
+    for report_path in args.provider_report:
+        placeholder_candidates = p3_placeholder_candidates(
+            report_path, observed_at, args.provider_report_max_age_hours
+        )
+        if placeholder_candidates:
+            break
+
     conn = psycopg2.connect(db_url)
     try:
-        leagues = fetch_league_coverage(conn, league_ids, args.days_forward, min_price, max_price)
+        leagues = fetch_league_coverage(
+            conn, league_ids, args.days_forward, min_price, max_price, placeholder_candidates
+        )
     finally:
         conn.close()
 
@@ -685,6 +776,7 @@ def main() -> None:
         "provider_evidence_enabled": provider_evidence_enabled,
         "provider_report_paths": args.provider_report,
         "provider_report_max_age_hours": args.provider_report_max_age_hours,
+        "placeholder_exclusion_candidates": placeholder_candidates,
         "provider_evidence_fixture_count": len(provider_evidence),
         "provider_evidence_errors": provider_evidence_errors,
         "provider_gaps": provider_gaps,
