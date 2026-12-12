@@ -1007,13 +1007,17 @@ class SyncService:
             return
 
         existing = self.session.get(Season, season_id)
+        name = season_raw.get("name")
+        is_current = season_raw.get("is_current")
+        if not isinstance(is_current, bool):
+            is_current = season_raw.get("current")
         payload = {
             "id": season_id,
             "league_id": league_id,
-            "name": season_raw.get("name"),
+            "name": (name.strip() or None) if isinstance(name, str) else None,
             "start_date": parse_dt(season_raw.get("start_date") or season_raw.get("starting_at")),
             "end_date": parse_dt(season_raw.get("end_date") or season_raw.get("ending_at")),
-            "is_current": bool(season_raw.get("is_current") or season_raw.get("current")),
+            "is_current": is_current if isinstance(is_current, bool) else None,
             # Post-match detail delivery only needs normalized season fields.
             # Retaining the complete fixture payload here can write hundreds
             # of kilobytes into one season row for every fixture attempt.

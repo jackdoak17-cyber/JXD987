@@ -313,7 +313,7 @@ def fetch_seasons(conn: sqlite3.Connection, keep_ids: Sequence[int]) -> List[Dic
             "name": r[2],
             "start_date": r[3],
             "end_date": r[4],
-            "is_current": bool(r[5]),
+            "is_current": bool(r[5]) if r[5] is not None else None,
         }
         for r in cur.fetchall()
     ]
