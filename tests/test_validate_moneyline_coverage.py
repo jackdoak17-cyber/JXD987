@@ -3,11 +3,53 @@ import unittest
 from scripts.validate_moneyline_coverage import (
     evaluate_failures,
     evaluate_provider_aware_failures,
+    fetch_league_coverage,
     validation_succeeded,
 )
 
 
 class ValidateMoneylineCoverageTests(unittest.TestCase):
+    def test_restricted_fixture_source_keeps_placeholder_guard_and_odds_join(self) -> None:
+        class Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, query, params):
+                self.query = query
+                self.params = params
+
+            def fetchall(self):
+                return []
+
+        class Connection:
+            def __init__(self):
+                self.cur = Cursor()
+
+            def cursor(self, **_kwargs):
+                return self.cur
+
+        candidate = [{"fixture_id": 19914176, "league_id": 779}]
+        for source, table, id_column in (
+            ("public", "public.fixtures", "f.id"),
+            ("operations", "operations.fixture_schedule_source_evidence", "f.fixture_id"),
+        ):
+            with self.subTest(source=source):
+                connection = Connection()
+                fetch_league_coverage(
+                    connection, [779], 7, 1.0, 500.0, candidate,
+                    fixture_source=source,
+                )
+                query = connection.cur.query
+                self.assertIn(f"from {table} f", query)
+                self.assertIn(f"{id_column} as id", query)
+                self.assertIn(f"certified.fixture_id = {id_column}", query)
+                self.assertIn("f.provider_observed_at between statement_timestamp()", query)
+                self.assertIn("join visible_fixtures vf on vf.id = o.fixture_id", query)
+                self.assertEqual(connection.cur.params[5:7], [[19914176], [779]])
+
     def test_stale_supplemental_report_does_not_override_complete_fresh_evidence(self) -> None:
         self.assertTrue(
             validation_succeeded(
