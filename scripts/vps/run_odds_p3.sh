@@ -251,6 +251,7 @@ if [[ ! -f "${HISTORY_STAGE}" || ! -f "${P3_STAGE}" || ! -f "${VERIFICATION_STAG
     --days-back "${ODDS_SYNC_DAYS_BACK}" \
     --days-forward "${DAYS_FORWARD}" \
     --priority p3 \
+    --p3-source-scope-report "${SCOPE_REPORT}" \
     --bookmakers "${ODDS_BOOKMAKERS}" \
     --stage-out "${P3_STAGE}" \
     --verification-out "${VERIFICATION_STAGE}" \

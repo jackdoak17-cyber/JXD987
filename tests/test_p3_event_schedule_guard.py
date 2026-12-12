@@ -60,6 +60,10 @@ def test_missing_schedule_or_event_date_fails_closed():
     assert event_dates_match_source(
         {"moneyline_coverage": [{"fixture_id": 5, "matching_status": "provider_gap"}]}, source
     )
+    for status in ("identity_conflict", "identity_unresolved"):
+        assert not event_dates_match_source(
+            {"moneyline_coverage": [{"fixture_id": 5, "matching_status": status}]}, source
+        )
 
 
 def test_wrapper_checks_scope_before_replay_apply_and_publish():

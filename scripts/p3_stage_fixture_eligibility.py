@@ -27,6 +27,10 @@ def event_dates_match_source(report: dict, scope: dict) -> bool:
     for row in rows:
         if not isinstance(row, dict) or type(row.get("fixture_id")) is not int:
             return False
+        # An unresolved current-date probe cannot make a staged run reusable,
+        # even if other fixtures have valid quote rows.
+        if row.get("matching_status") in {"identity_conflict", "identity_unresolved"}:
+            return False
         if row.get("matching_status") != "matched":
             continue
         fixture_id = str(row["fixture_id"])
