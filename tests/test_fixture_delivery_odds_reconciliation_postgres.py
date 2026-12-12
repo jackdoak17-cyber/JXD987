@@ -27,6 +27,8 @@ class FixtureDeliveryOddsPostgresTests(unittest.TestCase):
         with cls.conn.cursor() as cur:
             cur.execute(
                 """
+                drop schema if exists operations cascade;
+                drop table if exists public.fixture_delivery_odds_receipts;
                 drop table if exists public.fixture_delivery_odds;
                 drop table if exists public.odds_outcomes;
                 drop table if exists public.fixture_delivery_schedule;
@@ -60,6 +62,33 @@ class FixtureDeliveryOddsPostgresTests(unittest.TestCase):
                   primary key (release_id, fixture_id, bookmaker_id, market_key, selection_key,
                                participant_type, participant_id, line_key)
                 );
+                create schema if not exists operations;
+                create function operations.fixture_odds_fingerprint(p_release_id uuid)
+                returns table(row_count bigint, content_sha256 text, source_sha256 text)
+                language sql stable as $$
+                  select count(*)::bigint,
+                    encode(sha256(convert_to(coalesce(jsonb_agg(jsonb_build_array(
+                      o.fixture_id,o.bookmaker_id,o.market_key,o.selection_key,
+                      o.participant_type,o.participant_id,o.line,o.line_key,
+                      o.price_decimal,o.price_american,o.source_last_updated_at,o.observed_at)
+                      order by o.fixture_id,o.bookmaker_id,o.market_key,o.selection_key,
+                        o.participant_type,o.participant_id,o.line_key)::text,'[]'),'UTF8')),'hex'),
+                    encode(sha256(convert_to(coalesce(jsonb_agg(jsonb_build_array(
+                      o.fixture_id,o.bookmaker_id,o.market_key,o.selection_key,
+                      o.participant_type,o.participant_id,o.line,o.line_key,
+                      o.price_decimal,o.price_american,o.source_last_updated_at)
+                      order by o.fixture_id,o.bookmaker_id,o.market_key,o.selection_key,
+                        o.participant_type,o.participant_id,o.line_key)::text,'[]'),'UTF8')),'hex')
+                  from public.fixture_delivery_odds o where o.release_id=p_release_id;
+                $$;
+                create table public.fixture_delivery_odds_receipts (
+                  id bigint generated always as identity primary key, release_id uuid not null,
+                  version int not null, kind text not null, row_count bigint not null,
+                  content_sha256 text not null, source_sha256 text not null,
+                  source_ref text not null, source_watermark timestamptz,
+                  rows_written int not null, write_txid bigint not null,
+                  recorded_at timestamptz not null default now()
+                );
                 """
             )
 
@@ -73,7 +102,7 @@ class FixtureDeliveryOddsPostgresTests(unittest.TestCase):
                 """
                 drop trigger if exists fail_fixture_odds_insert on public.fixture_delivery_odds;
                 drop function if exists public.fail_fixture_odds_insert();
-                truncate public.fixture_delivery_odds, public.odds_outcomes,
+                truncate public.fixture_delivery_odds_receipts, public.fixture_delivery_odds, public.odds_outcomes,
                          public.fixture_delivery_schedule, public.fixture_delivery_current_publication,
                          public.fixture_delivery_releases;
                 insert into public.fixture_delivery_releases (id, status, pin_expires_at) values
@@ -206,6 +235,42 @@ class FixtureDeliveryOddsPostgresTests(unittest.TestCase):
             )
             return cur.fetchone()
 
+    def receipt_state(self, release_id: str = CURRENT_RELEASE) -> tuple[int, bool]:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                select count(*),
+                  (select x.row_count = live.row_count
+                          and x.content_sha256 = live.content_sha256
+                     from public.fixture_delivery_odds_receipts x
+                     cross join lateral operations.fixture_odds_fingerprint(%s::uuid) live
+                    where x.release_id = %s::uuid order by x.id desc limit 1)
+                  from public.fixture_delivery_odds_receipts
+                 where release_id = %s::uuid
+                """,
+                (release_id, release_id, release_id),
+            )
+            count, matches = cur.fetchone()
+            return int(count), bool(matches)
+
+    def test_equal_count_price_and_identity_mutation_requires_new_atomic_receipt(self) -> None:
+        self.add_fixture(117)
+        self.add_canonical(117, "home", "2.10")
+        self.run_reconcile()
+        self.assertEqual(self.receipt_state(), (1, True))
+        with self.conn.cursor() as cur:
+            cur.execute("update public.fixture_delivery_odds set price_decimal = 2.20 where release_id = %s", (CURRENT_RELEASE,))
+        self.assertEqual(self.receipt_state(), (1, False))
+        self.run_reconcile()
+        self.assertEqual(self.receipt_state(), (2, True))
+        with self.conn.cursor() as cur:
+            cur.execute("update public.fixture_delivery_odds set selection_key = 'away' where release_id = %s", (CURRENT_RELEASE,))
+        self.assertEqual(self.receipt_state(), (2, False))
+        self.run_reconcile()
+        self.assertEqual(self.receipt_state(), (3, True))
+        self.assertEqual(self.run_reconcile()["status"], "noop")
+        self.assertEqual(self.receipt_state(), (3, True))
+
     def test_changed_projection_updates_manifest_when_scalar_count_is_unchanged(self) -> None:
         self.add_fixture(110)
         self.add_canonical(110, "home", "2.10")
@@ -289,10 +354,12 @@ class FixtureDeliveryOddsPostgresTests(unittest.TestCase):
             )
         baseline = self.projection()
         baseline_release = self.release_state(CURRENT_RELEASE)
+        baseline_receipt = self.receipt_state()
         with self.assertRaises(Exception):
             self.run_reconcile()
         self.assertEqual(self.projection(), baseline)
         self.assertEqual(self.release_state(CURRENT_RELEASE), baseline_release)
+        self.assertEqual(self.receipt_state(), baseline_receipt)
 
     def test_uncommitted_reconciliation_rolls_back_rows_and_manifest(self) -> None:
         self.add_fixture(113)
@@ -301,6 +368,7 @@ class FixtureDeliveryOddsPostgresTests(unittest.TestCase):
         self.set_manifest(CURRENT_RELEASE, 0)
         baseline = self.projection()
         baseline_release = self.release_state(CURRENT_RELEASE)
+        baseline_receipt = self.receipt_state()
         with self.conn.cursor() as cur:
             cur.execute("update public.odds_outcomes set price_decimal = 2.20")
         outer = psycopg2.connect(DATABASE_URL)
@@ -312,6 +380,7 @@ class FixtureDeliveryOddsPostgresTests(unittest.TestCase):
             outer.close()
         self.assertEqual(self.projection(), baseline)
         self.assertEqual(self.release_state(CURRENT_RELEASE), baseline_release)
+        self.assertEqual(self.receipt_state(), baseline_receipt)
 
     def test_insert_exact_match_and_timestamp_only_change(self) -> None:
         self.add_fixture(100)

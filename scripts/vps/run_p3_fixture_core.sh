@@ -18,7 +18,8 @@ require_runtime_manifest_entries_or_exit "$0" \
   "scripts/fixture_source_generation.py" \
   "scripts/sync_odds.py" \
   "scripts/export_to_supabase.py" \
-  "scripts/refresh_fixture_delivery.py"
+  "scripts/refresh_fixture_delivery.py" \
+  "scripts/fixture_odds_receipts.py"
 
 export REPO_ROOT
 if [[ -f "${REPO_ROOT}/.env" ]]; then

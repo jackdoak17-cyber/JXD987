@@ -25,6 +25,7 @@ import psycopg2
 from psycopg2.extensions import parse_dsn
 from psycopg2.extras import Json, execute_values
 from scripts.fixture_placeholder_policy import expected_unresolved_placeholder
+from scripts.fixture_odds_receipts import record_receipt, require_matching_receipt
 
 
 LOG = logging.getLogger("refresh_fixture_delivery")
@@ -1044,6 +1045,7 @@ def record_verified_noop(
     report: dict[str, Any],
 ) -> None:
     """Record fresh verification evidence without rewriting projection rows."""
+    require_matching_receipt(cur, release_id)
     component_reads = {
         "schedule": source_rows,
         "metrics": completed_rows,
@@ -1282,6 +1284,14 @@ def publish_release(
     )
     if cur.rowcount != 1:
         raise RuntimeError(f"fixture delivery release {release_id} is not buildable")
+    source_id = (source_freshness or {}).get("generation_id")
+    if not source_id:
+        raise RuntimeError("fixture odds publication requires a verified source generation")
+    record_receipt(
+        cur, release_id, kind="publication",
+        source_ref=f"fixture_source_generation:{source_id}",
+        rows_written=counts.get("odds", 0),
+    )
     cur.execute(
         """
         insert into public.fixture_delivery_current_publication (publication_key, release_id)
@@ -2069,6 +2079,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                         current_release_id,
                         [int(row["id"]) for row in valid_schedule],
                     )
+                    require_matching_receipt(cur, current_release_id)
                 except RuntimeError as error:
                     report["semantic_noop_rejected_reason"] = str(error)
                 else:

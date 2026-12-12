@@ -20,8 +20,10 @@ import psycopg2
 
 try:
     from .refresh_fixture_delivery import ACTIVE_BOOKMAKERS, EXCLUDED_CUPS, MONEYLINE_MARKETS
+    from .fixture_odds_receipts import record_receipt
 except ImportError:  # Direct script execution on the VPS.
     from refresh_fixture_delivery import ACTIVE_BOOKMAKERS, EXCLUDED_CUPS, MONEYLINE_MARKETS
+    from fixture_odds_receipts import record_receipt
 
 
 LOCK_NAME = "fixture_delivery_refresh"
@@ -85,6 +87,7 @@ def reconcile(conn, *, commit: bool = True) -> dict[str, Any]:
         "deleted_rows": 0,
         "inserted_rows": 0,
         "release_metadata_updated": 0,
+        "content_receipts_written": 0,
     }
     if commit:
         conn.autocommit = False
@@ -241,6 +244,49 @@ def reconcile(conn, *, commit: bool = True) -> dict[str, Any]:
             """
         )
         result["release_metadata_updated"] = max(cur.rowcount, 0)
+        # Compare the complete source projection with persisted serving rows in
+        # this transaction. A same-count price or identity change is a change.
+        cur.execute(
+            """
+            with source_rows as (
+              select release_id, fixture_id, bookmaker_id, market_key, selection_key,
+                     participant_type, participant_id, line, line_key,
+                     price_decimal, price_american, source_last_updated_at
+                from desired_fixture_delivery_odds
+            ), served_rows as (
+              select o.release_id, o.fixture_id, o.bookmaker_id, o.market_key,
+                     o.selection_key, o.participant_type, o.participant_id,
+                     o.line, o.line_key, o.price_decimal, o.price_american,
+                     o.source_last_updated_at
+                from public.fixture_delivery_odds o
+                join readable_fixture_releases rr on rr.release_id = o.release_id
+            ), delta as (
+              (select * from source_rows except all select * from served_rows)
+              union all
+              (select * from served_rows except all select * from source_rows)
+            )
+            select count(*) from delta
+            """
+        )
+        if int(cur.fetchone()[0]) != 0:
+            raise RuntimeError("fixture odds source and serving projection disagree after reconciliation")
+        cur.execute(
+            """
+            select m.release_id::text, count(d.fixture_id)::integer
+              from mismatched_release_fixtures m
+              left join desired_fixture_delivery_odds d
+                on m.release_id = d.release_id and m.fixture_id = d.fixture_id
+             group by m.release_id
+             order by m.release_id
+            """
+        )
+        for release_id, written in cur.fetchall():
+            record_receipt(
+                cur, release_id, kind="reconciliation",
+                source_ref=f"canonical_odds_outcomes:reconcile_txid:{scalar(cur, 'select txid_current()')}",
+                rows_written=int(written),
+            )
+            result["content_receipts_written"] += 1
         if commit:
             conn.commit()
         result["status"] = (

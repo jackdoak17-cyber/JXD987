@@ -24,6 +24,7 @@ require_runtime_manifest_entries_or_exit "$0" \
   "scripts/odds_delivery_quote_verification.py" \
   "scripts/odds_atomic_publication.py" \
   "scripts/reconcile_fixture_delivery_odds.py" \
+  "scripts/fixture_odds_receipts.py" \
   "scripts/validate_moneyline_coverage.py" \
   "scripts/p3_stage_evidence_freshness.py" \
   "scripts/fixture_placeholder_policy.py" \

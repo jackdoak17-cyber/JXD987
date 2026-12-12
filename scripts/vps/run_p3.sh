@@ -30,7 +30,8 @@ require_runtime_manifest_entries_or_exit "$0" \
   "scripts/odds_retention_psql.py" \
   "scripts/reconcile_recent_fixtures.py" \
   "scripts/export_to_supabase.py" \
-  "scripts/refresh_fixture_delivery.py"
+  "scripts/refresh_fixture_delivery.py" \
+  "scripts/fixture_odds_receipts.py"
 
 export REPO_ROOT
 export STATS_LEAGUES="${FIXTURE_LEAGUE_IDS:-${STATS_LEAGUE_IDS:-$(supported_league_csv)}}"
