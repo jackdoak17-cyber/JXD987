@@ -88,6 +88,35 @@ These tests use controlled snapshots; they do not claim a direct provider
 observation at 08:30. The retained 05:26 report is
 `/var/lib/odds-sync/p3-staging/p3-report.json.failed-1797053194001264055-1805204`.
 
+## Ordinary-cycle audit procedure
+
+1. Wait for an ordinary scheduled P3 attempt and its following Operations run.
+   Record both run IDs, finish times, installed release IDs, the seven-day UTC
+   window, and the exact supported league and bookmaker configuration. Do not
+   start a provider fetch or re-run P3 for this audit.
+2. In a private local audit directory, copy the existing validator JSON if
+   retained. Export the audited provider fixture generation and the published
+   schedule release independently. Set `complete: true` only after each source
+   proves its full declared scope; missing pages or releases remain incomplete.
+   Take the stored moneyline snapshot with a read-only query that includes
+   zero-outcome fixtures. Keep snapshot times close enough to compare the same
+   fixture window and record them in the audit receipt.
+3. Include `--raw-observations` only when the separate decoder has verified
+   the full scoped response envelope and digest. Never substitute the P3
+   `moneyline_coverage` summary, `.failed` report, or debug bookmaker payload
+   for this input. If the raw capture or fixture manifest is unavailable, log
+   the missing input and retain `unknown` findings; do not certify no-offer.
+4. Run the command above against those private snapshots. Keep the output JSON
+   with the ordinary run IDs and inspect `diagnostic_alerts`, every fixture
+   state, `schedule_omission`, and `validator_disagreement`. Check a complete
+   stored-price control and each missing fixture, including the 20-ID replay
+   when it remains in the window. Compare the shadow findings with the saved
+   Operations result, without changing its verdict or severity.
+5. Retain only the approved redacted audit receipt. Keep raw provider data off
+   GitHub and customer APIs, and remove it under the agreed private retention
+   limit. The output is a diagnostic until the P3 owner supplies and verifies
+   the producer contract described above.
+
 First deploy this as a manual diagnostic only. Once the raw capture and fixture
 manifest are available, compare shadow output with several ordinary scheduled
 runs and retain full JSON evidence. Keep the existing moneyline failure gate
