@@ -15,6 +15,7 @@ import os
 import re
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -278,9 +279,15 @@ class AtomicOddsPublication:
         reports = [os.environ.get("ODDS_SYNC_REPORT_PATH", "")]
         reports += [path for path in ("/tmp/odds_sync_report_p2.json", "/tmp/odds_sync_report_p1.json") if Path(path).exists()]
         reports = [path for path in reports if path]
-        coverage = moneyline.fetch_league_coverage(self.connection, leagues, days_forward, min_price, max_price)
+        max_evidence_age_hours = float(os.environ.get("MONEYLINE_PROVIDER_REPORT_MAX_AGE_HOURS", "6"))
+        placeholder_candidates = moneyline.p3_placeholder_candidates(
+            os.environ.get("ODDS_SYNC_REPORT_PATH", ""), datetime.now(timezone.utc), max_evidence_age_hours
+        )
+        coverage = moneyline.fetch_league_coverage(
+            self.connection, leagues, days_forward, min_price, max_price, placeholder_candidates
+        )
         evidence, errors = moneyline.load_provider_evidence(
-            reports, float(os.environ.get("MONEYLINE_PROVIDER_REPORT_MAX_AGE_HOURS", "6"))
+            reports, max_evidence_age_hours
         )
         failures, gaps, pipeline_failures, unresolved = moneyline.evaluate_provider_aware_failures(
             coverage, evidence, fail_below_pct
@@ -296,6 +303,7 @@ class AtomicOddsPublication:
             "provider_evidence_enabled": True,
             "provider_report_paths": reports,
             "provider_report_max_age_hours": float(os.environ.get("MONEYLINE_PROVIDER_REPORT_MAX_AGE_HOURS", "6")),
+            "placeholder_exclusion_candidates": placeholder_candidates,
             "provider_evidence_fixture_count": len(evidence),
             "provider_evidence_errors": errors,
             "provider_gaps": gaps,
