@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Bring the P3 SQLite fixture scope up to the canonical published scope.
+"""Bring P3's separate SQLite fixture copy up to canonical provider evidence.
 
-Only missing fixture identities are fetched, by ID, from SportMonks.  The
-caller must hold the canonical SQLite writer lock.  Existing fixtures and
-odds are never copied from Supabase or changed by this reconciliation.
+Missing identities and outdated placeholder evidence are fetched by ID from
+SportMonks under the existing SQLite writer lock. Odds are never copied.
 """
 
 from __future__ import annotations
@@ -20,6 +19,7 @@ from sqlalchemy import create_engine
 from jxd import SportMonksClient, SyncService
 from jxd.db import get_session, _db_path
 from scripts.validate_moneyline_coverage import HIDDEN_FIXTURE_STATUSES, get_db_url
+from scripts.fixture_placeholder_policy import MAX_EVIDENCE_AGE
 
 
 def canonical_ids(conn, league_ids: list[int], days_forward: int) -> tuple[list[int], list[int]]:
@@ -58,6 +58,62 @@ def local_ids(db_path: str, ids: list[int]) -> set[int]:
         }
 
 
+def _observed(value: object) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def canonical_placeholder_evidence(conn, ids: list[int]) -> dict[int, tuple[bool, datetime | None]]:
+    if not ids:
+        return {}
+    with conn.cursor() as cur:
+        cur.execute("""select id, provider_placeholder, provider_participant_placeholder,
+                              provider_observed_at from public.fixtures where id = any(%s)""", (ids,))
+        return {int(row[0]): (row[1] is True and row[2] is True, _observed(row[3]))
+                for row in cur.fetchall()}
+
+
+def local_placeholder_evidence(db_path: str, ids: list[int]) -> dict[int, tuple[bool, datetime | None]]:
+    if not ids:
+        return {}
+    with sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True) as conn:
+        result = {}
+        for fixture_id, raw_extra in conn.execute(
+            f"select id, extra from fixtures where id in ({','.join('?' for _ in ids)})", ids
+        ):
+            try:
+                extra = json.loads(raw_extra) if isinstance(raw_extra, str) else raw_extra
+            except (TypeError, ValueError):
+                extra = None
+            extra = extra if isinstance(extra, dict) else {}
+            participants = extra.get("participants")
+            flags = [row.get("placeholder") for row in participants if isinstance(row, dict)] if isinstance(participants, list) else []
+            result[int(fixture_id)] = (
+                extra.get("placeholder") is True and any(flag is True for flag in flags),
+                _observed(extra.get("_provider_observed_at")),
+            )
+        return result
+
+
+def evidence_refresh_ids(source: dict[int, tuple[bool, datetime | None]],
+                         local: dict[int, tuple[bool, datetime | None]], now: datetime) -> list[int]:
+    """Refresh only changed/unknown placeholders, never all ordinary fixtures."""
+    refresh = []
+    for fixture_id, (source_flag, source_at) in source.items():
+        if fixture_id not in local:
+            continue
+        local_flag, local_at = local[fixture_id]
+        if source_flag != local_flag or (
+            local_flag and (local_at is None or now - local_at > MAX_EVIDENCE_AGE
+                            or (source_at is not None and source_at > local_at))
+        ):
+            refresh.append(fixture_id)
+    return sorted(refresh)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--leagues", required=True)
@@ -71,33 +127,48 @@ def main() -> int:
     with psycopg2.connect(get_db_url(), connect_timeout=15) as conn:
         conn.set_session(readonly=True)
         source_ids, p3_ids = canonical_ids(conn, league_ids, args.days_forward)
+        source_evidence = canonical_placeholder_evidence(conn, p3_ids)
     missing = sorted(set(source_ids) - local_ids(_db_path(), source_ids))
+    now = datetime.now(timezone.utc)
+    refresh = evidence_refresh_ids(source_evidence,
+                                   local_placeholder_evidence(_db_path(), p3_ids), now)
+    requested = sorted(set(missing) | set(refresh))
     reconciled = 0
-    if missing:
+    if requested:
         engine = create_engine(f"sqlite:///{Path(_db_path()).resolve()}", future=True)
         session = get_session(engine)
         try:
             service = SyncService(SportMonksClient(), session)
             service.ensure_schema()
             reconciled = service.reconcile_fixtures(
-                missing, includes=["participants", "scores", "state"]
+                requested, includes=["participants", "scores", "state"]
             )
         finally:
             session.close()
             engine.dispose()
     unresolved = sorted(set(source_ids) - local_ids(_db_path(), source_ids))
+    provider_refresh_incomplete = reconciled != len(requested)
+    after = local_placeholder_evidence(_db_path(), p3_ids)
+    unresolved_evidence = sorted(fixture_id for fixture_id in refresh if (
+        fixture_id not in after or
+        (after[fixture_id][0] and (after[fixture_id][1] is None
+                                  or datetime.now(timezone.utc) - after[fixture_id][1] > MAX_EVIDENCE_AGE))
+    ))
     report = {
         "observed_at": datetime.now(timezone.utc).isoformat(),
         "source": "public.fixtures",
         "source_fixture_count": len(source_ids),
         "p3_fixture_ids": p3_ids,
         "missing_fixture_ids": missing,
+        "placeholder_evidence_refresh_ids": refresh,
         "provider_reconciled_count": reconciled,
+        "provider_refresh_incomplete": provider_refresh_incomplete,
         "unresolved_fixture_ids": unresolved,
-        "ok": not unresolved,
+        "unresolved_placeholder_evidence_ids": unresolved_evidence,
+        "ok": not unresolved and not unresolved_evidence and not provider_refresh_incomplete,
     }
     args.report_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    return 0 if not unresolved else 1
+    return 0 if not unresolved and not unresolved_evidence and not provider_refresh_incomplete else 1
 
 
 if __name__ == "__main__":

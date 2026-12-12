@@ -68,6 +68,8 @@ config/odds_api_bookmakers.json
 scripts/odds_atomic_publication.py
 scripts/odds_delivery_quote_verification.py
 scripts/p3_stage_evidence_freshness.py
+scripts/fixture_placeholder_policy.py
+scripts/p3_stage_fixture_eligibility.py
 scripts/reconcile_p3_fixture_scope.py
 scripts/odds_provider_run_metrics.py
 scripts/validate_odds_api_market_catalog.py
