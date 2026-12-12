@@ -90,6 +90,32 @@ if ! flock --nonblock 9; then
   exit 0
 fi
 
+# A reviewed immutable source release registers its exact manifest before its
+# first provider read. A different active trial is a recorded conflict and
+# cannot silently make the publisher accept an unregistered source release.
+source_manifest_sha1="$(hash_file "$RUNTIME_MANIFEST_PATH")"
+if [[ "$source_manifest_sha1" != "$RUNTIME_RELEASE_ID"* ]]; then
+  log_error "source manifest identity changed before trial registration"
+  exit 1
+fi
+if ! source_control_json="$(psql "$OPERATIONS_CHECK_RUNNER_DATABASE_URL" -XAt \
+  -v ON_ERROR_STOP=1 -v release_id="$RUNTIME_RELEASE_ID" \
+  -v manifest_sha1="$source_manifest_sha1" <<'SQL'
+select leaderboard_shadow_v1.register_reviewed_source_trial_v1(
+  :'release_id',:'manifest_sha1',
+  'reviewed immutable source cron manifest before provider work');
+SQL
+)"; then
+  log_error "source release registration preflight failed"
+  exit 75
+fi
+source_control_verdict="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["verdict"])' \
+  <<<"$source_control_json")"
+case "$source_control_verdict" in
+  baseline|registered|already_registered) ;;
+  *) log_error "source release registration rejected: $source_control_verdict"; exit 75 ;;
+esac
+
 # Let the canonical wrapper own the shared spool lock. This gives the
 # provider worker the same deadline-aware lease as every other normal writer;
 # Python inherits descriptor 9 and therefore must not flock the path twice.
@@ -258,6 +284,24 @@ PY
     "${work_units}" \
     "${provider_duration_ms}" \
     "${processing_duration_ms}"
+
+  if [[ "$status" -eq 0 && "$source_control_verdict" != baseline ]]; then
+    if promotion_json="$(psql "$OPERATIONS_CHECK_RUNNER_DATABASE_URL" -XAt \
+      -v ON_ERROR_STOP=1 -v release_id="$RUNTIME_RELEASE_ID" <<'SQL'
+select leaderboard_shadow_v1.promote_qualified_source_trial_v1(
+  :'release_id','automatic guarded promotion after a persisted source heartbeat');
+SQL
+)"; then
+      promotion_verdict="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["verdict"])' \
+        <<<"$promotion_json")"
+      log_info "source promotion gate: $promotion_verdict"
+      if [[ "$promotion_verdict" == promoted ]]; then
+        source_control_verdict=baseline
+      fi
+    else
+      log_error "source promotion gate could not record its decision; next ordinary cycle will retry"
+    fi
+  fi
 
   if [[ "${status}" -ne 0 ]]; then
     tail -n 20 "${STATS_RECONCILE_RUN_LOG}" >&2 || true
