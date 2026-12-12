@@ -467,8 +467,8 @@ def test_six_recent_finished_cohorts_get_a_bounded_confirmation_turn(monkeypatch
     assert new_ids[0] in batch  # Every fifth window preserves background progress.
 
 
-def test_recent_launch_final_gets_a_bounded_first_finish_probe(monkeypatch) -> None:
-    """A pre-finish retry backoff must not hide the first FT detail read."""
+def test_recent_launch_final_gets_one_probe_per_trusted_core_revision(monkeypatch) -> None:
+    """An observed finish can jump a long backoff once, then resume it."""
     assert postmatch.backoff_time(
         4, datetime(2026, 12, 11, 21, 7, 13, tzinfo=timezone.utc),
     ) == "2026-12-12T00:07:13Z"
@@ -522,9 +522,13 @@ def test_recent_launch_final_gets_a_bounded_first_finish_probe(monkeypatch) -> N
     assert "d.provider_finished is not true" in live_sql
     assert "d.accepted_snapshot_id is null" in live_sql
     assert "d.last_attempted_at <= now() - interval '30 minutes'" in live_sql
+    assert "f.detail_finish_evidence_at > d.last_attempted_at" in live_sql
+    assert "upper(coalesce(nullif(btrim(f.status), ''), 'FT'))" in live_sql
+    assert "upper(coalesce(nullif(btrim(f.status_code), ''), 'FT'))" in live_sql
     assert "d.next_attempt_at > now()" in live_sql
     assert "then d.last_attempted_at + interval '30 minutes'" in live_sql
-    assert "finish.finished_at <= now() - interval '45 minutes'" in live_sql
+    assert "coalesce(finish.finished_at, f.detail_finish_evidence_at)" in live_sql
+    assert "coalesce(live.finished_at, live.detail_finish_evidence_at, live.due_at)" in live_sql
 
 
 def test_verified_finish_deadline_survives_background_reservation(monkeypatch) -> None:

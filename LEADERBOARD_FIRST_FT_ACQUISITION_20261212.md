@@ -22,14 +22,25 @@ core's first FT observation time is also not retained.
 
 ## Bounded change
 
-When the target fixture core already says finished but the last detail read
-still says unfinished, one of the existing ordinary batch slots may retry a
-launch fixture once 30 minutes have passed since its last detail attempt,
-even if an earlier in-play backoff extends further. The override applies only
-to the six launch leagues, the first four hours after kickoff, pending rows
-without an accepted snapshot, and a future scheduled attempt. It keeps the
-existing 20-fixture/two-cohort batch cap, shared writer lease and source
-quality confirmation. The short due-only lane is unchanged. If the provider
+The target fixture core stamps a current finish-revision observation only
+when an uncontradicted finished status and scores first arrive or change.
+Repeated exports of the same values retain the stamp; an in-play or
+contradicted correction clears it. Historical rows are not backfilled. This
+is a DB observation time, not the provider's first FT availability or the
+official finish time.
+
+When that stamp is newer than the last detail attempt, one of the existing
+ordinary batch slots may retry a launch fixture once 30 minutes have passed
+since its last detail attempt, even if an earlier in-play backoff extends
+further. The override applies only to the six launch leagues, the first four
+hours after kickoff, pending rows without an accepted snapshot, and a future
+scheduled attempt. A provider reply that remains in play advances the detail
+attempt past the stamp, so later ordinary ticks cannot invoke the same fast
+chance. A new trusted status/score revision can create a new chance. It keeps
+the existing 20-fixture/two-cohort batch cap, shared writer lease and source
+quality confirmation. The live queue uses the retained provider finish time
+when known, then the first trusted core finish observation, to keep earlier
+deadlines ahead within a cohort. The short due-only lane is unchanged. If the provider
 still says in play, the fixture stays pending and cannot publish as FT.
 
 This removes the specific 60/180-minute scheduling blind spot after target
@@ -38,24 +49,33 @@ other higher-priority verified finishes may still use the bounded live slots.
 
 ## Replay and acceptance
 
-A read-only SQL replay of the gate admitted both original fixture timelines
-*conditional on target core FT by 22:15 and 22:30 respectively*. It rejected
-an in-play target, an already accepted detail, an out-of-scope league, an
-attempt less than 30 minutes old, and a fixture past four hours from kickoff
-(7/7 cases). The generated candidate SQL parsed under PostgreSQL `EXPLAIN`.
-Focused source/selection tests passed. No provider request or writer run was
-triggered by the replay.
+A read-only SQL replay of the initial gate admitted both original timelines
+*conditional on target core FT by 22:15 and 22:30 respectively*. The revised
+gate also requires a retained finish revision later than the last detail
+attempt. The actual historical core transition times are missing, so the
+original two incidents cannot prove that this new signal would have been
+available before their deadlines. A local PostgreSQL migration replay checked
+the 180-minute delay, one unfinished-provider fast chance, unchanged repeat
+exports, a later score correction, and a contradicted status. A separate
+read-only serving-DB predicate replay passed 6/6 cases, including an ordinary
+tick after an unfinished-provider reply. Focused source tests passed. No live
+provider request or writer run was triggered.
 
-Before release, confirm the source release manifest and candidate ordering
-against the active wrapper. Install the immutable JXD source release only in
-the coordinated VPS window, preserving the existing 5-minute supervisor cron,
-settlement lock, 20-fixture/two-cohort limits, and rollback artifact. Observe
-ordinary runs with a normal on-time slate and a late-provider control. An
-on-time finished target should receive a bounded first detail read and normal
-confirmation; a provider that remains in play must stay pending and leave a
-visible deadline warning or miss. Check accepted snapshot, change event and
-published generation separately from an authenticated customer leaderboard
-read. Preserve the original missed-deadline rows regardless of recovery.
+Apply the schema migration and read back its column/trigger before installing
+the immutable JXD source release in a coordinated VPS window. The old worker
+ignores the new column, so schema-first is safe. Preserve the existing 5-minute
+supervisor cron, settlement lock, 20-fixture/two-cohort limits, and rollback
+artifact. Before the pin, replay an ordinary slate's status, score and
+delivery-attempt evidence against the revised gate in read-only SQL to show
+which current rows would be eligible and their bounded cohort order. This
+does not prove the production provider will return FT; the pin and ordinary
+run provide that observation. Observe an on-time slate and a late-provider
+control: the on-time target should receive one bounded first detail read and
+normal stable confirmation; an unfinished provider must stay pending, advance
+the last attempt beyond the stamp, and retain a visible warning or miss.
+Check accepted snapshot, change event and published generation separately
+from an authenticated customer leaderboard read. Preserve historical misses.
 
-Rollback is the previous immutable source release and cron pin. The warning
-and historical Operations rows are independent and should remain.
+Rollback the source release to the prior immutable pin first. The nullable
+stamp/trigger is additive and can stay until a separate reversible migration
+removes it; the warning and historical Operations rows remain independent.
