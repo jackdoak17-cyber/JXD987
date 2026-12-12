@@ -258,7 +258,14 @@ def fetch_league_coverage(
     min_price: float,
     max_price: float,
     placeholder_candidates: List[Dict[str, object]] | None = None,
+    fixture_source: str = "public",
 ) -> List[Dict[str, object]]:
+    # Only these fixed SQL identifiers may enter the query. The Operations view
+    # exposes the same timestamped provider fields to its restricted reader.
+    fixture_table, fixture_id_column = {
+        "public": ("public.fixtures", "f.id"),
+        "operations": ("operations.fixture_schedule_source_evidence", "f.fixture_id"),
+    }[fixture_source]
     excluded_league_ids = load_excluded_league_ids()
     league_ids = [league_id for league_id in league_ids if league_id not in excluded_league_ids]
     league_filter = ""
@@ -285,12 +292,12 @@ def fetch_league_coverage(
     query = f"""
 with visible_fixtures as (
   select
-    f.id,
+    {fixture_id_column} as id,
     f.league_id,
     f.starting_at,
     f.home_team_id,
     f.away_team_id
-  from public.fixtures f
+  from {fixture_table} f
   where f.starting_at >= (now() at time zone 'utc')
     and f.starting_at < (now() at time zone 'utc') + interval %s
     {league_filter}
@@ -300,7 +307,7 @@ with visible_fixtures as (
     and not exists (
       select 1
       from unnest(%s::bigint[], %s::bigint[]) as certified(fixture_id, league_id)
-      where certified.fixture_id = f.id and certified.league_id = f.league_id
+      where certified.fixture_id = {fixture_id_column} and certified.league_id = f.league_id
         and f.provider_placeholder is true
         and f.provider_participant_placeholder is true
         and f.provider_observed_at between statement_timestamp() - interval '{int(MAX_EVIDENCE_AGE.total_seconds())} seconds' and statement_timestamp()
@@ -704,6 +711,12 @@ def main() -> None:
     parser.add_argument("--out-json", default="")
     parser.add_argument("--out-md", default="")
     parser.add_argument(
+        "--fixture-source",
+        choices=("public", "operations"),
+        default="public",
+        help="Use the restricted Operations fixture evidence view when run by its reader.",
+    )
+    parser.add_argument(
         "--provider-report",
         action="append",
         default=[],
@@ -735,7 +748,8 @@ def main() -> None:
     conn = psycopg2.connect(db_url)
     try:
         leagues = fetch_league_coverage(
-            conn, league_ids, args.days_forward, min_price, max_price, placeholder_candidates
+            conn, league_ids, args.days_forward, min_price, max_price,
+            placeholder_candidates, fixture_source=args.fixture_source,
         )
     finally:
         conn.close()
