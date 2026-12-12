@@ -1,5 +1,8 @@
 -- Current trusted fixture-core finish revision, observed by the serving DB.
 -- This is a scheduling signal, not an official finish time or historical SLA row.
+set lock_timeout = '3s';
+set statement_timeout = '20s';
+
 alter table public.fixtures
   add column if not exists detail_finish_evidence_at timestamptz;
 
@@ -31,7 +34,7 @@ begin
       or old.away_score is distinct from new.away_score;
     if not v_finished then
       new.detail_finish_evidence_at := null;
-    elsif v_changed or old.detail_finish_evidence_at is null then
+    elsif v_changed then
       new.detail_finish_evidence_at := clock_timestamp();
     end if;
   end if;
@@ -48,3 +51,6 @@ create trigger fixture_detail_finish_evidence
 
 comment on column public.fixtures.detail_finish_evidence_at is
   'First serving-DB observation of the current uncontradicted finished status/score revision; null for non-final core. Not the official finish time.';
+
+reset lock_timeout;
+reset statement_timeout;

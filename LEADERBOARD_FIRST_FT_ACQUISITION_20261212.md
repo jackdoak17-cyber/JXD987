@@ -24,10 +24,20 @@ core's first FT observation time is also not retained.
 
 The target fixture core stamps a current finish-revision observation only
 when an uncontradicted finished status and scores first arrive or change.
-Repeated exports of the same values retain the stamp; an in-play or
-contradicted correction clears it. Historical rows are not backfilled. This
-is a DB observation time, not the provider's first FT availability or the
-official finish time.
+Repeated exports of the same values retain the stamp. An existing FT row
+whose stamp is null stays null on a no-change export; it needs an actual
+status or score revision. An in-play or contradicted correction clears the
+stamp. Historical rows are not backfilled. This is a serving-DB observation
+time, not the provider's first FT availability or the official finish time.
+
+The known active status/score writers are the fixture-core export from the
+local provider source (including the rolling P3 and settlement wrappers),
+the confirmed-lineup export from that source, the validated provider-snapshot
+quarantine recovery score update, and the provider-postponement quarantine
+writer. The last writer clears final scores. This stamp records what the
+serving fixture core observed; it does not certify SportMonks's earliest FT
+response. A stale but internally consistent source correction can generate
+one bounded probe, but provider detail must still pass the ordinary checks.
 
 When that stamp is newer than the last detail attempt, one of the existing
 ordinary batch slots may retry a launch fixture once 30 minutes have passed
@@ -42,6 +52,8 @@ quality confirmation. The live queue uses the retained provider finish time
 when known, then the first trusted core finish observation, to keep earlier
 deadlines ahead within a cohort. The short due-only lane is unchanged. If the provider
 still says in play, the fixture stays pending and cannot publish as FT.
+Historical backfills and corrections outside four hours after kickoff cannot
+enter the fast gate, even if they create a fresh serving observation.
 
 This removes the specific 60/180-minute scheduling blind spot after target
 core FT. It cannot make the provider supply finished detail earlier, and
@@ -56,7 +68,8 @@ attempt. The actual historical core transition times are missing, so the
 original two incidents cannot prove that this new signal would have been
 available before their deadlines. A local PostgreSQL migration replay checked
 the 180-minute delay, one unfinished-provider fast chance, unchanged repeat
-exports, a later score correction, and a contradicted status. A separate
+exports (including an existing FT row with a null stamp), a later score
+correction, a fixture outside the four-hour gate, and a contradicted status. A separate
 read-only serving-DB predicate replay passed 6/6 cases, including an ordinary
 tick after an unfinished-provider reply. Focused source tests passed. No live
 provider request or writer run was triggered.
