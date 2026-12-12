@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Bring P3's separate SQLite fixture copy up to canonical provider evidence.
 
-Missing identities and outdated placeholder evidence are fetched by ID from
-SportMonks under the existing SQLite writer lock. Odds are never copied.
+Missing identities, drifted kickoffs, and outdated placeholder evidence are
+fetched by ID from SportMonks under the existing SQLite writer lock. Odds are
+never copied, and a remaining kickoff conflict blocks the odds fetch.
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import psycopg2
@@ -21,29 +22,32 @@ from jxd.db import get_session, _db_path
 from scripts.validate_moneyline_coverage import HIDDEN_FIXTURE_STATUSES, get_db_url
 from scripts.fixture_placeholder_policy import MAX_EVIDENCE_AGE
 
+MAX_RECONCILE_IDS = 25
+KICKOFF_TOLERANCE = timedelta(seconds=1)
 
-def canonical_ids(conn, league_ids: list[int], days_forward: int) -> tuple[list[int], list[int]]:
+
+def canonical_ids(conn, league_ids: list[int], days_forward: int,
+                  now: datetime) -> tuple[list[int], list[int], dict[int, datetime | None]]:
     with conn.cursor() as cur:
         cur.execute(
             """
             select id, starting_at from public.fixtures
             where league_id = any(%s)
-              and starting_at >= (now() at time zone 'utc')
-              and starting_at < (now() at time zone 'utc') + (%s || ' days')::interval
+              and starting_at >= %s
+              and starting_at < %s + (%s || ' days')::interval
               and upper(regexp_replace(coalesce(status, ''), '[^A-Z0-9]+', '_', 'g')) <> all(%s)
               and upper(regexp_replace(coalesce(status_code, ''), '[^A-Z0-9]+', '_', 'g')) <> all(%s)
             order by id
             """,
-            (league_ids, days_forward, HIDDEN_FIXTURE_STATUSES, HIDDEN_FIXTURE_STATUSES),
+            (league_ids, now, now, days_forward, HIDDEN_FIXTURE_STATUSES, HIDDEN_FIXTURE_STATUSES),
         )
         rows = cur.fetchall()
-        now = datetime.now(timezone.utc)
         ids = [int(row[0]) for row in rows]
         p3_ids = [
             int(row[0]) for row in rows
             if 24 < (row[1] - now).total_seconds() / 3600 <= 14 * 24
         ]
-        return ids, p3_ids
+        return ids, p3_ids, {int(row[0]): _observed(row[1]) for row in rows}
 
 
 def local_ids(db_path: str, ids: list[int]) -> set[int]:
@@ -56,6 +60,26 @@ def local_ids(db_path: str, ids: list[int]) -> set[int]:
                 f"select id from fixtures where id in ({','.join('?' for _ in ids)})", ids
             )
         }
+
+
+def local_kickoffs(db_path: str, ids: list[int]) -> dict[int, datetime | None]:
+    if not ids:
+        return {}
+    with sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True) as conn:
+        return {
+            int(row[0]): _observed(row[1])
+            for row in conn.execute(
+                f"select id, starting_at from fixtures where id in ({','.join('?' for _ in ids)})", ids
+            )
+        }
+
+
+def kickoff_drift_ids(source: dict[int, datetime | None],
+                      local: dict[int, datetime | None]) -> list[int]:
+    return sorted(fixture_id for fixture_id, kickoff in source.items()
+                  if fixture_id in local and
+                  (kickoff is None or local[fixture_id] is None or
+                   abs(kickoff - local[fixture_id]) > KICKOFF_TOLERANCE))
 
 
 def _observed(value: object) -> datetime | None:
@@ -124,17 +148,20 @@ def main() -> int:
     if not league_ids or args.days_forward < 1 or args.days_forward > 43:
         parser.error("requires league IDs and a 1–43 day horizon")
 
+    now = datetime.now(timezone.utc)
     with psycopg2.connect(get_db_url(), connect_timeout=15) as conn:
         conn.set_session(readonly=True)
-        source_ids, p3_ids = canonical_ids(conn, league_ids, args.days_forward)
+        source_ids, p3_ids, source_kickoffs = canonical_ids(conn, league_ids, args.days_forward, now)
         source_evidence = canonical_placeholder_evidence(conn, p3_ids)
     missing = sorted(set(source_ids) - local_ids(_db_path(), source_ids))
-    now = datetime.now(timezone.utc)
     refresh = evidence_refresh_ids(source_evidence,
                                    local_placeholder_evidence(_db_path(), p3_ids), now)
-    requested = sorted(set(missing) | set(refresh))
+    local_before = local_kickoffs(_db_path(), source_ids)
+    drift = kickoff_drift_ids(source_kickoffs, local_before)
+    requested = sorted(set(missing) | set(refresh) | set(drift))
     reconciled = 0
-    if requested:
+    over_budget = len(requested) > MAX_RECONCILE_IDS
+    if requested and not over_budget:
         engine = create_engine(f"sqlite:///{Path(_db_path()).resolve()}", future=True)
         session = get_session(engine)
         try:
@@ -147,7 +174,9 @@ def main() -> int:
             session.close()
             engine.dispose()
     unresolved = sorted(set(source_ids) - local_ids(_db_path(), source_ids))
-    provider_refresh_incomplete = reconciled != len(requested)
+    provider_refresh_incomplete = over_budget or reconciled != len(requested)
+    local_after = local_kickoffs(_db_path(), source_ids)
+    unresolved_kickoffs = kickoff_drift_ids(source_kickoffs, local_after)
     after = local_placeholder_evidence(_db_path(), p3_ids)
     unresolved_evidence = sorted(fixture_id for fixture_id in refresh if (
         fixture_id not in after or
@@ -161,14 +190,27 @@ def main() -> int:
         "p3_fixture_ids": p3_ids,
         "missing_fixture_ids": missing,
         "placeholder_evidence_refresh_ids": refresh,
+        "kickoff_drift_refresh_ids": drift,
+        "unresolved_kickoff_drift_ids": unresolved_kickoffs,
+        "kickoff_drift_comparison": [
+            {"fixture_id": fixture_id,
+             "canonical_starting_at": source_kickoffs[fixture_id].isoformat() if source_kickoffs[fixture_id] else None,
+             "local_before": local_before[fixture_id].isoformat() if local_before.get(fixture_id) else None,
+             "local_after": local_after[fixture_id].isoformat() if local_after.get(fixture_id) else None}
+            for fixture_id in drift
+        ],
+        "reconcile_request_count": len(requested),
+        "reconcile_request_limit": MAX_RECONCILE_IDS,
+        "reconcile_request_limit_exceeded": over_budget,
         "provider_reconciled_count": reconciled,
         "provider_refresh_incomplete": provider_refresh_incomplete,
         "unresolved_fixture_ids": unresolved,
         "unresolved_placeholder_evidence_ids": unresolved_evidence,
-        "ok": not unresolved and not unresolved_evidence and not provider_refresh_incomplete,
+        "ok": not unresolved and not unresolved_evidence and not unresolved_kickoffs
+              and not provider_refresh_incomplete,
     }
     args.report_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    return 0 if not unresolved and not unresolved_evidence and not provider_refresh_incomplete else 1
+    return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":
