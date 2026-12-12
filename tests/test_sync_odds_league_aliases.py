@@ -191,6 +191,7 @@ def test_settled_exact_match_with_existing_complete_moneyline_is_not_a_new_fetch
         "home_alias": sync_odds.team_aliases("Las Palmas", None),
         "away_alias": sync_odds.team_aliases("Celta Fortuna", None),
         "has_complete_moneyline_odds": True,
+        "is_settled": True,
     })
     provider_event = {
         "id": 72477684,
@@ -223,3 +224,37 @@ def test_settled_exact_match_with_existing_complete_moneyline_is_not_a_new_fetch
     assert partial.error is None
     assert partial.settled_prequoted_fixture_ids == {19744938}
     assert sync_odds.league_coverage_gap(partial)["reason"] == "provider_events_but_no_fixture_matches"
+
+
+def test_settled_prequoted_gap_requires_confirmed_final_and_exact_kickoff(monkeypatch) -> None:
+    row = fixture()
+    row.update({
+        "fixture_id": 19744938,
+        "league_id": 567,
+        "home_alias": sync_odds.team_aliases("Las Palmas", None),
+        "away_alias": sync_odds.team_aliases("Celta Fortuna", None),
+        "has_complete_moneyline_odds": True,
+    })
+    provider_event = {
+        "id": 72477684,
+        "home": "UD Las Palmas",
+        "away": "RC Celta Fortuna",
+        "date": row["starting_at"].replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z"),
+        "status": "settled",
+    }
+    FakeOddsClient.responses = {"spain-laliga-2": [provider_event]}
+    monkeypatch.setattr(sync_odds, "OddsApiClient", FakeOddsClient)
+
+    for candidate in (
+        dict(row, is_settled=False),
+        dict(row, is_settled=True, source_match_starting_at=row["starting_at"] + timedelta(hours=1)),
+        dict(row, is_settled=True, starting_at=row["starting_at"] + timedelta(hours=1)),
+    ):
+        FakeOddsClient.calls = []
+        result = sync_odds.fetch_league_odds_payload(
+            567, ["spain-laliga-2"], [candidate], "football", 1, 1, ["Bet365"], 0,
+        )
+        assert result.error is None
+        assert result.settled_prequoted_fixture_ids == set()
+        assert sync_odds.league_coverage_gap(result)["reason"] == "provider_events_but_no_fixture_matches"
+        assert [path for path, _ in FakeOddsClient.calls] == ["events"]

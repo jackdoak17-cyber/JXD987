@@ -1658,8 +1658,20 @@ def fetch_league_odds_payload(
                 if not bool(fixture.get("has_complete_moneyline_odds")):
                     if (event_id, fixture_id) not in historical_backfill:
                         historical_backfill.append((event_id, fixture_id))
-                elif not calendar_history:
-                    result.settled_prequoted_fixture_ids.add(fixture_id)
+                elif not calendar_history and fixture.get("is_settled") is True:
+                    # A fuzzy team/time match is sufficient to discover odds,
+                    # but cannot excuse a league coverage gap.  The existing
+                    # stored price is proof only for this exact settled event.
+                    source_dt = fixture.get("source_match_starting_at") or fixture.get("starting_at")
+                    try:
+                        provider_dt = datetime.fromisoformat(str(event.get("date") or "").replace("Z", "+00:00"))
+                        provider_dt = provider_dt.astimezone(timezone.utc).replace(tzinfo=None) if provider_dt.tzinfo else None
+                    except (TypeError, ValueError):
+                        provider_dt = None
+                    if isinstance(source_dt, datetime) and source_dt.tzinfo:
+                        source_dt = source_dt.astimezone(timezone.utc).replace(tzinfo=None)
+                    if isinstance(source_dt, datetime) and source_dt == provider_dt:
+                        result.settled_prequoted_fixture_ids.add(fixture_id)
                 return fixture_id
 
             event_to_fixture[event_id] = fixture_id
