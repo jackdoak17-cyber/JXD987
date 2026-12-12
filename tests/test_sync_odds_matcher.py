@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from scripts.sync_odds import (
     DEFAULT_BOOKMAKERS,
+    attach_p3_source_kickoffs,
     ambiguous_shortened_player_names,
     canonicalize_bookmakers,
     fixture_window_bounds,
@@ -33,6 +35,7 @@ from scripts.sync_odds import (
     should_enforce_market_parse_canary,
     team_aliases,
 )
+from scripts.validate_moneyline_coverage import classify_provider_evidence
 
 
 def build_fixture(
@@ -60,6 +63,121 @@ def build_event(home_name: str, away_name: str, date_iso: str) -> dict[str, obje
 
 
 class MatchEventToFixtureRegressionTests(unittest.TestCase):
+    def test_p3_source_scope_requires_fresh_complete_tz_aware_kickoffs(self) -> None:
+        fixture = build_fixture(42, "FC Thun", "FC Sion", datetime(2026, 12, 20, 13))
+        now = datetime(2026, 12, 12, 13, 24, tzinfo=timezone.utc)
+        scope = {"source": "public.fixtures", "observed_at": now.isoformat(),
+                 "p3_fixture_ids": [42], "canonical_p3_starting_at": {"42": "2026-12-20T15:30:00+00:00"}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scope.json"
+            path.write_text(json.dumps(scope))
+            attach_p3_source_kickoffs([fixture], path, now)
+            self.assertEqual(fixture["source_match_starting_at"], datetime(2026, 12, 20, 15, 30))
+            scope["observed_at"] = (now - timedelta(minutes=31)).isoformat()
+            path.write_text(json.dumps(scope))
+            with self.assertRaisesRegex(ValueError, "stale"):
+                attach_p3_source_kickoffs([fixture], path, now)
+            scope["observed_at"] = now.isoformat()
+            scope["canonical_p3_starting_at"] = {}
+            path.write_text(json.dumps(scope))
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                attach_p3_source_kickoffs([fixture], path, now)
+            scope["canonical_p3_starting_at"] = {"42": "2026-12-20T15:30:00+00:00"}
+            for invalid_ids in ([42, 42], [42, "bad"], [42, 0]):
+                scope["p3_fixture_ids"] = invalid_ids
+                path.write_text(json.dumps(scope))
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    attach_p3_source_kickoffs([fixture], path, now)
+            scope["p3_fixture_ids"] = [42]
+            scope["observed_at"] = (now + timedelta(seconds=1)).isoformat()
+            path.write_text(json.dumps(scope))
+            with self.assertRaisesRegex(ValueError, "stale"):
+                attach_p3_source_kickoffs([fixture], path, now)
+            scope["observed_at"] = now.isoformat()
+            scope["canonical_p3_starting_at"] = {"42": "2026-12-20T15:30:00"}
+            path.write_text(json.dumps(scope))
+            with self.assertRaisesRegex(ValueError, "no timezone"):
+                attach_p3_source_kickoffs([fixture], path, now)
+
+    @patch("scripts.sync_odds.OddsApiClient")
+    def test_p3_stale_same_team_event_requires_correct_date_probe(self, client_type) -> None:
+        stale = {"id": 74379884, "home": "FC Thun", "away": "FC Sion",
+                 "date": "2026-12-19T14:00:00Z", "status": "pending"}
+        correct = {"id": 74380000, "home": "FC Thun", "away": "FC Sion",
+                   "date": "2026-12-20T15:30:00Z", "status": "pending"}
+        fixture = build_fixture(19719930, "FC Thun", "FC Sion", datetime(2026, 12, 20, 13))
+        fixture["source_match_starting_at"] = datetime(2026, 12, 20, 15, 30)
+
+        for probe_events, expected in [([], "identity_conflict"), ([correct], "matched")]:
+            client = MagicMock()
+            client.request.side_effect = [
+                [stale], probe_events,
+                [{"id": correct["id"], "bookmakers": {}}] if probe_events else [],
+            ]
+            client.stats = SimpleNamespace(total_calls=3 if probe_events else 2,
+                calls_by_endpoint={"events": 2, "odds/multi": 1 if probe_events else 0},
+                api_time_seconds=0.1, rate_limit_hits=0, rate_limit_sleeps=0, last_rate_limit=None)
+            client_type.return_value = client
+            result = fetch_league_odds_payload(591, "switzerland-super-league", [fixture],
+                                                "football", 0, 14, ["Unibet"], 0)
+            self.assertIsNone(result.error)
+            row = result.moneyline_coverage[0]
+            self.assertEqual(row["matching_status"], expected)
+            self.assertEqual(client.request.call_args_list[1].kwargs["params"]["from"],
+                             "2026-12-20T00:00:00Z")
+            if not probe_events:
+                self.assertEqual(row["stale_event_candidates"][0]["event_id"], 74379884)
+                self.assertEqual(classify_provider_evidence(19719930, {19719930: row})[0],
+                                 "UPSTREAM_UNMATCHED")
+                self.assertEqual(result.odds_records, [])
+            else:
+                self.assertEqual(row["event_id"], correct["id"])
+                self.assertEqual(result.odds_records[0]["event_id"], correct["id"])
+
+    @patch("scripts.sync_odds.OddsApiClient")
+    def test_p3_nonempty_wrong_date_probe_is_hard_unmatched(self, client_type) -> None:
+        fixture = build_fixture(42, "FC Thun", "FC Sion", datetime(2026, 12, 20, 13))
+        fixture["source_match_starting_at"] = datetime(2026, 12, 20, 15, 30)
+        client = MagicMock()
+        client.request.side_effect = [[], [{"id": 99, "home": "Other", "away": "Club",
+                                               "date": "2026-12-20T15:30:00Z", "status": "pending"}]]
+        client.stats = SimpleNamespace(total_calls=2, calls_by_endpoint={"events": 2},
+            api_time_seconds=0.1, rate_limit_hits=0, rate_limit_sleeps=0, last_rate_limit=None)
+        client_type.return_value = client
+        result = fetch_league_odds_payload(591, "switzerland-super-league", [fixture],
+                                            "football", 0, 14, ["Unibet"], 0)
+        row = result.moneyline_coverage[0]
+        self.assertEqual(row["matching_status"], "identity_unresolved")
+        self.assertEqual(classify_provider_evidence(42, {42: row})[0], "UPSTREAM_UNMATCHED")
+
+    def test_p3_doubleheader_uses_each_authoritative_kickoff(self) -> None:
+        first = build_fixture(41, "FC Thun", "FC Sion", datetime(2026, 12, 19, 14))
+        second = build_fixture(42, "FC Thun", "FC Sion", datetime(2026, 12, 20, 13))
+        first["source_match_starting_at"] = datetime(2026, 12, 19, 14)
+        second["source_match_starting_at"] = datetime(2026, 12, 20, 15, 30)
+        self.assertEqual(match_event_to_fixture(build_event("FC Thun", "FC Sion", "2026-12-19T14:00:00Z"),
+                                                [first, second])["fixture_id"], 41)
+        self.assertEqual(match_event_to_fixture(build_event("FC Thun", "FC Sion", "2026-12-20T15:30:00Z"),
+                                                [first, second])["fixture_id"], 42)
+
+    @patch("scripts.sync_odds.OddsApiClient")
+    def test_p3_failed_date_probe_cannot_establish_no_offer(self, client_type) -> None:
+        fixture = build_fixture(42, "FC Thun", "FC Sion", datetime(2026, 12, 20, 13))
+        fixture["source_match_starting_at"] = datetime(2026, 12, 20, 15, 30)
+        client = MagicMock()
+        client.request.side_effect = [
+            [{"id": 99, "home": "FC Thun", "away": "FC Sion",
+              "date": "2026-12-19T14:00:00Z", "status": "pending"}],
+            {"partial": True},
+        ]
+        client.stats = SimpleNamespace(total_calls=2, calls_by_endpoint={"events": 2},
+            api_time_seconds=0.1, rate_limit_hits=0, rate_limit_sleeps=0, last_rate_limit=None)
+        client_type.return_value = client
+        result = fetch_league_odds_payload(591, "switzerland-super-league", [fixture],
+                                            "football", 0, 14, ["Unibet"], 0)
+        self.assertIsNotNone(result.error)
+        self.assertEqual(result.odds_records, [])
+
     def test_retained_p1_josh_acheampong_quote_maps_to_unique_chelsea_roster_id(self) -> None:
         # A bounded reconstruction from the retained quote and unmatched-name
         # rows; the original provider label itself was not retained.

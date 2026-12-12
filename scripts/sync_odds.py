@@ -1418,6 +1418,30 @@ def p3_eligibility_snapshot(fixtures: List[Dict[str, object]], now: datetime) ->
     return eligible, report
 
 
+def attach_p3_source_kickoffs(fixtures: List[Dict[str, object]], report_path: Path, now: datetime) -> None:
+    """Use the current canonical scope for event identity, never an old SQLite kickoff."""
+    scope = json.loads(report_path.read_text(encoding="utf-8"))
+    if scope.get("source") != "public.fixtures":
+        raise ValueError("P3 source scope has an unexpected source")
+    observed = datetime.fromisoformat(str(scope["observed_at"]).replace("Z", "+00:00"))
+    if observed.tzinfo is None or not timedelta(0) <= now - observed <= timedelta(minutes=30):
+        raise ValueError("P3 source scope is stale or undated")
+    ids = scope.get("p3_fixture_ids")
+    starts = scope.get("canonical_p3_starting_at")
+    if (not isinstance(ids, list) or not isinstance(starts, dict)
+            or any(type(value) is not int or value <= 0 for value in ids)
+            or len(ids) != len(set(ids))
+            or set(starts) != {str(value) for value in ids}):
+        raise ValueError("P3 source scope has incomplete fixture kickoffs")
+    if not {str(int(fixture["fixture_id"])) for fixture in fixtures} <= set(starts):
+        raise ValueError("P3 source scope is missing a local eligible fixture")
+    for fixture in fixtures:
+        source = datetime.fromisoformat(str(starts[str(int(fixture["fixture_id"]))]).replace("Z", "+00:00"))
+        if source.tzinfo is None:
+            raise ValueError("P3 source kickoff has no timezone")
+        fixture["source_match_starting_at"] = source.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 def estimate_api_calls_for_scope(
     fixtures: List[Dict[str, object]],
     scoped_league_aliases: Iterable[Sequence[str]],
@@ -1490,6 +1514,7 @@ def fetch_league_odds_payload(
     event_candidates_by_fixture: Dict[int, List[Dict[str, object]]] = {}
     odds_response_by_event_id: Dict[int, Dict[str, object]] = {}
     provider_event_probe_by_fixture: Dict[int, Dict[str, object]] = {}
+    stale_event_candidates_by_fixture: Dict[int, List[Dict[str, object]]] = {}
     aliases_by_event_id: Dict[int, Set[str]] = {}
 
     try:
@@ -1566,6 +1591,24 @@ def fetch_league_odds_payload(
 
             fixture = match_event_to_fixture(event, league_fixtures)
             if not fixture:
+                try:
+                    event_dt = datetime.fromisoformat(str(event.get("date")).replace("Z", "+00:00"))
+                    event_dt = event_dt.astimezone(timezone.utc).replace(tzinfo=None) if event_dt.tzinfo else None
+                except (TypeError, ValueError):
+                    event_dt = None
+                for candidate in league_fixtures:
+                    source_dt = candidate.get("source_match_starting_at")
+                    if not isinstance(source_dt, datetime) or event_dt is None:
+                        continue
+                    delta_hours = abs((source_dt - event_dt).total_seconds()) / 3600
+                    if not NEAR_KICKOFF_HOURS < delta_hours <= EXACT_NAME_KICKOFF_DRIFT_HOURS:
+                        continue
+                    if (score_name_match(str(event.get("home") or ""), candidate.get("home_alias") or []) < EXACT_TEAM_SCORE
+                            or score_name_match(str(event.get("away") or ""), candidate.get("away_alias") or []) < EXACT_TEAM_SCORE):
+                        continue
+                    stale_event_candidates_by_fixture.setdefault(int(candidate["fixture_id"]), []).append(
+                        {"event_id": event_id, "date": event.get("date"), "home": event.get("home"), "away": event.get("away")}
+                    )
                 if len(result.unmatched_samples) < 20:
                     result.unmatched_samples.append(
                         {
@@ -1623,7 +1666,7 @@ def fetch_league_odds_payload(
                 fixture_id = int(fixture["fixture_id"])
                 if event_candidates_by_fixture.get(fixture_id):
                     continue
-                fixture_dt = fixture.get("starting_at")
+                fixture_dt = fixture.get("source_match_starting_at") or fixture.get("starting_at")
                 if not isinstance(fixture_dt, datetime):
                     continue
                 if fixture_dt.tzinfo is not None:
@@ -1810,6 +1853,7 @@ def fetch_league_odds_payload(
             candidates = event_candidates_by_fixture.get(fixture_id, [])
             if not candidates:
                 provider_probe = provider_event_probe_by_fixture.get(fixture_id)
+                identity_conflict = stale_event_candidates_by_fixture.get(fixture_id, [])
                 provider_feed_empty = bool(
                     provider_probe
                     and provider_probe.get("response_status") == "ok"
@@ -1828,7 +1872,11 @@ def fetch_league_odds_payload(
                     "fixture_id": fixture_id,
                     "league_id": league_id,
                     "odds_api_leagues": list(odds_leagues),
-                    "matching_status": "provider_gap" if provider_probe_valid else "unmatched",
+                    "matching_status": (
+                        "identity_conflict" if identity_conflict else
+                        "identity_unresolved" if fixture.get("source_match_starting_at") is not None and not provider_feed_empty else
+                        "provider_gap" if provider_probe_valid else "unmatched"
+                    ),
                     "event_id": None,
                     "event": None,
                     "candidate_event_ids": [],
@@ -1845,12 +1893,14 @@ def fetch_league_odds_payload(
                         for key, value in provider_probe.items()
                         if key != "matched_event_ids"
                     }
-                    if provider_probe_valid:
+                    if provider_probe_valid and coverage["matching_status"] == "provider_gap":
                         coverage["provider_gap_reason"] = (
                             "no_events_for_fixture_date"
                             if provider_feed_empty
                             else "no_matching_event_for_fixture_date"
                         )
+                if identity_conflict:
+                    coverage["stale_event_candidates"] = identity_conflict
                 result.moneyline_coverage.append(coverage)
                 continue
 
@@ -2008,15 +2058,25 @@ def kickoff_match_rank(
     return None
 
 
+def authoritative_event_date_match(event_dt: Optional[datetime], fixture: Dict[str, object]) -> bool:
+    """P3 source kickoffs must identify the same provider event before odds are fetched."""
+    source_dt = fixture.get("source_match_starting_at")
+    if source_dt is None:
+        return True
+    return event_dt is not None and abs((source_dt - event_dt).total_seconds()) <= NEAR_KICKOFF_HOURS * 3600
+
+
 def match_event_to_fixture(event: Dict[str, object], fixtures: List[Dict[str, object]]) -> Optional[Dict[str, object]]:
     if not fixtures:
         return None
     event_home = str(event.get("home") or "")
     event_away = str(event.get("away") or "")
     event_date = event.get("date") or ""
+    event_date_has_timezone = False
     try:
         event_dt = datetime.fromisoformat(str(event_date).replace("Z", "+00:00"))
         if event_dt.tzinfo:
+            event_date_has_timezone = True
             event_dt = event_dt.astimezone(timezone.utc).replace(tzinfo=None)
     except Exception:
         event_dt = None
@@ -2027,9 +2087,13 @@ def match_event_to_fixture(event: Dict[str, object], fixtures: List[Dict[str, ob
     best_delta_hours = float("inf")
     second_best = 0.0
     for fixture in fixtures:
-        fixture_dt = fixture.get("starting_at")
+        if fixture.get("source_match_starting_at") is not None and not event_date_has_timezone:
+            continue
+        fixture_dt = fixture.get("source_match_starting_at") or fixture.get("starting_at")
         home_score = score_name_match(event_home, fixture.get("home_alias") or [])
         away_score = score_name_match(event_away, fixture.get("away_alias") or [])
+        if not authoritative_event_date_match(event_dt, fixture):
+            continue
         time_match = kickoff_match_rank(event_dt, fixture_dt, home_score, away_score)
         if time_match is None:
             continue
@@ -3639,6 +3703,8 @@ def main() -> None:
         default=None,
         help="Optional scope: p1<=2h, p2=2-24h, p3=24h-14d, or settled-history for the previous calendar days.",
     )
+    parser.add_argument("--p3-source-scope-report", type=Path,
+                        help="Fresh canonical P3 scope report for event identity matching")
     parser.add_argument(
         "--refresh-upcoming",
         action="store_true",
@@ -3719,6 +3785,8 @@ def main() -> None:
         raise SystemExit("Complete fixture source requires source-only upcoming refresh, report output and provider credentials")
     if args.stage_out and args.apply_stage:
         raise SystemExit("--stage-out and --apply-stage are mutually exclusive")
+    if args.p3_source_scope_report and args.priority != "p3":
+        raise SystemExit("--p3-source-scope-report requires --priority p3")
     if args.apply_stage:
         if args.stage_max_age_minutes <= 0:
             raise SystemExit("--stage-max-age-minutes must be positive")
@@ -3826,7 +3894,11 @@ def main() -> None:
         log.info("Priority filter=%s fixtures_in_scope=%s/%s", args.priority, len(fixtures), before)
     p3_eligibility = None
     if args.priority == "p3":
+        if args.stage_out and not args.p3_source_scope_report:
+            raise SystemExit("P3 staging requires --p3-source-scope-report")
         fixtures, p3_eligibility = p3_eligibility_snapshot(fixtures, datetime.now(timezone.utc))
+        if args.p3_source_scope_report:
+            attach_p3_source_kickoffs(fixtures, args.p3_source_scope_report, datetime.now(timezone.utc))
         log.info("P3 fixture eligibility: eligible=%s excluded_placeholders=%s",
                  len(fixtures), len(p3_eligibility["excluded"]))
     if not fixtures:
