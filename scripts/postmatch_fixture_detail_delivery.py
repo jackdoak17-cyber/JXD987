@@ -754,11 +754,32 @@ def candidate_target_fixture_ids(
         # displaced by older due timestamps in unrelated cohorts.
         # Every fifth quarter-hour window remains available to the ordinary
         # new/retry lanes even during a sustained live slate.
+        # A target fixture can become FT while its last detail read was still
+        # in play. That pending read may have a 60/180-minute retry backoff,
+        # hiding the first finished detail until after the launch deadline.
+        # Reuse the existing bounded live batch to probe that transition at
+        # most every 30 minutes during the first four hours from kickoff.
+        # A provider that remains in play stays pending; quality confirmation
+        # and the normal backoff are not bypassed by an acceptance shortcut.
+        finish_probe = """
+          f.league_id in (8,9,82,301,384,564)
+          and f.starting_at >= now() - interval '4 hours'
+          and d.provider_finished is not true
+          and d.accepted_snapshot_id is null
+          and d.last_attempted_at <= now() - interval '30 minutes'
+          and d.next_attempt_at > now()
+        """
+        live_due = f"""
+          case when {finish_probe}
+            then d.last_attempted_at + interval '30 minutes'
+            else coalesce(d.next_attempt_at, f.starting_at)
+          end
+        """
         live_query = f"""
             select live.id,live.deadline_priority
               from (
                 select f.id, f.league_id, f.season_id,
-                       coalesce(d.next_attempt_at, f.starting_at) as due_at,
+                       {live_due} as due_at,
                        finish.finished_at,
                        case
                          when finish.finished_at <= now() - interval '45 minutes' then 0
@@ -771,7 +792,7 @@ def candidate_target_fixture_ids(
                                     else 1
                                   end,
                                   finish.finished_at,
-                                  coalesce(d.next_attempt_at, f.starting_at), f.id
+                                  {live_due}, f.id
                        ) as cohort_rank
                   from public.fixtures f
                   left join public.fixture_detail_delivery_status d on d.fixture_id=f.id
@@ -796,6 +817,7 @@ def candidate_target_fixture_ids(
                      or (d.status = 'provider_pending' and (
                        d.next_attempt_at is null
                        or d.next_attempt_at <= now()
+                       or ({finish_probe})
                        or (d.reason_code in (
                          'provider_pending_optional_metrics',
                          'provider_pending_identity',

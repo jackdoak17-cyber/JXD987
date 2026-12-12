@@ -467,6 +467,66 @@ def test_six_recent_finished_cohorts_get_a_bounded_confirmation_turn(monkeypatch
     assert new_ids[0] in batch  # Every fifth window preserves background progress.
 
 
+def test_recent_launch_final_gets_a_bounded_first_finish_probe(monkeypatch) -> None:
+    """A pre-finish retry backoff must not hide the first FT detail read."""
+    assert postmatch.backoff_time(
+        4, datetime(2026, 12, 11, 21, 7, 13, tzinfo=timezone.utc),
+    ) == "2026-12-12T00:07:13Z"
+    assert postmatch.backoff_time(
+        3, datetime(2026, 12, 11, 21, 53, 41, tzinfo=timezone.utc),
+    ) == "2026-12-11T22:53:41Z"
+    queries: list[str] = []
+
+    class Cursor:
+        rows: list[tuple[int, int]] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, statement, params):
+            queries.append(statement)
+            self.rows = ([(19735084, 1), (19732589, 1)]
+                         if "row_number() over" in statement else [])[:params[-1]]
+
+        def fetchall(self):
+            return self.rows
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def cursor(self):
+            return Cursor()
+
+    monkeypatch.setattr(postmatch.psycopg2, "connect", lambda *_args, **_kwargs: Connection())
+    candidates = postmatch.candidate_target_fixture_ids(
+        "postgres://target", [82, 564], 20,
+    )
+    metadata = {
+        19735084: (82, 28321, None, 0, 0),
+        19732589: (564, 27965, None, 0, 0),
+    }
+    batch = queue.cohort_limited_fixture_ids(candidates, metadata, 2)
+    assert batch == [19735084, 19732589]
+    assert len(batch) <= 20
+    assert len({metadata[fixture_id][:2] for fixture_id in batch}) <= 2
+    live_sql = next(query for query in queries if "row_number() over" in query)
+    assert "f.league_id in (8,9,82,301,384,564)" in live_sql
+    assert "f.starting_at >= now() - interval '4 hours'" in live_sql
+    assert "d.provider_finished is not true" in live_sql
+    assert "d.accepted_snapshot_id is null" in live_sql
+    assert "d.last_attempted_at <= now() - interval '30 minutes'" in live_sql
+    assert "d.next_attempt_at > now()" in live_sql
+    assert "then d.last_attempted_at + interval '30 minutes'" in live_sql
+    assert "finish.finished_at <= now() - interval '45 minutes'" in live_sql
+
+
 def test_verified_finish_deadline_survives_background_reservation(monkeypatch) -> None:
     """Two due league-82 finishes must retain a bounded slot on the fifth tick."""
     class Cursor:
