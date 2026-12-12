@@ -340,6 +340,11 @@ def test_recent_due_pending_cohorts_rotate_without_displacing_new_finals(
         def execute(self, statement, params):
             queries.append(statement)
             limit = params[-1]
+            if "row_number() over" in statement:
+                ids = pending_ids if urgent_pending else []
+                self.rows = [(fixture_id, 2, metadata[fixture_id][0], metadata[fixture_id][1])
+                             for fixture_id in ids[:limit]]
+                return
             if "d.fixture_id is null" in statement:
                 ids = new_ids
             elif "d.status in ('failed', 'export_failed'" in statement:
@@ -433,7 +438,12 @@ def test_six_recent_finished_cohorts_get_a_bounded_confirmation_turn(monkeypatch
                 ids = live_ids
             else:
                 ids = []
-            self.rows = [(fixture_id, True) for fixture_id in ids[:params[-1]]]
+            self.rows = (
+                [(fixture_id, 1, metadata[fixture_id][0], metadata[fixture_id][1])
+                 for fixture_id in ids[:params[-1]]]
+                if "row_number() over" in statement else
+                [(fixture_id, True) for fixture_id in ids[:params[-1]]]
+            )
 
         def fetchall(self):
             return self.rows
@@ -488,7 +498,7 @@ def test_recent_launch_final_gets_one_probe_per_trusted_core_revision(monkeypatc
 
         def execute(self, statement, params):
             queries.append(statement)
-            self.rows = ([(19735084, 1), (19732589, 1)]
+            self.rows = ([(19735084, 1, 82, 28321), (19732589, 1, 564, 27965)]
                          if "row_number() over" in statement else [])[:params[-1]]
 
         def fetchall(self):
@@ -544,7 +554,7 @@ def test_verified_finish_deadline_survives_background_reservation(monkeypatch) -
 
         def execute(self, statement, params):
             if "row_number() over" in statement:
-                self.rows = [(19735097, 0), (19735095, 0)]
+                self.rows = [(19735097, 0, 82, 28321), (19735095, 0, 82, 28321)]
             elif "d.fixture_id is null" in statement:
                 self.rows = [(70001,)]
             else:
@@ -574,6 +584,71 @@ def test_verified_finish_deadline_survives_background_reservation(monkeypatch) -
     bounded = queue.cohort_limited_fixture_ids(candidates, metadata, 2)[:20]
     assert bounded[:2] == [19735097, 19735095]
     assert 70001 in bounded
+
+
+def test_first_null_launch_deadlines_preempt_nonlaunch_and_duplicate_cohort(monkeypatch) -> None:
+    """The PSG/Lecce first-read case gets two launch cohorts in one bounded batch."""
+    queries: list[str] = []
+    metadata = {
+        19715514: (301, 28083, None, 0, 0),
+        19715515: (301, 28083, None, 0, 0),
+        19713471: (384, 28083, None, 0, 0),
+        72001: (72, 28083, None, 0, 0),
+        46201: (462, 28083, None, 0, 0),
+    }
+
+    class Cursor:
+        rows: list[tuple[int, ...]] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, statement, params):
+            queries.append(statement)
+            if "row_number() over" in statement:
+                # SQL's deadline-first order. The duplicate league-301 row
+                # is still eligible for the later batch, not this prefix.
+                self.rows = [
+                    (19715514, 0, 301, 28083),
+                    (19715515, 0, 301, 28083),
+                    (19713471, 0, 384, 28083),
+                    (72001, 2, 72, 28083),
+                    (46201, 2, 462, 28083),
+                ][:params[-1]]
+            elif "d.fixture_id is null" in statement:
+                self.rows = [(72001,), (46201,)]
+            else:
+                self.rows = []
+
+        def fetchall(self):
+            return self.rows
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def cursor(self):
+            return Cursor()
+
+    monkeypatch.setattr(postmatch.psycopg2, "connect", lambda *_args, **_kwargs: Connection())
+    monkeypatch.setattr(postmatch, "utc_now", lambda: datetime.fromtimestamp(900 * 1000, tz=timezone.utc))
+    candidates = postmatch.candidate_target_fixture_ids(
+        "postgres://target", [72, 301, 384, 462], 20,
+    )
+    batch = queue.cohort_limited_fixture_ids(candidates, metadata, 2)[:20]
+    assert batch[:2] == [19715514, 19713471]
+    assert len({metadata[fixture_id][:2] for fixture_id in batch}) <= 2
+    assert len(batch) <= 20
+    live_sql = next(query for query in queries if "row_number() over" in query)
+    assert "when f.league_id in (8,9,82,301,384,564)" in live_sql
+    assert "then 0" in live_sql and "then 1" in live_sql
+    assert "else 3" in live_sql
 
 
 def test_target_selection_requeues_legacy_accepted_rows_for_v2_evidence(
