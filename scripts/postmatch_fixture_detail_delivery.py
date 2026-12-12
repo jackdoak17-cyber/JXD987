@@ -754,24 +754,55 @@ def candidate_target_fixture_ids(
         # displaced by older due timestamps in unrelated cohorts.
         # Every fifth quarter-hour window remains available to the ordinary
         # new/retry lanes even during a sustained live slate.
+        # A target fixture can become FT while its last detail read was still
+        # in play. That pending read may have a 60/180-minute retry backoff,
+        # hiding the first finished detail until after the launch deadline.
+        # Reuse the existing bounded live batch for one early probe of each
+        # trusted core finish revision. The core evidence timestamp advances
+        # only when status or score changes. Once this worker records its
+        # attempt, an unfinished provider reply follows the normal backoff.
+        # A provider that remains in play stays pending; quality confirmation
+        # and the normal backoff are not bypassed by an acceptance shortcut.
+        finish_probe = """
+          f.league_id in (8,9,82,301,384,564)
+          and f.starting_at >= now() - interval '4 hours'
+          and d.provider_finished is not true
+          and d.accepted_snapshot_id is null
+          and d.last_attempted_at <= now() - interval '30 minutes'
+          and f.detail_finish_evidence_at > d.last_attempted_at
+          and upper(coalesce(nullif(btrim(f.status), ''), 'FT'))
+              in ('FT','AET','FT_PEN','FT-PEN','FTP','AFTER_PENALTIES','FINISHED','ENDED')
+          and upper(coalesce(nullif(btrim(f.status_code), ''), 'FT'))
+              in ('FT','AET','FT_PEN','FT-PEN','FTP','AFTER_PENALTIES','FINISHED','ENDED')
+          and d.next_attempt_at > now()
+        """
+        live_due = f"""
+          case when {finish_probe}
+            then d.last_attempted_at + interval '30 minutes'
+            else coalesce(d.next_attempt_at, f.starting_at)
+          end
+        """
         live_query = f"""
             select live.id,live.deadline_priority
               from (
                 select f.id, f.league_id, f.season_id,
-                       coalesce(d.next_attempt_at, f.starting_at) as due_at,
+                       {live_due} as due_at,
                        finish.finished_at,
+                       f.detail_finish_evidence_at,
                        case
-                         when finish.finished_at <= now() - interval '45 minutes' then 0
+                         when coalesce(finish.finished_at, f.detail_finish_evidence_at)
+                              <= now() - interval '45 minutes' then 0
                          else 1
                        end as deadline_priority,
                        row_number() over (
                          partition by f.league_id, f.season_id
-                         order by case
-                                    when finish.finished_at <= now() - interval '45 minutes' then 0
+                                  order by case
+                                    when coalesce(finish.finished_at, f.detail_finish_evidence_at)
+                                         <= now() - interval '45 minutes' then 0
                                     else 1
                                   end,
-                                  finish.finished_at,
-                                  coalesce(d.next_attempt_at, f.starting_at), f.id
+                                  coalesce(finish.finished_at, f.detail_finish_evidence_at, f.starting_at),
+                                  {live_due}, f.id
                        ) as cohort_rank
                   from public.fixtures f
                   left join public.fixture_detail_delivery_status d on d.fixture_id=f.id
@@ -796,6 +827,7 @@ def candidate_target_fixture_ids(
                      or (d.status = 'provider_pending' and (
                        d.next_attempt_at is null
                        or d.next_attempt_at <= now()
+                       or ({finish_probe})
                        or (d.reason_code in (
                          'provider_pending_optional_metrics',
                          'provider_pending_identity',
@@ -808,7 +840,8 @@ def candidate_target_fixture_ids(
               ) live
              where live.cohort_rank=1
                 or (live.deadline_priority=0 and live.cohort_rank=2)
-             order by live.deadline_priority,live.finished_at,
+             order by live.deadline_priority,
+                      coalesce(live.finished_at, live.detail_finish_evidence_at, live.due_at),
                       live.due_at, live.league_id, live.season_id, live.id
              limit %s
         """
