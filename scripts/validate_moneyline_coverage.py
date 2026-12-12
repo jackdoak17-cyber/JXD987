@@ -259,6 +259,7 @@ def fetch_league_coverage(
     max_price: float,
     placeholder_candidates: List[Dict[str, object]] | None = None,
     fixture_source: str = "public",
+    identity_conflicts: List[Dict[str, object]] | None = None,
 ) -> List[Dict[str, object]]:
     # Only these fixed SQL identifiers may enter the query. The Operations view
     # exposes the same timestamped provider fields to its restricted reader.
@@ -281,6 +282,9 @@ def fetch_league_coverage(
             HIDDEN_FIXTURE_STATUSES,
             [row["fixture_id"] for row in (placeholder_candidates or [])],
             [row["league_id"] for row in (placeholder_candidates or [])],
+            [row["fixture_id"] for row in (identity_conflicts or [])],
+            [row["league_id"] for row in (identity_conflicts or [])],
+            [row["source_starting_at"] for row in (identity_conflicts or [])],
             min_price,
             max_price,
             min_price,
@@ -312,6 +316,18 @@ with visible_fixtures as (
         and f.provider_participant_placeholder is true
         and f.provider_observed_at between statement_timestamp() - interval '{int(MAX_EVIDENCE_AGE.total_seconds())} seconds' and statement_timestamp()
         and f.starting_at > statement_timestamp()
+        and upper(regexp_replace(coalesce(f.status, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
+        and upper(regexp_replace(coalesce(f.status_code, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
+        and f.home_score is null and f.away_score is null
+        and f.home_ht_score is null and f.away_ht_score is null
+    )
+    and not exists (
+      select 1
+      from unnest(%s::bigint[], %s::bigint[], %s::timestamptz[])
+        as conflict(fixture_id, league_id, source_starting_at)
+      where conflict.fixture_id = {fixture_id_column}
+        and conflict.league_id = f.league_id
+        and conflict.source_starting_at = f.starting_at
         and upper(regexp_replace(coalesce(f.status, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
         and upper(regexp_replace(coalesce(f.status_code, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
         and f.home_score is null and f.away_score is null
@@ -400,6 +416,18 @@ order by league_id;
             }
         )
     return normalized
+
+
+def read_active_identity_conflicts(conn, fixture_source: str) -> List[Dict[str, object]]:
+    view = {
+        "public": "public.fixture_odds_active_conflicts",
+        "operations": "operations.fixture_odds_identity_conflict_evidence",
+    }[fixture_source]
+    with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            f"select fixture_id, league_id, source_starting_at from {view} order by fixture_id"
+        )
+        return [dict(row) for row in cur.fetchall()]
 
 
 def evaluate_failures(leagues: List[Dict[str, object]], fail_below_pct: float) -> List[Dict[str, object]]:
@@ -747,9 +775,11 @@ def main() -> None:
 
     conn = psycopg2.connect(db_url)
     try:
+        identity_conflicts = read_active_identity_conflicts(conn, args.fixture_source)
         leagues = fetch_league_coverage(
             conn, league_ids, args.days_forward, min_price, max_price,
             placeholder_candidates, fixture_source=args.fixture_source,
+            identity_conflicts=identity_conflicts,
         )
     finally:
         conn.close()
@@ -791,6 +821,7 @@ def main() -> None:
         "provider_report_paths": args.provider_report,
         "provider_report_max_age_hours": args.provider_report_max_age_hours,
         "placeholder_exclusion_candidates": placeholder_candidates,
+        "identity_conflict_exclusion_ids": [row["fixture_id"] for row in identity_conflicts],
         "provider_evidence_fixture_count": len(provider_evidence),
         "provider_evidence_errors": provider_evidence_errors,
         "provider_gaps": provider_gaps,

@@ -14,6 +14,7 @@ from sqlalchemy import select
 from jxd.db import get_engine, get_session
 from jxd.models import Base, Fixture, OddsOutcome
 from scripts.sync_odds import OddsStageWriter, apply_odds_stage
+from scripts.p3_identity_isolation import POLICY_VERSION as P3_ISOLATION_POLICY_VERSION
 
 
 class OddsStageTests(unittest.TestCase):
@@ -130,6 +131,7 @@ class OddsStageTests(unittest.TestCase):
                             "schema_version": 1,
                             "generated_at": datetime.now(timezone.utc).isoformat(),
                             "priority": "p3",
+                            "identity_isolation_policy_version": P3_ISOLATION_POLICY_VERSION,
                             "calendar_history": False,
                         }
                     ),
@@ -192,6 +194,25 @@ class OddsStageTests(unittest.TestCase):
             apply_odds_stage(stage, 60)
 
         self.assertEqual(self.prices(1004), [])
+
+    def test_p3_identity_exclusion_removes_only_conflicted_fixture(self) -> None:
+        self.add_fixture(1006, 48)
+        self.add_fixture(1007, 48)
+        seed = Path(self.temp_dir.name) / "seed.ndjson.gz"
+        writer = OddsStageWriter(seed, priority="p3", calendar_history=False)
+        writer.write_operation(fixture_id=1006, bookmaker_id=2, market_keys=["player_shots"], rows=[self.row(1006, 2.2)])
+        writer.write_operation(fixture_id=1007, bookmaker_id=2, market_keys=["player_shots"], rows=[self.row(1007, 2.4)])
+        writer.complete()
+        apply_odds_stage(seed, 60)
+
+        stage = Path(self.temp_dir.name) / "isolated.ndjson.gz"
+        writer = OddsStageWriter(stage, priority="p3", calendar_history=False)
+        writer.write_identity_exclusion(1006)
+        writer.complete()
+        result = apply_odds_stage(stage, 60)
+        self.assertEqual(result["operations_applied"], 1)
+        self.assertEqual(self.prices(1006), [])
+        self.assertEqual(self.prices(1007), [2.4])
 
 
 if __name__ == "__main__":

@@ -26,10 +26,16 @@ from scripts.reconcile_fixture_delivery_odds import reconcile
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = """
+create schema operations;
+create extension if not exists pgcrypto;
 create table public.fixtures(
   id bigint primary key, league_id int, starting_at timestamp,
   status text, status_code text, home_score int, away_score int,
-  home_team_id bigint, away_team_id bigint
+  home_team_id bigint, away_team_id bigint,
+  home_ht_score int, away_ht_score int,
+  provider_placeholder boolean default false,
+  provider_participant_placeholder boolean default false,
+  provider_observed_at timestamptz
 );
 create table public.odds_outcomes(
   id bigserial primary key, fixture_id bigint, bookmaker_id int,
@@ -51,7 +57,8 @@ create table public.odds_quote_verifications(
               participant_type,participant_id,line_key)
 );
 create table public.fixture_delivery_releases(
-  id uuid primary key, status text, pin_expires_at timestamptz, odds_rows int
+  id uuid primary key, status text, pin_expires_at timestamptz, odds_rows int,
+  metadata jsonb not null default '{}'::jsonb
 );
 create table public.fixture_delivery_current_publication(
   publication_key text primary key, release_id uuid
@@ -66,6 +73,51 @@ create table public.fixture_delivery_odds(
   line numeric, line_key numeric, price_decimal numeric, price_american int,
   source_last_updated_at timestamptz, observed_at timestamptz
 );
+create table public.fixture_delivery_odds_receipts (
+  id bigint generated always as identity primary key, release_id uuid,
+  version integer, kind text, row_count bigint, content_sha256 text,
+  source_sha256 text, source_ref text, source_watermark timestamptz,
+  rows_written integer, write_txid bigint, recorded_at timestamptz default now()
+);
+create table public.fixture_odds_identity_observations (
+  id bigint generated always as identity primary key, fixture_id bigint not null,
+  league_id bigint not null, state text not null,
+  resolution_reason text, source_starting_at timestamptz not null,
+  provider_event_id bigint, provider_starting_at timestamptz,
+  source_observed_at timestamptz not null, provider_observed_at timestamptz not null,
+  source_scope_sha256 text not null, provider_report_sha256 text not null,
+  next_retry_at timestamptz, recorded_at timestamptz default now()
+);
+create function public.reject_fixture_odds_identity_observation_mutation()
+returns trigger language plpgsql as $$ begin
+  raise exception 'fixture identity observations are append-only';
+end; $$;
+create trigger fixture_odds_identity_observations_immutable
+before update or delete on public.fixture_odds_identity_observations
+for each row execute function public.reject_fixture_odds_identity_observation_mutation();
+create view public.fixture_odds_active_conflicts as
+select fixture_id, league_id, source_starting_at, provider_event_id,
+  provider_starting_at, source_observed_at, provider_observed_at,
+  source_scope_sha256, provider_report_sha256, next_retry_at
+from (select distinct on (fixture_id) * from public.fixture_odds_identity_observations
+      order by fixture_id, id desc) latest
+where state in ('conflict', 'retry');
+create function operations.fixture_odds_fingerprint(p_release_id uuid)
+returns table(row_count bigint, content_sha256 text, source_sha256 text)
+language sql stable as $$
+  select count(*)::bigint,
+    encode(digest(coalesce(jsonb_agg(jsonb_build_array(o.fixture_id, o.bookmaker_id,
+      o.market_key, o.selection_key, o.participant_type, o.participant_id,
+      o.line, o.line_key, o.price_decimal, o.price_american,
+      o.source_last_updated_at, o.observed_at) order by o.fixture_id, o.bookmaker_id,
+      o.market_key, o.selection_key)::text, '[]'), 'sha256'), 'hex'),
+    encode(digest(coalesce(jsonb_agg(jsonb_build_array(o.fixture_id, o.bookmaker_id,
+      o.market_key, o.selection_key, o.participant_type, o.participant_id,
+      o.line, o.line_key, o.price_decimal, o.price_american,
+      o.source_last_updated_at) order by o.fixture_id, o.bookmaker_id,
+      o.market_key, o.selection_key)::text, '[]'), 'sha256'), 'hex')
+  from public.fixture_delivery_odds o where o.release_id = p_release_id;
+$$;
 """
 RELEASE = "11111111-1111-1111-1111-111111111111"
 SOURCE_OLD = "2026-11-21T21:00:00Z"
@@ -82,7 +134,7 @@ class AtomicOddsPostgresTests(unittest.TestCase):
             raise RuntimeError("atomic integration tests require a disposable odds_atomic_test_ database")
         with psycopg2.connect(cls.url) as conn:
             with conn.cursor() as cur:
-                cur.execute("drop schema public cascade; create schema public;")
+                cur.execute("drop schema if exists operations cascade; drop schema public cascade; create schema public;")
                 cur.execute(SCHEMA)
                 cur.execute((ROOT / "tests/fixtures/odds_quote_verifications_record.sql").read_text())
 
@@ -125,11 +177,14 @@ class AtomicOddsPostgresTests(unittest.TestCase):
                       public.fixture_delivery_releases,
                       public.fixture_delivery_current_publication,
                       public.fixture_delivery_schedule,
-                      public.fixture_delivery_odds restart identity;
+                      public.fixture_delivery_odds,
+                      public.fixture_delivery_odds_receipts,
+                      public.fixture_odds_identity_observations restart identity;
                 """)
                 cur.execute(
-                    "insert into public.fixtures values(1001,384,%s,'NS','NS',null,null,11,22) "
-                    "on conflict(id) do update set starting_at=excluded.starting_at",
+                    "insert into public.fixtures(id,league_id,starting_at,status,status_code,home_score,away_score,home_team_id,away_team_id) "
+                    "values(1001,384,%s,'NS','NS',null,null,11,22) "
+                    "on conflict(id) do update set starting_at=excluded.starting_at, status='NS', status_code='NS', home_score=null, away_score=null",
                     (datetime.now(timezone.utc) + timedelta(hours=12),),
                 )
                 cur.execute(
@@ -215,6 +270,193 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         finally:
             context.close()
 
+    def publish_p3_identity(self, conflicts: list[dict], retry: dict | None = None,
+                            *, inject_after_identity: bool = False,
+                            p2_report: dict | None = None) -> None:
+        now = datetime.now(timezone.utc)
+        report_path = self.root / "p3-report.json"
+        scope_path = self.root / "p3-scope.json"
+        retry_path = self.root / "p3-active-retry.json"
+        p2_path = self.root / "p2-report.json"
+        report_path.write_text(json.dumps({"priority": "p3", "generated_at": now.isoformat(),
+            "canonical_scope_sha256": "a" * 64, "identity_isolation_conflicts": conflicts,
+            "moneyline_coverage": [{"fixture_id": row["fixture_id"], "matching_status": "identity_conflict"} for row in conflicts]}))
+        scope_path.write_text(json.dumps({"observed_at": now.isoformat(), "canonical_p3_starting_at": {}}))
+        retry_path.write_text(json.dumps({"version": 1, "generated_at": now.isoformat(),
+            "active_fixture_ids": [] if conflicts else [1001], "retry": retry}))
+        if p2_report is not None:
+            p2_path.write_text(json.dumps(p2_report))
+        context = AtomicOddsPublication("p3", self.url, self.sqlite_db, [384], self.spool)
+        try:
+            with patch.object(AtomicOddsPublication, "verify_writer_fd"), patch.object(
+                AtomicOddsPublication, "release_p3_writer_lock"
+            ):
+                context.prepare()
+            original_record = context._record_p3_identity
+            if inject_after_identity:
+                def fail_after_identity() -> None:
+                    original_record()
+                    raise RuntimeError("injected after identity observation")
+                context._record_p3_identity = fail_after_identity
+            with patch.dict(os.environ, {
+                "ODDS_SYNC_REPORT_PATH": str(report_path),
+                "ODDS_P3_SOURCE_SCOPE_REPORT": str(scope_path),
+                "ODDS_P3_ACTIVE_RETRY_REPORT": str(retry_path),
+                "ODDS_P2_REPORT_PATH": str(p2_path),
+            }), patch("scripts.odds_atomic_publication.certify_p3_isolation", return_value=conflicts), patch.object(
+                context, "_validate_p3_moneyline"
+            ):
+                stage_and_upsert(self.url, self.csv_path, "test", [384], 0, 14,
+                    ["moneyline"], False, None, None, True, atomic_context=context)
+            context.mark_committed()
+            context.finalize()
+        finally:
+            context.close()
+
+    def test_p3_conflict_deletion_visibility_receipt_and_immutable_evidence(self) -> None:
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select starting_at from public.fixtures where id=1001")
+                source_start = cur.fetchone()[0].replace(tzinfo=timezone.utc).isoformat()
+        conflict = {"fixture_id": 1001, "league_id": 384, "source_starting_at": source_start,
+            "provider_event_id": 8001, "provider_starting_at": (datetime.fromisoformat(source_start) - timedelta(days=1)).isoformat(),
+            "source_observed_at": datetime.now(timezone.utc).isoformat(),
+            "provider_observed_at": datetime.now(timezone.utc).isoformat()}
+        self.publish_p3_identity([conflict])
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select count(*) from public.fixtures where id=1001")
+                self.assertEqual(cur.fetchone()[0], 1)
+                cur.execute("select count(*) from public.odds_outcomes where fixture_id=1001")
+                self.assertEqual(cur.fetchone()[0], 0)
+                cur.execute("select count(*) from public.fixture_delivery_odds where fixture_id=1001")
+                self.assertEqual(cur.fetchone()[0], 0)
+                cur.execute("select state, next_retry_at is not null from public.fixture_odds_identity_observations")
+                self.assertEqual(cur.fetchone(), ("conflict", True))
+                cur.execute("select row_count from public.fixture_delivery_odds_receipts order by id desc limit 1")
+                self.assertEqual(cur.fetchone()[0], 0)
+                with self.assertRaisesRegex(psycopg2.Error, "append-only"):
+                    cur.execute("update public.fixture_odds_identity_observations set state='resolved' where fixture_id=1001")
+
+    def test_p3_conflict_observation_rolls_back_with_odds_and_receipt(self) -> None:
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select starting_at from public.fixtures where id=1001")
+                source_start = cur.fetchone()[0].replace(tzinfo=timezone.utc).isoformat()
+        conflict = {"fixture_id": 1001, "league_id": 384, "source_starting_at": source_start,
+            "provider_event_id": 8001, "provider_starting_at": (datetime.fromisoformat(source_start) - timedelta(days=1)).isoformat(),
+            "source_observed_at": datetime.now(timezone.utc).isoformat(),
+            "provider_observed_at": datetime.now(timezone.utc).isoformat()}
+        with self.assertRaisesRegex(RuntimeError, "injected after identity observation"):
+            self.publish_p3_identity([conflict], inject_after_identity=True)
+        self.assertEqual(self.identities(), ("2.0", "2.0", "2.0"))
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select count(*) from public.fixture_odds_identity_observations")
+                self.assertEqual(cur.fetchone()[0], 0)
+
+    def test_p3_active_conflict_recovers_after_rollover_to_p2_with_fresh_quote(self) -> None:
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select starting_at from public.fixtures where id=1001")
+                original = cur.fetchone()[0].replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        conflict = {"fixture_id": 1001, "league_id": 384, "source_starting_at": original.isoformat(),
+            "provider_event_id": 8001, "provider_starting_at": (original - timedelta(days=1)).isoformat(),
+            "source_observed_at": now.isoformat(), "provider_observed_at": now.isoformat()}
+        self.publish_p3_identity([conflict])
+        corrected = datetime.now(timezone.utc) + timedelta(hours=1)
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("update public.fixtures set starting_at=%s where id=1001", (corrected,))
+                cur.execute("""insert into public.odds_outcomes
+                    (fixture_id,bookmaker_id,market_key,selection_key,price_decimal,price_american,
+                     participant_type,participant_id,last_updated_at)
+                    values (1001,2,'moneyline','home',2.5,150,'team',11,%s)""", (SOURCE_NEW,))
+                cur.execute("""update public.odds_quote_verifications set price_decimal=2.5,
+                    source_last_updated_at=%s,last_verified_at=now(),source_run_id='p2-fresh-1001'
+                    where fixture_id=1001""", (SOURCE_NEW,))
+        observed = datetime.now(timezone.utc).isoformat()
+        event = {"event_id": 9001, "date": corrected.isoformat(), "home": "Home", "away": "Away"}
+        retry = {"version": 1, "fixture_id": 1001, "status": "matched", "event": event,
+                 "odds_response_status": "received", "source_observed_at": observed,
+                 "provider_observed_at": observed}
+        p2_report = {"priority": "p2", "generated_at": observed, "errors": [],
+            "coverage_gaps": [], "market_parse_gaps": [], "moneyline_coverage": [{
+                "fixture_id": 1001, "matching_status": "matched", "event_id": 9001,
+                "event": {"date": corrected.isoformat()}, "odds_response_status": "received",
+                "supported_moneyline_bookmakers": ["bet365"]}]}
+        self.publish_p3_identity([], retry, p2_report=p2_report)
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select count(*) from public.fixture_odds_active_conflicts")
+                self.assertEqual(cur.fetchone()[0], 0)
+                cur.execute("select state,resolution_reason from public.fixture_odds_identity_observations order by id desc limit 1")
+                self.assertEqual(cur.fetchone(), ("resolved", "matched_fresh_quote"))
+                cur.execute("select price_decimal::text from public.fixture_delivery_odds where fixture_id=1001")
+                self.assertEqual(cur.fetchone()[0], "2.5")
+
+    def test_p3_active_conflict_recovers_no_price_after_rollover(self) -> None:
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select starting_at from public.fixtures where id=1001")
+                original = cur.fetchone()[0].replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        conflict = {"fixture_id": 1001, "league_id": 384, "source_starting_at": original.isoformat(),
+            "provider_event_id": 8001, "provider_starting_at": (original - timedelta(days=1)).isoformat(),
+            "source_observed_at": now.isoformat(), "provider_observed_at": now.isoformat()}
+        self.publish_p3_identity([conflict])
+        corrected = datetime.now(timezone.utc) + timedelta(hours=1)
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("update public.fixtures set starting_at=%s where id=1001", (corrected,))
+        self.csv_path.write_text("fixture_id,bookmaker_id,market_key,selection_key,line,price_decimal,price_american,participant_type,participant_id,last_updated_at\n")
+        observed = datetime.now(timezone.utc).isoformat()
+        retry = {"version": 1, "fixture_id": 1001, "status": "matched",
+                 "event": {"event_id": 9001, "date": corrected.isoformat()},
+                 "odds_response_status": "empty", "source_observed_at": observed,
+                 "provider_observed_at": observed}
+        self.publish_p3_identity([], retry)
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select state,resolution_reason from public.fixture_odds_identity_observations order by id desc limit 1")
+                self.assertEqual(cur.fetchone(), ("resolved", "matched_no_price"))
+                cur.execute("select count(*) from public.odds_outcomes where fixture_id=1001")
+                self.assertEqual(cur.fetchone()[0], 0)
+
+    def test_p3_conflict_retains_hold_until_official_final_then_restores_history_without_odds(self) -> None:
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select starting_at from public.fixtures where id=1001")
+                original = cur.fetchone()[0].replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        conflict = {"fixture_id": 1001, "league_id": 384, "source_starting_at": original.isoformat(),
+            "provider_event_id": 8001, "provider_starting_at": (original - timedelta(days=1)).isoformat(),
+            "source_observed_at": now.isoformat(), "provider_observed_at": now.isoformat()}
+        self.publish_p3_identity([conflict])
+        observed = datetime.now(timezone.utc).isoformat()
+        self.csv_path.write_text("fixture_id,bookmaker_id,market_key,selection_key,line,price_decimal,price_american,participant_type,participant_id,last_updated_at\n")
+        self.publish_p3_identity([], {"version": 1, "fixture_id": 1001, "status": "unmatched",
+                                      "source_observed_at": observed, "provider_observed_at": observed})
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select state from public.fixture_odds_identity_observations order by id desc limit 1")
+                self.assertEqual(cur.fetchone()[0], "retry")
+                cur.execute("select count(*) from public.fixture_odds_active_conflicts")
+                self.assertEqual(cur.fetchone()[0], 1)
+                cur.execute("""update public.fixtures set starting_at=now()-interval '1 hour',
+                    status='FT',status_code='FT',home_score=2,away_score=1 where id=1001""")
+        self.publish_p3_identity([], {"version": 1, "fixture_id": 1001, "status": "official_final",
+                                      "source_observed_at": datetime.now(timezone.utc).isoformat()})
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select state,resolution_reason from public.fixture_odds_identity_observations order by id desc limit 1")
+                self.assertEqual(cur.fetchone(), ("resolved", "official_final_no_odds"))
+                cur.execute("select count(*) from public.fixture_odds_active_conflicts")
+                self.assertEqual(cur.fetchone()[0], 0)
+                cur.execute("select status,home_score,away_score from public.fixtures where id=1001")
+                self.assertEqual(cur.fetchone(), ("FT", 2, 1))
+
     def identities(self) -> tuple[str, str, str]:
         with psycopg2.connect(self.url) as conn:
             with conn.cursor() as cur:
@@ -258,7 +500,7 @@ class AtomicOddsPostgresTests(unittest.TestCase):
                 AtomicOddsPublication, "release_p3_writer_lock"
             ):
                 context.prepare()
-            with self.assertRaisesRegex(RuntimeError, "moneyline coverage validation failed"):
+            with patch.object(context, "_prepare_p3_identity"), self.assertRaisesRegex(RuntimeError, "moneyline coverage validation failed"):
                 stage_and_upsert(
                     self.url, self.csv_path, "test", [384], 0, 14,
                     ["moneyline"], False, None, None, True,

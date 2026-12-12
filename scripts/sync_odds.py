@@ -35,6 +35,7 @@ from jxd.odds_api_client import OddsApiClient, OddsApiError
 from scripts.odds_provider_run_metrics import summarize_fetch, write_run_metric
 from scripts.p3_report_handoff import write_report_atomic
 from scripts.fixture_placeholder_policy import POLICY_VERSION, expected_unresolved_placeholder
+from scripts.p3_identity_isolation import POLICY_VERSION as P3_ISOLATION_POLICY_VERSION, certify as certify_p3_isolation, scope_sha256
 from scripts.odds_quote_verification import (
     is_verifiable_quote_row,
     observation_from_row,
@@ -2483,12 +2484,14 @@ class OddsStageWriter:
         self.handle = opener(self.temp_path, "wt", encoding="utf-8")
         self.operation_count = 0
         self.row_count = 0
+        self.identity_exclusion_ids: List[int] = []
         self.handle.write(json.dumps({
             "type": "header",
             "schema_version": ODDS_STAGE_SCHEMA_VERSION,
             "generated_at": utc_now_iso(),
             "priority": priority,
             "calendar_history": calendar_history,
+            **({"identity_isolation_policy_version": P3_ISOLATION_POLICY_VERSION} if priority == "p3" else {}),
         }, separators=(",", ":")) + "\n")
 
     def write_operation(
@@ -2510,12 +2513,24 @@ class OddsStageWriter:
         self.operation_count += 1
         self.row_count += len(serialized_rows)
 
+    def write_identity_exclusion(self, fixture_id: int) -> None:
+        if self.identity_exclusion_ids:
+            raise ValueError("P3 stage permits at most one identity exclusion")
+        self.identity_exclusion_ids.append(int(fixture_id))
+        self.handle.write(json.dumps({
+            "type": "identity_exclusion",
+            "fixture_id": int(fixture_id),
+            "reason": "identity_conflict",
+        }, separators=(",", ":")) + "\n")
+        self.operation_count += 1
+
     def complete(self) -> None:
         self.handle.write(json.dumps({
             "type": "trailer",
             "complete": True,
             "operation_count": self.operation_count,
             "row_count": self.row_count,
+            **({"identity_exclusion_ids": self.identity_exclusion_ids} if self.identity_exclusion_ids else {}),
         }, separators=(",", ":")) + "\n")
         self.handle.flush()
         self.handle.close()
@@ -2577,6 +2592,7 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
     row_count = 0
     staged_row_count = 0
     skipped_out_of_scope = 0
+    identity_exclusion_ids: List[int] = []
     fixture_scope_cache: Dict[int, bool] = {}
     now_utc = datetime.now(timezone.utc)
     try:
@@ -2591,6 +2607,8 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
                         raise ValueError("stage header must be the first and only header")
                     if record.get("schema_version") != ODDS_STAGE_SCHEMA_VERSION:
                         raise ValueError("unsupported odds stage schema version")
+                    if record.get("priority") == "p3" and record.get("identity_isolation_policy_version") != P3_ISOLATION_POLICY_VERSION:
+                        raise ValueError("P3 isolation policy is absent from stage")
                     generated_at = _parse_stage_generated_at(record.get("generated_at"))
                     age_minutes = (now_utc - generated_at).total_seconds() / 60
                     if age_minutes < -5 or age_minutes > max_age_minutes:
@@ -2604,8 +2622,27 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
                         raise ValueError("stage has an invalid trailer")
                     trailer = record
                     continue
-                if record_type != "operation" or header is None or trailer is not None:
+                if header is None or trailer is not None or record_type not in {"operation", "identity_exclusion"}:
                     raise ValueError(f"invalid odds stage record at line {line_number}")
+                if record_type == "identity_exclusion":
+                    fixture_id = record.get("fixture_id")
+                    if (header.get("priority") != "p3" or type(fixture_id) is not int or fixture_id <= 0
+                            or record.get("reason") != "identity_conflict" or identity_exclusion_ids):
+                        raise ValueError("invalid P3 identity exclusion operation")
+                    local_start = session.execute(
+                        text("select starting_at from fixtures where id = :fixture_id"),
+                        {"fixture_id": fixture_id},
+                    ).scalar_one_or_none()
+                    if isinstance(local_start, str):
+                        local_start = parse_timestamp(local_start)
+                    if isinstance(local_start, datetime) and local_start.tzinfo is not None:
+                        local_start = local_start.astimezone(timezone.utc).replace(tzinfo=None)
+                    if not isinstance(local_start, datetime) or fixture_priority_bucket(local_start, now_utc.replace(tzinfo=None)) != "p3":
+                        raise ValueError("P3 identity exclusion is outside its owned fixture scope")
+                    session.execute(text("delete from odds_outcomes where fixture_id = :fixture_id"), {"fixture_id": fixture_id})
+                    identity_exclusion_ids.append(fixture_id)
+                    operation_count += 1
+                    continue
                 fixture_id = int(record["fixture_id"])
                 bookmaker_id = int(record["bookmaker_id"])
                 market_keys = [str(key) for key in record.get("market_keys") or [] if key]
@@ -2657,6 +2694,8 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
             raise ValueError("odds stage is incomplete")
         if int(trailer.get("operation_count", -1)) != operation_count + skipped_out_of_scope:
             raise ValueError("odds stage operation count does not match trailer")
+        if trailer.get("identity_exclusion_ids", []) != identity_exclusion_ids:
+            raise ValueError("P3 identity exclusion trailer does not match")
         expected_rows = int(trailer.get("row_count", -1))
         if expected_rows != staged_row_count:
             raise ValueError("odds stage row count does not match trailer")
@@ -4358,6 +4397,7 @@ def main() -> None:
         except OSError as exc:
             log.warning("Failed to write debug odds %s: %s", args.debug_odds_out, exc)
 
+    p3_isolation_conflicts: List[Dict[str, object]] | None = None
     if args.report_out:
         report = {
             "generated_at": utc_now_iso(),
@@ -4386,6 +4426,7 @@ def main() -> None:
             "events_matched": events_matched_total,
             "events_unmatched_samples": events_unmatched_samples,
             "moneyline_coverage": moneyline_coverage,
+            **({"identity_isolation_policy_version": P3_ISOLATION_POLICY_VERSION} if args.priority == "p3" else {}),
             **({"fixture_eligibility": p3_eligibility} if p3_eligibility is not None else {}),
             "league_stats": league_stats,
             "outcomes_written": outcomes_total,
@@ -4401,6 +4442,16 @@ def main() -> None:
             "market_parse_gaps": list(market_parse_gap_by_book.values()),
             "unmatched_players": len(unmatched_details),
         }
+        if args.priority == "p3" and args.stage_out:
+            try:
+                source_scope = json.loads(args.p3_source_scope_report.read_text(encoding="utf-8"))
+                report["canonical_scope_sha256"] = scope_sha256(source_scope)
+                p3_isolation_conflicts = certify_p3_isolation(report, source_scope, datetime.now(timezone.utc))
+            except (OSError, TypeError, ValueError) as exc:
+                if stage_writer is not None:
+                    stage_writer.abort()
+                raise SystemExit(f"P3 identity isolation refused: {exc}") from exc
+            report["identity_isolation_conflicts"] = p3_isolation_conflicts
         write_report_atomic(Path(args.report_out), report)
 
     observation_run_id = None
@@ -4453,6 +4504,12 @@ def main() -> None:
             stage_writer.abort()
         raise SystemExit("One or more league fetches or coverage checks failed.")
     if stage_writer is not None:
+        if args.priority == "p3":
+            if p3_isolation_conflicts is None:
+                stage_writer.abort()
+                raise SystemExit("P3 stage requires a certified identity isolation report")
+            for conflict in p3_isolation_conflicts:
+                stage_writer.write_identity_exclusion(int(conflict["fixture_id"]))
         stage_writer.complete()
         log.info(
             "Wrote complete odds stage %s operations=%s rows=%s",
