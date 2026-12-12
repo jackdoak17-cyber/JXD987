@@ -306,6 +306,7 @@ class LeagueResult:
     alias_stats: Dict[str, Dict[str, object]] = field(default_factory=dict)
     alias_errors: Dict[str, str] = field(default_factory=dict)
     fixtures_with_odds_payload: int = 0
+    settled_prequoted_fixture_ids: Set[int] = field(default_factory=set)
 
 
 def normalize_slug(value: str) -> str:
@@ -1475,6 +1476,19 @@ def league_coverage_gap(
             "aliases": list(result.alias_stats),
         }
     if result.events_matched == 0:
+        # A settled event is deliberately not refetched when its fixture
+        # already has complete stored moneyline. Count that exact, proven
+        # fixture as covered without excusing another unmatched fixture.
+        if (len(result.settled_prequoted_fixture_ids) == result.fixtures_fetched
+                and len(result.moneyline_coverage) == result.fixtures_fetched
+                and all(
+                    int(row.get("fixture_id") or 0) in result.settled_prequoted_fixture_ids
+                    and row.get("matching_status") == "matched"
+                    and str((row.get("event") or {}).get("status") or "").lower() in SETTLED_EVENT_STATUSES
+                    and row.get("odds_response_status") == "not_requested"
+                    for row in result.moneyline_coverage
+                )):
+            return None
         return {
             "league_id": result.league_id,
             "reason": "provider_events_but_no_fixture_matches",
@@ -1644,6 +1658,20 @@ def fetch_league_odds_payload(
                 if not bool(fixture.get("has_complete_moneyline_odds")):
                     if (event_id, fixture_id) not in historical_backfill:
                         historical_backfill.append((event_id, fixture_id))
+                elif not calendar_history and fixture.get("is_settled") is True:
+                    # A fuzzy team/time match is sufficient to discover odds,
+                    # but cannot excuse a league coverage gap.  The existing
+                    # stored price is proof only for this exact settled event.
+                    source_dt = fixture.get("source_match_starting_at") or fixture.get("starting_at")
+                    try:
+                        provider_dt = datetime.fromisoformat(str(event.get("date") or "").replace("Z", "+00:00"))
+                        provider_dt = provider_dt.astimezone(timezone.utc).replace(tzinfo=None) if provider_dt.tzinfo else None
+                    except (TypeError, ValueError):
+                        provider_dt = None
+                    if isinstance(source_dt, datetime) and source_dt.tzinfo:
+                        source_dt = source_dt.astimezone(timezone.utc).replace(tzinfo=None)
+                    if isinstance(source_dt, datetime) and source_dt == provider_dt:
+                        result.settled_prequoted_fixture_ids.add(fixture_id)
                 return fixture_id
 
             event_to_fixture[event_id] = fixture_id
@@ -4176,6 +4204,7 @@ def main() -> None:
             "events_returned": result.events_returned,
             "events_matched": result.events_matched,
             "moneyline_evidence": len(result.moneyline_coverage),
+            "settled_prequoted_fixtures": len(result.settled_prequoted_fixture_ids),
             "fixtures_with_odds_payload": result.fixtures_with_odds_payload,
             "aliases": result.alias_stats,
             "alias_errors": result.alias_errors,
