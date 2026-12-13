@@ -16,6 +16,7 @@ MAX_CONFLICTS = 1
 MAX_SOURCE_AGE = timedelta(minutes=30)
 MAX_REPORT_AGE = timedelta(hours=6)
 MAX_EVENT_DRIFT = timedelta(hours=3)  # config/odds_api_matcher_contract.json
+RECOVERY_CONTRACT_VERSION = 1
 
 
 def scope_sha256(scope: dict) -> str:
@@ -23,6 +24,12 @@ def scope_sha256(scope: dict) -> str:
         "p3_fixture_ids": scope.get("p3_fixture_ids"),
         "canonical_p3_starting_at": scope.get("canonical_p3_starting_at"),
         "canonical_pending_placeholder_resolutions": scope.get("canonical_pending_placeholder_resolutions", []),
+        "source_recovery_contract_version": scope.get("source_recovery_contract_version"),
+        "initial_missing_fixture_ids": scope.get("initial_missing_fixture_ids"),
+        "canonical_initial_missing_starting_at": scope.get("canonical_initial_missing_starting_at"),
+        "missing_fixture_ids": scope.get("missing_fixture_ids"),
+        "recovered_missing_fixtures": scope.get("recovered_missing_fixtures"),
+        "final_source_fixture_count": scope.get("final_source_fixture_count"),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -32,6 +39,32 @@ def _instant(value: object) -> datetime:
     if parsed.tzinfo is None:
         raise ValueError("identity evidence has no timezone")
     return parsed.astimezone(timezone.utc)
+
+
+def verified_missing_recovery(evidence: dict, now: datetime) -> bool:
+    """Prove one initially absent SQLite fixture came from this exact by-ID fetch."""
+    try:
+        fixture_id = evidence["fixture_id"]
+        source, provider = evidence["source"], evidence["provider"]
+        started = _instant(evidence["fetch_started_at"])
+        completed = _instant(evidence["fetch_completed_at"])
+        observed = _instant(provider["provider_observed_at"])
+        source_start = _instant(source["starting_at"])
+        provider_start = _instant(provider["starting_at"])
+        fields = ("league_id", "status", "status_code", "home_team_id", "away_team_id",
+                  "home_score", "away_score", "home_ht_score", "away_ht_score",
+                  "provider_placeholder", "provider_participant_placeholder", "has_provider_scores")
+        return (
+            type(fixture_id) is int and fixture_id > 0
+            and source.get("fixture_id") == provider.get("fixture_id") == provider.get("raw_provider_fixture_id") == fixture_id
+            and all(field in source and field in provider for field in fields)
+            and all(source.get(field) == provider.get(field) for field in fields)
+            and abs(source_start - provider_start) <= timedelta(seconds=1)
+            and started <= observed <= completed <= now
+            and now - observed <= MAX_PENDING_REFRESH_AGE
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def certify(report: dict, scope: dict, now: datetime) -> list[dict]:
@@ -57,6 +90,32 @@ def certify(report: dict, scope: dict, now: datetime) -> list[dict]:
         raise ValueError("P3 provider capture is incomplete")
     if any(scope.get(key) for key in ("missing_fixture_ids", "unresolved_kickoff_drift_ids", "unresolved_fixture_ids", "unresolved_placeholder_evidence_ids")):
         raise ValueError("P3 canonical scope is incomplete")
+
+    initial_missing = scope.get("initial_missing_fixture_ids")
+    recovered = scope.get("recovered_missing_fixtures")
+    initial_starts = scope.get("canonical_initial_missing_starting_at")
+    if (scope.get("source_recovery_contract_version") != RECOVERY_CONTRACT_VERSION
+            or not isinstance(initial_missing, list) or not isinstance(recovered, list)
+            or not isinstance(initial_starts, dict)
+            or any(type(value) is not int or value <= 0 for value in initial_missing)
+            or len(initial_missing) != len(set(initial_missing))
+            or set(initial_starts) != {str(value) for value in initial_missing}
+            or scope.get("final_source_fixture_count") != scope.get("source_fixture_count")
+            or type(scope.get("source_fixture_count")) is not int
+            or type(scope.get("reconcile_request_count")) is not int
+            or type(scope.get("provider_reconciled_count")) is not int
+            or scope["provider_reconciled_count"] != scope["reconcile_request_count"]
+            or scope["reconcile_request_count"] > scope.get("reconcile_request_limit", 25)
+            or {row.get("fixture_id") for row in recovered if isinstance(row, dict)} != set(initial_missing)
+            or len(recovered) != len(initial_missing)):
+        raise ValueError("P3 recovered source scope is unverified")
+    for evidence in recovered:
+        if not isinstance(evidence, dict) or not verified_missing_recovery(evidence, source_at):
+            raise ValueError("P3 recovered fixture lacks exact provider proof")
+        fixture_id = evidence["fixture_id"]
+        canonical_start = initial_starts[str(fixture_id)]
+        if evidence["source"]["starting_at"] != canonical_start:
+            raise ValueError("P3 recovered fixture changed canonical kickoff")
 
     source_ids = scope.get("p3_fixture_ids")
     kickoffs = scope.get("canonical_p3_starting_at")

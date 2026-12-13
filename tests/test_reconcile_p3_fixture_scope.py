@@ -5,6 +5,7 @@ import pytest
 
 from scripts import reconcile_p3_fixture_scope as scope
 from jxd.sync import SyncService
+from scripts.p3_identity_isolation import POLICY_VERSION, certify, scope_sha256
 
 REAL_LOCAL_IDENTITY_ROWS = scope.local_identity_rows
 
@@ -38,6 +39,14 @@ class _Engine:
 
 def _run(monkeypatch, tmp_path, reconciled):
     existing = set()
+    fixture_id = 19912651
+    source_start = datetime.now(timezone.utc) + timedelta(days=3)
+    observed = {"at": None}
+    source_row = {"fixture_id": fixture_id, "league_id": 779, "starting_at": source_start,
+                  "status": "NS", "status_code": "NS", "home_team_id": 31, "away_team_id": 32,
+                  "home_score": None, "away_score": None, "home_ht_score": None, "away_ht_score": None,
+                  "provider_placeholder": False, "provider_participant_placeholder": False,
+                  "provider_observed_at": None, "has_provider_scores": False}
 
     class _Service:
         def __init__(self, *_args):
@@ -52,13 +61,17 @@ def _run(monkeypatch, tmp_path, reconciled):
             assert includes == ["participants", "scores", "state"]
             if reconciled:
                 existing.update(fixture_ids)
+                observed["at"] = datetime.now(timezone.utc).isoformat()
             return len(fixture_ids) if reconciled else 0
 
     monkeypatch.setattr(scope.psycopg2, "connect", lambda *_a, **_kw: _Connection())
     monkeypatch.setattr(scope, "get_db_url", lambda: "postgres://unused")
-    monkeypatch.setattr(scope, "canonical_ids", lambda *_a: ([19912651], [19912651],
-                                                       {19912651: datetime.now(timezone.utc) + timedelta(days=3)}))
+    monkeypatch.setattr(scope, "canonical_ids", lambda *_a: ([fixture_id], [fixture_id], {fixture_id: source_start}))
     monkeypatch.setattr(scope, "canonical_placeholder_evidence", lambda *_a: {})
+    monkeypatch.setattr(scope, "canonical_placeholder_rows", lambda *_a: {fixture_id: source_row})
+    monkeypatch.setattr(scope, "local_identity_rows", lambda *_a: {fixture_id: dict(
+        source_row, starting_at=source_start.isoformat(), provider_observed_at=observed["at"],
+        raw_provider_fixture_id=fixture_id)} if existing else {})
     monkeypatch.setattr(scope, "local_ids", lambda *_a: set(existing))
     monkeypatch.setattr(scope, "local_kickoffs", lambda *_a: {})
     monkeypatch.setattr(scope, "local_placeholder_evidence", lambda *_a: {})
@@ -76,7 +89,9 @@ def _run(monkeypatch, tmp_path, reconciled):
 def test_reconciles_missing_fixture_through_provider(monkeypatch, tmp_path):
     status, report = _run(monkeypatch, tmp_path, reconciled=True)
     assert status == 0
-    assert report["missing_fixture_ids"] == [19912651]
+    assert report["initial_missing_fixture_ids"] == [19912651]
+    assert report["missing_fixture_ids"] == []
+    assert [row["fixture_id"] for row in report["recovered_missing_fixtures"]] == [19912651]
     assert report["provider_reconciled_count"] == 1
     assert report["unresolved_fixture_ids"] == []
 
@@ -86,6 +101,94 @@ def test_refuses_unresolved_fixture(monkeypatch, tmp_path):
     assert status == 1
     assert report["unresolved_fixture_ids"] == [19912651]
     assert report["ok"] is False
+
+
+@pytest.mark.parametrize("recovered_count,reported_count,stale_observation,expected_ok", [
+    (3, 3, False, True), (2, 2, False, False), (2, 3, False, False), (3, 3, True, False),
+])
+def test_three_new_p3_fixtures_require_exact_final_recovery(
+    monkeypatch, tmp_path, recovered_count, reported_count, stale_observation, expected_ok,
+):
+    ids = [19722706, 19725972, 19768732]
+    now = datetime.now(timezone.utc)
+    starts = {fixture_id: now + timedelta(days=13, hours=3, minutes=index * 30)
+              for index, fixture_id in enumerate(ids)}
+    leagues = dict(zip(ids, (501, 208, 387)))
+    teams = dict(zip(ids, ((314, 66), (2555, 355), (1000, 1216))))
+    existing = set()
+    observed = {}
+    source_rows = {fixture_id: {
+        "fixture_id": fixture_id, "league_id": leagues[fixture_id], "starting_at": starts[fixture_id],
+        "status": "NS", "status_code": "NS", "home_team_id": teams[fixture_id][0],
+        "away_team_id": teams[fixture_id][1], "home_score": None, "away_score": None,
+        "home_ht_score": None, "away_ht_score": None, "provider_placeholder": False,
+        "provider_participant_placeholder": False, "provider_observed_at": None,
+        "has_provider_scores": False,
+    } for fixture_id in ids}
+    class Service:
+        def __init__(self, *_args):
+            pass
+        def ensure_schema(self):
+            pass
+        def reconcile_fixtures(self, fixture_ids, includes, **kwargs):
+            assert fixture_ids == ids
+            assert kwargs == {"require_exact_id": True, "mark_provider_observed": True}
+            for fixture_id in ids[:recovered_count]:
+                existing.add(fixture_id)
+                observed[fixture_id] = ((now - timedelta(hours=1)) if stale_observation
+                                        else datetime.now(timezone.utc)).isoformat()
+            return reported_count
+    monkeypatch.setattr(scope.psycopg2, "connect", lambda *_a, **_kw: _Connection())
+    monkeypatch.setattr(scope, "get_db_url", lambda: "postgres://unused")
+    monkeypatch.setattr(scope, "canonical_ids", lambda *_a: (ids, ids, starts))
+    monkeypatch.setattr(scope, "canonical_placeholder_evidence", lambda *_a: {})
+    monkeypatch.setattr(scope, "canonical_placeholder_rows", lambda *_a: source_rows)
+    monkeypatch.setattr(scope, "local_ids", lambda *_a: set(existing))
+    monkeypatch.setattr(scope, "local_kickoffs", lambda *_a: {})
+    monkeypatch.setattr(scope, "local_placeholder_evidence", lambda *_a: {})
+    monkeypatch.setattr(scope, "local_identity_rows", lambda *_a: {
+        fixture_id: dict(source_rows[fixture_id], starting_at=starts[fixture_id].isoformat(),
+                         provider_observed_at=observed[fixture_id], raw_provider_fixture_id=fixture_id)
+        for fixture_id in existing})
+    monkeypatch.setattr(scope, "create_engine", lambda *_a, **_kw: _Engine())
+    monkeypatch.setattr(scope, "get_session", lambda *_a: _Session())
+    monkeypatch.setattr(scope, "SportMonksClient", lambda: object())
+    monkeypatch.setattr(scope, "SyncService", Service)
+    report_path = tmp_path / "scope.json"
+    monkeypatch.setattr(sys, "argv", ["scope", "--leagues", "501,208,387", "--days-forward", "14",
+                                   "--report-out", str(report_path)])
+    assert (scope.main() == 0) is expected_ok
+    saved = json.loads(report_path.read_text())
+    assert saved["initial_missing_fixture_ids"] == ids
+    assert saved["missing_fixture_ids"] == ids[recovered_count:]
+    assert saved["final_source_fixture_count"] == recovered_count
+    report = {"priority": "p3", "generated_at": datetime.now(timezone.utc).isoformat(),
+              "identity_isolation_policy_version": POLICY_VERSION,
+              "canonical_scope_sha256": scope_sha256(saved),
+              "fixture_eligibility": {"eligible_fixture_ids": ids, "excluded": []},
+              "moneyline_coverage": [{"fixture_id": fixture_id, "league_id": leagues[fixture_id],
+                                      "matching_status": "matched", "event_id": 800 + index,
+                                      "event": {"date": starts[fixture_id].isoformat()},
+                                      "odds_response_status": "received"}
+                                     for index, fixture_id in enumerate(ids)],
+              "fixtures_in_scope": 3, "events_matched": 3,
+              "errors": [], "warnings": [], "coverage_gaps": [], "market_parse_gaps": []}
+    if expected_ok:
+        assert [row["fixture_id"] for row in saved["recovered_missing_fixtures"]] == ids
+        assert certify(report, saved, datetime.now(timezone.utc)) == []
+        forged = json.loads(json.dumps(saved))
+        forged["recovered_missing_fixtures"][1]["provider"]["raw_provider_fixture_id"] = ids[0]
+        forged_report = dict(report, canonical_scope_sha256=scope_sha256(forged))
+        with pytest.raises(ValueError, match="exact provider proof"):
+            certify(forged_report, forged, datetime.now(timezone.utc))
+        shifted = json.loads(json.dumps(saved))
+        shifted["canonical_initial_missing_starting_at"][str(ids[1])] = (starts[ids[1]] + timedelta(days=1)).isoformat()
+        shifted_report = dict(report, canonical_scope_sha256=scope_sha256(shifted))
+        with pytest.raises(ValueError, match="canonical kickoff"):
+            certify(shifted_report, shifted, datetime.now(timezone.utc))
+    else:
+        with pytest.raises(ValueError):
+            certify(report, saved, datetime.now(timezone.utc))
 
 
 def test_refreshes_present_old_placeholder_and_verifies_new_observation(monkeypatch, tmp_path):
