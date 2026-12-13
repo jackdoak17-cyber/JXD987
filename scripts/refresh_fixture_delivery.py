@@ -1045,7 +1045,9 @@ def record_verified_noop(
     report: dict[str, Any],
 ) -> None:
     """Record fresh verification evidence without rewriting projection rows."""
-    require_matching_receipt(cur, release_id)
+    receipt_rows, _ = require_matching_receipt(cur, release_id)
+    if projection_counts.get("odds") != receipt_rows:
+        raise RuntimeError("retained odds rows differ from the source-bound receipt")
     component_reads = {
         "schedule": source_rows,
         "metrics": completed_rows,
@@ -1057,6 +1059,10 @@ def record_verified_noop(
             "component_state": "ready",
             "rows_read": component_reads[component],
             "rows_written": 0,
+            # Persist the count witnessed in this locked publication
+            # transaction. The reader exposes it separately from the live
+            # projection count so a later same-count mutation cannot pass.
+            "retained_rows": projection_counts[component],
             "semantic_noop": True,
             "projection_reused": True,
             "odds_managed_by": "root-1a-targeted-reconciliation" if component == "odds" else None,

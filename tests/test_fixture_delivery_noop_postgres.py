@@ -236,6 +236,39 @@ class FixtureDeliveryNoopPostgresTests(unittest.TestCase):
         self.assertTrue(report["verified_noop"])
         self.assertEqual(report["projection_rows_written"], 0)
         self.assertEqual(report["projection_rows_verified"]["metrics"], 88)
+        with self.conn.cursor() as cur:
+            cur.execute("""
+                select component, metadata->'retained_rows'
+                from public.fixture_delivery_refresh_runs
+                where release_id = %s and rows_written = 0
+                order by component, id desc
+            """, (RELEASE_ID,))
+            retained = {component: int(rows) for component, rows in cur.fetchall()}
+        self.assertEqual(retained, {"schedule": 1, "metrics": 88, "odds": 0})
+
+    def test_same_count_odds_mutation_cannot_issue_noop_receipt(self) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute("insert into public.fixture_delivery_odds values (%s, 1001)", (RELEASE_ID,))
+            cur.execute("""
+                update public.fixture_delivery_odds_receipts r
+                   set (row_count, content_sha256) =
+                       (select row_count, content_sha256
+                        from operations.fixture_odds_fingerprint(%s::uuid))
+                 where r.release_id = %s
+            """, (RELEASE_ID, RELEASE_ID))
+            cur.execute("select pin_expires_at from public.fixture_delivery_releases where id=%s", (RELEASE_ID,))
+            before_pin = cur.fetchone()[0]
+            cur.execute("update public.fixture_delivery_odds set fixture_id=1002 where release_id=%s", (RELEASE_ID,))
+            cur.execute("select count(*) from public.fixture_delivery_refresh_runs where release_id=%s", (RELEASE_ID,))
+            before_runs = cur.fetchone()[0]
+            with self.assertRaisesRegex(RuntimeError, "changed after its receipt"):
+                record_verified_noop(cur, RELEASE_ID, date(2026, 10, 20), date(2026, 12, 2),
+                    1, 1, {}, {}, {"schedule": 1, "metrics": 88, "odds": 1},
+                    datetime.now(UTC) + timedelta(hours=2), {"components": {}})
+            cur.execute("select pin_expires_at from public.fixture_delivery_releases where id=%s", (RELEASE_ID,))
+            self.assertEqual(cur.fetchone()[0], before_pin)
+            cur.execute("select count(*) from public.fixture_delivery_refresh_runs where release_id=%s", (RELEASE_ID,))
+            self.assertEqual(cur.fetchone()[0], before_runs)
 
     def test_noop_cannot_create_a_missing_receipt_or_renew_a_changed_projection(self) -> None:
         with self.conn.cursor() as cur:
