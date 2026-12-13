@@ -445,6 +445,90 @@ def validate_table(rows: list[dict[str, Any]]) -> None:
             raise ValueError(f"goal-difference mismatch for team {team_id}")
 
 
+def reconcile_final_la_liga_positions(
+    target: SeasonTarget,
+    standings: list[dict[str, Any]],
+    fixtures: list[tuple[int, int, int, int]],
+) -> list[dict[str, int]]:
+    """Apply the RFEF final-table tie rule to a fully evidenced La Liga season.
+
+    SportMonks' archived 2024/25 table orders tied clubs by overall goal
+    difference. RFEF instead uses head-to-head goal difference for two clubs;
+    for three or more it uses mini-league points, then mini-league goal
+    difference. This mutates only positions, retaining provider points and
+    record details and recording every changed provider position.
+    """
+    if target.league_id != 564 or len(standings) != 20 or any(row["played"] != 38 for row in standings):
+        return []
+    if len(fixtures) != 380:
+        raise ValueError(f"final La Liga season {target.season_id} has {len(fixtures)} scored fixtures, expected 380")
+    team_ids = {int(row["team_id"]) for row in standings}
+    expected_pairs = {(home, away) for home in team_ids for away in team_ids if home != away}
+    fixture_pairs = {(home, away) for home, away, _home_goals, _away_goals in fixtures}
+    if fixture_pairs != expected_pairs or len(fixture_pairs) != len(fixtures):
+        raise ValueError("final La Liga fixtures must contain one match per home and away pairing")
+
+    groups: dict[int, list[dict[str, Any]]] = {}
+    for row in standings:
+        groups.setdefault(int(row["points"]), []).append(row)
+    adjustments: list[dict[str, int]] = []
+    next_position = 1
+    for _points, tied in sorted(groups.items(), reverse=True):
+        if len(tied) == 1:
+            ordered = tied
+        else:
+            tied_ids = {int(row["team_id"]) for row in tied}
+            meetings = [fixture for fixture in fixtures if fixture[0] in tied_ids and fixture[1] in tied_ids]
+            if len(meetings) != len(tied) * (len(tied) - 1):
+                raise ValueError(f"incomplete La Liga head-to-head fixtures for tied teams {sorted(tied_ids)}")
+            mini = {team_id: {"points": 0, "goal_diff": 0} for team_id in tied_ids}
+            for home_id, away_id, home_goals, away_goals in meetings:
+                mini[home_id]["goal_diff"] += home_goals - away_goals
+                mini[away_id]["goal_diff"] += away_goals - home_goals
+                if home_goals > away_goals:
+                    mini[home_id]["points"] += 3
+                elif home_goals < away_goals:
+                    mini[away_id]["points"] += 3
+                else:
+                    mini[home_id]["points"] += 1
+                    mini[away_id]["points"] += 1
+
+            def rank_key(row: dict[str, Any]) -> tuple[int, ...]:
+                team_id = int(row["team_id"])
+                key = (mini[team_id]["goal_diff"], int(row["goal_diff"]), int(row["goals_for"]))
+                return ((mini[team_id]["points"],) + key) if len(tied) > 2 else key
+
+            ordered = sorted(tied, key=rank_key, reverse=True)
+            if any(rank_key(a) == rank_key(b) for a, b in zip(ordered, ordered[1:])):
+                raise ValueError(f"La Liga tie requires unavailable fair-play evidence: {sorted(tied_ids)}")
+        for row in ordered:
+            previous = int(row["position"])
+            if previous != next_position:
+                adjustments.append({"team_id": int(row["team_id"]), "provider_position": previous, "position": next_position})
+            row["position"] = next_position
+            next_position += 1
+    validate_table(standings)
+    standings.sort(key=lambda row: (int(row["group_id"] or 0), int(row["position"]), int(row["team_id"])))
+    return adjustments
+
+
+def load_final_la_liga_fixtures(cur, target: SeasonTarget, standings: list[dict[str, Any]]) -> list[tuple[int, int, int, int]]:
+    if target.league_id != 564 or len(standings) != 20 or any(row["played"] != 38 for row in standings):
+        return []
+    cur.execute(
+        """
+        select home_team_id, away_team_id, home_score, away_score
+          from public.fixtures
+         where league_id = %s and season_id = %s
+           and home_score is not null and away_score is not null
+           and upper(coalesce(status, status_code, '')) in
+             ('FT', 'AET', 'FT_PEN', 'FTP', 'PEN', 'FINISHED', 'ENDED')
+        """,
+        (target.league_id, target.season_id),
+    )
+    return [tuple(map(int, row)) for row in cur.fetchall()]
+
+
 def normalize_corrections(
     target: SeasonTarget,
     rows: Iterable[dict[str, Any]],
@@ -587,7 +671,12 @@ def publish_season(cur, target: SeasonTarget, snapshot: dict[str, Any], fetched_
             len(corrections),
             snapshot["stage_id"],
             digest,
-            Json({"previous_rows": previous_count, "published_rows": len(standings)}),
+            Json({
+                "previous_rows": previous_count,
+                "published_rows": len(standings),
+                "rank_adjustments": snapshot.get("rank_adjustments", []),
+                "rank_rule": snapshot.get("rank_rule", "provider"),
+            }),
         ),
     )
 
@@ -667,6 +756,15 @@ def main() -> int:
                     expected_team_ids = load_fixture_team_ids(cur, target)
                 conn.rollback()
                 snapshot = fetch_season(client, target)
+                with conn.cursor() as cur:
+                    fixtures = load_final_la_liga_fixtures(cur, target, snapshot["standings"])
+                conn.rollback()
+                snapshot["rank_adjustments"] = reconcile_final_la_liga_positions(
+                    target, snapshot["standings"], fixtures,
+                )
+                snapshot["rank_rule"] = (
+                    "RFEF final La Liga head-to-head" if fixtures else "provider"
+                )
                 verify_expectations(target, snapshot["standings"], expectations)
                 verify_fixture_team_completeness(target, snapshot["standings"], expected_team_ids)
                 if not args.dry_run:
@@ -682,6 +780,8 @@ def main() -> int:
                         "fixture_teams": len(expected_team_ids),
                         "corrections": len(snapshot["corrections"]),
                         "payload_hash": snapshot["payload_hash"],
+                        "rank_adjustments": snapshot["rank_adjustments"],
+                        "rank_rule": snapshot["rank_rule"],
                         "status": "validated" if args.dry_run else "published",
                     }
                 )

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from itertools import combinations
+
 import pytest
 
 from scripts.sync_official_standings import (
@@ -9,10 +11,73 @@ from scripts.sync_official_standings import (
     normalize_corrections,
     normalize_standings,
     parse_expectations,
+    reconcile_final_la_liga_positions,
     selected_stage,
     verify_expectations,
     verify_fixture_team_completeness,
 )
+
+
+def test_final_la_liga_head_to_head_corrects_all_eight_2024_25_positions() -> None:
+    target = SeasonTarget(league_id=564, season_id=23621, start_date="2024-08-01")
+    # The published provider order and point groups for the completed season.
+    values = [
+        (83, 88, 63, 102), (3468, 84, 40, 78), (7980, 76, 38, 68),
+        (13258, 70, 25, 54), (3477, 70, 20, 71), (485, 60, 7, 57),
+        (36, 55, 2, 59), (459, 52, -4, 48), (377, 52, -4, 41),
+        (645, 48, -9, 35), (214, 46, -10, 44), (594, 46, -11, 35),
+        (106, 42, -5, 34), (2975, 42, -10, 38), (528, 42, -11, 40),
+        (676, 41, -13, 42), (231, 41, -16, 44), (844, 40, -17, 39),
+        (2921, 32, -21, 40), (361, 16, -64, 26),
+    ]
+    standings = [
+        {
+            "team_id": team_id, "position": index, "points": points,
+            "goal_diff": goal_diff, "goals_for": goals_for,
+            "goals_against": goals_for - goal_diff,
+            "played": 38, "wins": 0, "draws": 38, "losses": 0,
+            "group_id": None,
+        }
+        for index, (team_id, points, goal_diff, goals_for) in enumerate(values, 1)
+    ]
+    head_to_head = {
+        (377, 459): (3, 1), (459, 377): (1, 1),
+        (594, 214): (3, 0), (214, 594): (1, 0),
+        (528, 106): (1, 0), (106, 528): (1, 0),
+        (528, 2975): (3, 2), (2975, 528): (0, 1),
+        (106, 2975): (2, 0), (2975, 106): (0, 1),
+        (676, 231): (0, 2), (231, 676): (1, 2),
+    }
+    fixtures = []
+    for a, b in combinations([row["team_id"] for row in standings], 2):
+        for home, away in [(a, b), (b, a)]:
+            home_goals, away_goals = head_to_head.get((home, away), (0, 0))
+            fixtures.append((home, away, home_goals, away_goals))
+
+    changes = reconcile_final_la_liga_positions(target, standings, fixtures)
+    assert {row["team_id"]: row["position"] for row in standings if row["team_id"] in
+            {377, 459, 594, 214, 528, 2975, 231, 676}} == {
+        377: 8, 459: 9, 594: 11, 214: 12,
+        528: 14, 2975: 15, 231: 16, 676: 17,
+    }
+    assert len(changes) == 8
+    assert {row["team_id"]: row["provider_position"] for row in changes} == {
+        377: 9, 459: 8, 594: 12, 214: 11,
+        528: 15, 2975: 14, 231: 17, 676: 16,
+    }
+    with pytest.raises(ValueError, match="expected 380"):
+        reconcile_final_la_liga_positions(target, standings, fixtures[:-1])
+    # Removing the reverse leg and duplicating the first leg retains both
+    # clubs' game counts, but does not prove the completed schedule.
+    with pytest.raises(ValueError, match="one match per home and away pairing"):
+        reconcile_final_la_liga_positions(target, standings, fixtures[:1] + fixtures[:1] + fixtures[2:])
+
+
+def test_unfinished_la_liga_keeps_provider_positions() -> None:
+    target = SeasonTarget(league_id=564, season_id=28084, start_date="2026-08-01")
+    standings = [{"team_id": 377, "position": 9, "played": 15}]
+    assert reconcile_final_la_liga_positions(target, standings, []) == []
+    assert standings[0]["position"] == 9
 
 
 class RecordingCursor:
