@@ -93,6 +93,24 @@ def test_preflight_accepts_the_fully_green_resource_envelope():
     assert result["resource_envelope"] == "green"
 
 
+def test_postpromotion_ordinary_admission_requires_a_refreshed_baseline_guard():
+    value = snapshot()
+    value["status"].update({"resource_paused": False, "resource_pause_reason": None})
+    value["status"]["resource_guard"] = {
+        "ok": True, "breaches": [], "source_ingestion_release_id": "old-source",
+    }
+    value["source"].update({"latest_release_id": "new-source", "latest_status": "success"})
+    value["trial"]["source_trial_release_id"] = None
+    with pytest.raises(RuntimeError, match="successful matching release"):
+        validate_before(value, RELEASE)
+
+    value["status"]["resource_guard"]["source_ingestion_release_id"] = "new-source"
+    assert validate_before(value, RELEASE)["ok"] is True
+    value["source"]["latest_status"] = "failure"
+    with pytest.raises(RuntimeError, match="successful matching release"):
+        validate_before(value, RELEASE)
+
+
 def test_preflight_accepts_only_the_exact_reviewed_previous_release_for_first_run():
     value = snapshot()
     value["status"]["release_sha"] = "b" * 40
@@ -341,6 +359,11 @@ def test_dedicated_wrapper_uses_the_steady_two_lock_scheduler():
     assert "canonical_lock" not in wrapper
     assert 'flock -n 9' in wrapper
     assert 'run_with_database_heavy_lock 0 run_one' in wrapper
+    assert 'ADMISSION_DENIED phase=' in wrapper
+    assert 'log_admission_failure "$work/database-before.json" before' in wrapper
+    assert 'log_admission_failure "$work/database-recovery.json" auto_recovery' in wrapper
+    assert 'source_release_mismatch' in wrapper
+    assert 'idle_transaction' in wrapper
     assert "--fixture-limit 50 --max-seconds 180" in wrapper
     assert "--capture-limit 25 --cohort-limit 8 --job-limit 25" in wrapper
     assert '--league-ids "8,9,82,301,384,564"' in wrapper
