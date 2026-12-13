@@ -91,14 +91,43 @@ work="$(mktemp -d "$STATE_DIRECTORY/.run.XXXXXX")"
 cleanup() { rm -r -- "$work" 2>/dev/null || true; }
 trap cleanup EXIT
 
+log_admission_failure() {
+  python3 - "$1" "$2" <<'PY' >&2
+import datetime,json,sys
+try:
+    reason=json.load(open(sys.argv[1],encoding='utf-8')).get('reason','')
+except (OSError,ValueError,TypeError):
+    reason=''
+codes=(
+    ('latest source cycle is not a successful matching release','source_release_mismatch'),
+    ('latest source cycle is stale for worker admission','source_stale'),
+    ('database admission found nonzero idle_in_transaction','idle_transaction'),
+    ('database admission found nonzero lock_waiters','lock_waiter'),
+    ('pipeline state is outside the green-or-p95 lane envelope','resource_envelope'),
+    ('disk resource evidence is not fresh enough','disk_evidence_stale'),
+    ('canceling statement due to lock timeout','resource_lock_timeout'),
+)
+code=next((value for prefix,value in codes if reason.startswith(prefix)),
+          'other_preflight_rejection')
+when=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+print(f'{when} dedicated leaderboard lane ADMISSION_DENIED phase={sys.argv[2]} reason_code={code}')
+PY
+}
+
 recover_completed_run() {
     if [[ -n $recovery_run_id ]]; then
-      "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" recover \
+      if ! "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" recover \
         --run-id "$recovery_run_id" --receipt-id "$recovery_receipt_id" \
-        >"$work/database-recovery.json"
+        >"$work/database-recovery.json"; then
+        log_admission_failure "$work/database-recovery.json" recovery
+        return 75
+      fi
     else
-      "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" recover-auto \
-        --receipt-id "$recovery_receipt_id" >"$work/database-recovery.json"
+      if ! "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" recover-auto \
+        --receipt-id "$recovery_receipt_id" >"$work/database-recovery.json"; then
+        log_admission_failure "$work/database-recovery.json" auto_recovery
+        return 75
+      fi
     fi
     if python3 - "$work/database-recovery.json" <<'PY'
 import json,sys
@@ -161,8 +190,12 @@ PY
   exit 0
 fi
 
-"$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" before \
-  >"$work/database-before.json"
+if ! "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" before \
+  >"$work/database-before.json"; then
+  # Preserve a concise, secret-free code before the temporary verdict is removed.
+  log_admission_failure "$work/database-before.json" before
+  exit 75
+fi
 
 run_one() {
   python3 - "$LANE_QUARANTINE" "$receipt_id" <<'PY'

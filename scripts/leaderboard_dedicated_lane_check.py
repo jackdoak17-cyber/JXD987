@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,16 @@ RETIRED_ROLLING_TEMP_FAILURE = (
 SOURCE_EVIDENCE_FAILURE = (
     "leaderboard shadow resource guard paused processing: "
     "source_ingestion_execution_evidence_missing_stale_or_undersampled"
+)
+GUARD_LOCK_TIMEOUT = re.compile(
+    r'\Acanceling statement due to lock timeout\n'
+    r'CONTEXT:  while locking tuple \([0-9]+,[0-9]+\) in relation "pipeline_state"\n'
+    r'SQL statement "SELECT \*\s+FROM leaderboard_shadow_v1\.pipeline_state\s+'
+    r'WHERE singleton\s+FOR UPDATE"\n'
+    r'PL/pgSQL function leaderboard_shadow_v1\.enforce_resource_guard\(boolean\) '
+    r'line [0-9]+ at SQL statement\n'
+    r'PL/pgSQL function leaderboard_shadow_v1\.enforce_dedicated_lane_resource_guard_v1\(boolean\) '
+    r'line [0-9]+ at assignment\n?\Z'
 )
 MIB = 1024 * 1024
 # The provider advances this disk observation about every six minutes.  The
@@ -116,6 +127,7 @@ def database_snapshot(connection) -> dict:
         source = dict(cursor.fetchone())
         cursor.execute("""
             select state.source_trial_release_id,state.source_trial_expires_at,
+                   state.last_resource_check_at,
                    exists (
                      select 1 from leaderboard_shadow_v1.source_trial_handoffs handoff
                      where handoff.new_trial_release_id=state.source_trial_release_id
@@ -216,6 +228,7 @@ def validate_after(
     snapshot: dict, connection, release_sha: str, run_id: int,
     *, max_temp_bytes: int | None = None,
     allowed_failure_summaries: tuple[str, ...] = (),
+    allow_guard_lock_timeout: bool = False,
 ) -> dict:
     with connection.cursor(cursor_factory=RealDictCursor) as cursor:
         cursor.execute("""
@@ -232,15 +245,32 @@ def validate_after(
     duration = (run["finished_at"] - run["started_at"]).total_seconds()
     if duration > MAX_RUN_DURATION_SECONDS:
         raise RuntimeError("dedicated-lane run exceeded its bounded duration")
+    guard_lock_failure = (
+        allow_guard_lock_timeout
+        and isinstance(run["failure_summary"], str)
+        and GUARD_LOCK_TIMEOUT.fullmatch(run["failure_summary"]) is not None
+    )
+    if guard_lock_failure:
+        # A failed worker uses a conservative database-wide fallback. Its
+        # persisted measurements must exist; the ordinary `or 0` compatibility
+        # path must not turn missing evidence into a recoverable run.
+        for field in ("wal_bytes", "resource_temp_bytes"):
+            measured = run[field]
+            if (isinstance(measured, bool)
+                    or not isinstance(measured, (int, Decimal))
+                    or isinstance(measured, Decimal) and not measured.is_finite()
+                    or measured < 0):
+                raise RuntimeError("guard-lock recovery lacks measured WAL or temp bytes")
     allowed_failure = (
         run["failed_count"] == 1
-        and run["failure_summary"] in allowed_failure_summaries
+        and (run["failure_summary"] in allowed_failure_summaries or guard_lock_failure)
     )
     if (run["failed_count"] != 0 or run["failure_summary"] is not None) and not allowed_failure:
         raise RuntimeError("dedicated-lane run recorded a failure")
     if run["claimed_count"] != run["succeeded_count"]:
         raise RuntimeError("dedicated-lane run did not acknowledge every claimed item")
-    if run["resource_accounting_mode"] not in SUCCESS_ACCOUNTING_MODES:
+    if (run["resource_accounting_mode"] not in SUCCESS_ACCOUNTING_MODES
+            and not (guard_lock_failure and run["resource_accounting_mode"] == "database_window_fallback")):
         raise RuntimeError("dedicated-lane run used unapproved resource accounting")
     effective_temp_limit = (
         max_temp_bytes
@@ -320,7 +350,13 @@ def validate_recovery(
             RETIRED_ROLLING_TEMP_FAILURE,
             SOURCE_EVIDENCE_FAILURE,
         ),
+        allow_guard_lock_timeout=True,
     )
+    if (isinstance(result["acknowledged_failure"], str)
+            and GUARD_LOCK_TIMEOUT.fullmatch(result["acknowledged_failure"]) is not None):
+        checked_at = (snapshot.get("trial") or {}).get("last_resource_check_at")
+        if not isinstance(checked_at, dt.datetime) or checked_at <= result["run"]["finished_at"]:
+            raise RuntimeError("guard-lock recovery requires a later resource check")
     with connection.cursor(cursor_factory=RealDictCursor) as cursor:
         cursor.execute("""
             select run_id,release_sha,started_at
