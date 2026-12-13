@@ -1,8 +1,18 @@
 import json
 import sys
 from datetime import datetime, timedelta, timezone
+import pytest
 
 from scripts import reconcile_p3_fixture_scope as scope
+from jxd.sync import SyncService
+
+REAL_LOCAL_IDENTITY_ROWS = scope.local_identity_rows
+
+
+@pytest.fixture(autouse=True)
+def _stub_new_identity_reads(monkeypatch):
+    monkeypatch.setattr(scope, "canonical_placeholder_rows", lambda *_args: {})
+    monkeypatch.setattr(scope, "local_identity_rows", lambda *_args: {})
 
 
 class _Connection:
@@ -13,7 +23,7 @@ class _Connection:
         return False
 
     def set_session(self, **_kwargs):
-        pass
+        assert _kwargs == {"readonly": True, "isolation_level": "REPEATABLE READ"}
 
 
 class _Session:
@@ -36,7 +46,8 @@ def _run(monkeypatch, tmp_path, reconciled):
         def ensure_schema(self):
             pass
 
-        def reconcile_fixtures(self, fixture_ids, includes):
+        def reconcile_fixtures(self, fixture_ids, includes, **kwargs):
+            assert kwargs == {"require_exact_id": True, "mark_provider_observed": True}
             assert fixture_ids == [19912651]
             assert includes == ["participants", "scores", "state"]
             if reconciled:
@@ -86,7 +97,8 @@ def test_refreshes_present_old_placeholder_and_verifies_new_observation(monkeypa
             pass
         def ensure_schema(self):
             pass
-        def reconcile_fixtures(self, fixture_ids, includes):
+        def reconcile_fixtures(self, fixture_ids, includes, **kwargs):
+            assert kwargs == {"require_exact_id": True, "mark_provider_observed": True}
             assert fixture_ids == [19914176]
             assert includes == ["participants", "scores", "state"]
             local[19914176] = (True, datetime.now(timezone.utc))
@@ -123,7 +135,8 @@ def test_unanswered_provider_refresh_fails_even_if_old_flags_were_fresh(monkeypa
             pass
         def ensure_schema(self):
             pass
-        def reconcile_fixtures(self, fixture_ids, includes):
+        def reconcile_fixtures(self, fixture_ids, includes, **kwargs):
+            assert kwargs == {"require_exact_id": True, "mark_provider_observed": True}
             return 0
 
     monkeypatch.setattr(scope.psycopg2, "connect", lambda *_a, **_kw: _Connection())
@@ -147,15 +160,16 @@ def test_unanswered_provider_refresh_fails_even_if_old_flags_were_fresh(monkeypa
 
 def test_refreshes_present_kickoff_from_provider_and_checks_source_parity(monkeypatch, tmp_path):
     fixture_id = 19744935
-    source_kickoff = datetime(2026, 12, 13, 20, tzinfo=timezone.utc)
-    local = {fixture_id: datetime(2026, 12, 13, tzinfo=timezone.utc)}
+    source_kickoff = datetime.now(timezone.utc) + timedelta(days=3)
+    local = {fixture_id: datetime.now(timezone.utc) + timedelta(hours=20)}
 
     class Service:
         def __init__(self, *_args):
             pass
         def ensure_schema(self):
             pass
-        def reconcile_fixtures(self, fixture_ids, includes):
+        def reconcile_fixtures(self, fixture_ids, includes, **kwargs):
+            assert kwargs == {"require_exact_id": True, "mark_provider_observed": True}
             assert fixture_ids == [fixture_id]
             assert includes == ["participants", "scores", "state"]
             local[fixture_id] = source_kickoff  # Fresh by-ID provider result, never source copy.
@@ -185,16 +199,17 @@ def test_refreshes_present_kickoff_from_provider_and_checks_source_parity(monkey
 
 def test_provider_kickoff_conflicting_with_canonical_source_stays_blocked(monkeypatch, tmp_path):
     fixture_id = 19744935
-    source_kickoff = datetime(2026, 12, 13, 20, tzinfo=timezone.utc)
-    provider_kickoff = datetime(2026, 12, 14, 20, tzinfo=timezone.utc)
-    local = {fixture_id: datetime(2026, 12, 13, tzinfo=timezone.utc)}
+    source_kickoff = datetime.now(timezone.utc) + timedelta(days=3)
+    provider_kickoff = source_kickoff + timedelta(days=1)
+    local = {fixture_id: datetime.now(timezone.utc) + timedelta(hours=20)}
 
     class Service:
         def __init__(self, *_args):
             pass
         def ensure_schema(self):
             pass
-        def reconcile_fixtures(self, fixture_ids, includes):
+        def reconcile_fixtures(self, fixture_ids, includes, **kwargs):
+            assert kwargs == {"require_exact_id": True, "mark_provider_observed": True}
             local[fixture_id] = provider_kickoff
             return 1
 
@@ -221,8 +236,8 @@ def test_provider_kickoff_conflicting_with_canonical_source_stays_blocked(monkey
 
 def test_reconcile_cap_blocks_provider_calls_for_mass_drift(monkeypatch, tmp_path):
     ids = list(range(1000, 1026))
-    source_time = datetime(2026, 12, 13, 20, tzinfo=timezone.utc)
-    local_time = datetime(2026, 12, 13, tzinfo=timezone.utc)
+    source_time = datetime.now(timezone.utc) + timedelta(days=3)
+    local_time = datetime.now(timezone.utc) + timedelta(hours=20)
     monkeypatch.setattr(scope.psycopg2, "connect", lambda *_a, **_kw: _Connection())
     monkeypatch.setattr(scope, "get_db_url", lambda: "postgres://unused")
     monkeypatch.setattr(scope, "canonical_ids", lambda *_a: (ids, ids,
@@ -250,6 +265,93 @@ def test_six_kickoff_conflicts_are_selected_without_unrelated_rows():
     local[19800000] = source[19800000]
     now = datetime(2026, 12, 12, 9, 24, tzinfo=timezone.utc)
     assert scope.kickoff_drift_ids(source, local, now) == list(range(19744935, 19744941))
+
+
+def test_targeted_fetch_rejects_wrong_response_id_and_persists_exact_observation(monkeypatch):
+    class Client:
+        data = {"id": 19914175}
+        def request(self, method, path, params):
+            assert method == "GET" and path == "fixtures/19914176"
+            return {"data": self.data}
+    class Session:
+        def commit(self):
+            pass
+    client = Client()
+    service = SyncService(client, Session())
+    stored = []
+    monkeypatch.setattr(service, "_store_fixture_raw", lambda raw, **_kwargs: stored.append(raw))
+    assert service.reconcile_fixtures([19914176], includes=["participants", "scores", "state"],
+                                      require_exact_id=True, mark_provider_observed=True) == 0
+    assert stored == []
+    client.data = {"id": 19914176, "placeholder": False, "participants": [
+        {"id": 292, "placeholder": False}, {"id": 641, "placeholder": False}], "scores": []}
+    before = datetime.now(timezone.utc)
+    assert service.reconcile_fixtures([19914176], includes=["participants", "scores", "state"],
+                                      require_exact_id=True, mark_provider_observed=True) == 1
+    after = datetime.now(timezone.utc)
+    assert len(stored) == 1
+    observed = datetime.fromisoformat(stored[0]["_provider_observed_at"])
+    assert before <= observed <= after
+    assert service._map_fixture(stored[0])["extra"]["_provider_observed_at"] == stored[0]["_provider_observed_at"]
+
+
+@pytest.mark.parametrize("stale_observation", [False, True])
+def test_scope_report_binds_preexisting_resolved_sqlite_to_this_exact_refresh(monkeypatch, tmp_path, stale_observation):
+    import sqlite3
+    fixture_id = 19914176
+    now = datetime.now(timezone.utc)
+    source_start = now + timedelta(days=6)
+    provider_start = now + timedelta(days=7)
+    db = tmp_path / "fixtures.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute("create table fixtures (id integer primary key, league_id integer, starting_at text, status text, status_code text, home_team_id integer, away_team_id integer, home_score integer, away_score integer, extra text)")
+        conn.execute("insert into fixtures values (19914176,779,?,'NS','NS',292,641,null,null,?)", (
+            provider_start.isoformat(), json.dumps({"placeholder": False, "scores": [], "participants": [
+                {"id": 292, "placeholder": False}, {"id": 641, "placeholder": False}],
+                "_provider_observed_at": (now - timedelta(hours=1)).isoformat()})))
+    source_row = {"fixture_id": fixture_id, "starting_at": source_start, "status": "NS", "status_code": "NS",
+                  "home_team_id": 260131, "away_team_id": 260131, "home_score": None, "away_score": None,
+                  "home_ht_score": None, "away_ht_score": None, "has_provider_scores": False,
+                  "provider_placeholder": True, "provider_participant_placeholder": True,
+                  "provider_observed_at": now - timedelta(hours=3)}
+    monkeypatch.setattr(scope.psycopg2, "connect", lambda *_a, **_kw: _Connection())
+    monkeypatch.setattr(scope, "get_db_url", lambda: "postgres://unused")
+    monkeypatch.setattr(scope, "_db_path", lambda: str(db))
+    monkeypatch.setattr(scope, "canonical_ids", lambda *_args: ([fixture_id], [fixture_id], {fixture_id: source_start}))
+    monkeypatch.setattr(scope, "canonical_placeholder_evidence", lambda *_args: {fixture_id: (True, now - timedelta(hours=3))})
+    monkeypatch.setattr(scope, "canonical_placeholder_rows", lambda *_args: {fixture_id: source_row})
+    monkeypatch.setattr(scope, "local_identity_rows", REAL_LOCAL_IDENTITY_ROWS)
+    monkeypatch.setattr(scope, "create_engine", lambda *_args, **_kwargs: _Engine())
+    monkeypatch.setattr(scope, "get_session", lambda *_args: _Session())
+    monkeypatch.setattr(scope, "SportMonksClient", lambda: object())
+    class Service:
+        def __init__(self, *_args):
+            pass
+        def ensure_schema(self):
+            pass
+        def reconcile_fixtures(self, fixture_ids, includes, **kwargs):
+            assert fixture_ids == [fixture_id]
+            assert kwargs == {"require_exact_id": True, "mark_provider_observed": True}
+            with sqlite3.connect(db) as conn:
+                extra = json.loads(conn.execute("select extra from fixtures where id=?", (fixture_id,)).fetchone()[0])
+                extra["_provider_observed_at"] = ((now - timedelta(hours=1)) if stale_observation
+                                                 else datetime.now(timezone.utc)).isoformat()
+                conn.execute("update fixtures set extra=? where id=?", (json.dumps(extra), fixture_id))
+            return 1
+    monkeypatch.setattr(scope, "SyncService", Service)
+    report_path = tmp_path / "scope.json"
+    monkeypatch.setattr(sys, "argv", ["scope", "--leagues", "779", "--days-forward", "14",
+                                   "--report-out", str(report_path)])
+    assert scope.main() == 0
+    report = json.loads(report_path.read_text())
+    assert report["placeholder_evidence_refresh_ids"] == [fixture_id]
+    assert report["canonical_p3_starting_at"][str(fixture_id)] == source_start.isoformat()
+    pending = report["canonical_pending_placeholder_resolutions"]
+    assert len(pending) == (0 if stale_observation else 1)
+    if pending:
+        assert pending[0]["source"]["home_team_id"] == 260131
+        assert pending[0]["provider"]["home_team_id"] == 292
+        assert pending[0]["provider"]["provider_observed_at"] == pending[0]["provider_refreshed_at"]
 
 
 def test_same_lane_kickoff_change_is_not_a_p3_scope_refresh():

@@ -54,11 +54,12 @@ def event_dates_match_source(report: dict, scope: dict) -> bool:
     return True
 
 
-def reusable(saved: dict, fixtures: list[dict], now: datetime, remaining_seconds: int) -> bool:
+def reusable(saved: dict, fixtures: list[dict], now: datetime, remaining_seconds: int,
+             source_scope: dict | None = None) -> bool:
     if saved.get("policy_version") is None or remaining_seconds < 0:
         return False
     # An exclusion must remain justified until the current pipeline deadline.
-    _, current = p3_eligibility_snapshot(fixtures, now + timedelta(seconds=remaining_seconds))
+    _, current = p3_eligibility_snapshot(fixtures, now + timedelta(seconds=remaining_seconds), source_scope)
     return (
         saved.get("policy_version") == current["policy_version"]
         and saved.get("scope_sha256") == current["scope_sha256"]
@@ -87,14 +88,16 @@ def main() -> int:
     engine = get_engine()
     session = get_session(engine)
     try:
+        forced = [row.get("fixture_id") for row in scope.get("canonical_pending_placeholder_resolutions", [])
+                  if isinstance(row, dict) and type(row.get("fixture_id")) is int]
         fixtures = load_fixtures(session, [int(value) for value in args.leagues.split(",") if value],
-                                 args.days_back, args.days_forward)
+                                 args.days_back, args.days_forward, force_fixture_ids=forced)
     finally:
         session.close()
         engine.dispose()
-    fixtures = filter_fixtures_by_priority(fixtures, "p3")
+    fixtures = filter_fixtures_by_priority(fixtures, "p3", forced)
     return 0 if reusable(report.get("fixture_eligibility") or {}, fixtures,
-                         datetime.now(timezone.utc), args.remaining_runtime_seconds) else 1
+                         datetime.now(timezone.utc), args.remaining_runtime_seconds, scope) else 1
 
 
 if __name__ == "__main__":
