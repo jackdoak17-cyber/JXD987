@@ -1307,14 +1307,15 @@ class SyncService:
             _upsert(self.session, Player, player_payload)
 
             details = l.get("details") or []
-            self._store_lineup_details_stats(
-                fixture_id,
-                player_id,
-                team_id,
-                details,
-                log_changes=log_changes,
-                retain_raw=retain_raw,
-            )
+            if log_changes:
+                self._store_lineup_details_stats(
+                    fixture_id,
+                    player_id,
+                    team_id,
+                    details,
+                    log_changes=True,
+                    retain_raw=retain_raw,
+                )
             minutes_played = _extract_minutes(
                 l,
                 details,

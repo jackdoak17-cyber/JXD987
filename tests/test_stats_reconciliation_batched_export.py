@@ -29,7 +29,7 @@ def test_snapshot_map_requires_exact_unique_positive_ids(tmp_path: Path) -> None
             exporter.load_batch_snapshot_ids(str(mapping), fixture_ids)
 
 
-def test_queue_uses_one_batch_and_preserves_partial_outcomes(
+def test_confirmed_retry_batch_preserves_partial_atomic_outcomes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     report_path = tmp_path / "export-report.json"
@@ -49,12 +49,16 @@ def test_queue_uses_one_batch_and_preserves_partial_outcomes(
         return subprocess.CompletedProcess(command, 1, "", "")
 
     monkeypatch.setattr(queue.subprocess, "run", fake_run)
-    result = queue.export_batch([1, 2], [8], str(report_path), {1: 101, 2: 202})
+    result = queue.export_batch([1, 2], [8], str(report_path), {1: 101, 2: 202},
+                                attempt_by_id={1: 2, 2: 3})
 
     assert len(calls) == 1
     assert result.exported_ids == (1,)
     assert result.failed_ids == (2,)
     assert result.outcomes[1].stage == "atomic_fixture_detail_publish"
+    assert len(result.command_evidence) == 1
+    assert result.command_evidence[0]["mode"] == "batch"
+    assert result.command_evidence[0]["fixture_ids"] == [1, 2]
 
 
 def test_batch_missing_or_untrusted_report_fails_closed(
@@ -117,9 +121,11 @@ def test_retry_mode_uses_individual_exports(
     assert len(commands) == 2
     assert [command[command.index("--fixture-ids") + 1] for command in commands] == ["1", "2"]
     assert all("--provider-snapshot-ids-json" not in command for command in commands)
+    assert [item["fixture_ids"] for item in result.command_evidence] == [[1], [2]]
+    assert all(item["mode"] == "individual" for item in result.command_evidence)
 
 
-def test_mixed_first_attempts_batch_while_retry_stays_individual(
+def test_mixed_first_attempts_batch_while_single_retry_stays_individual(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     report_path = tmp_path / "mixed-report.json"
@@ -153,25 +159,75 @@ def test_mixed_first_attempts_batch_while_retry_stays_individual(
     assert result.outcomes[2].stage == "atomic_fixture_detail_publish"
 
 
-def test_mixed_with_only_one_first_attempt_keeps_individual_exports(
+def test_mixed_with_one_first_attempt_batches_confirmed_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     commands: list[list[str]] = []
+    report_path = tmp_path / "report.json"
 
     def fake_run(command: list[str], **_kwargs):
         commands.append(command)
+        if "--provider-snapshot-ids-json" in command:
+            assert command[command.index("--fixture-ids") + 1] == "2,3"
+            snapshot_file = Path(command[command.index("--provider-snapshot-ids-json") + 1])
+            assert json.loads(snapshot_file.read_text()) == {"2": 202, "3": 303}
+            report_path.write_text(json.dumps({
+                "explicit_fixture_ids": [2, 3],
+                "atomic_published_fixture_ids": [2],
+                "atomic_failed_fixtures": [{"fixture_id": 3, "error": "isolated retry refusal"}],
+            }), encoding="utf-8")
+            return subprocess.CompletedProcess(command, 1, "", "")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(queue.subprocess, "run", fake_run)
     result = queue.export_batch(
-        [1, 2, 3], [8], str(tmp_path / "report.json"), {1: 101, 2: 202, 3: 303},
+        [1, 2, 3], [8], str(report_path), {1: 101, 2: 202, 3: 303},
         attempt_by_id={1: 1, 2: 2, 3: 3},
     )
 
-    assert [command[command.index("--fixture-ids") + 1] for command in commands] == ["1", "2", "3"]
-    assert all("--provider-snapshot-ids-json" not in command for command in commands)
+    assert [command[command.index("--fixture-ids") + 1] for command in commands] == ["1", "2,3"]
+    assert result.batched_fixture_ids == (2, 3)
+    assert result.exported_ids == (1, 2)
+    assert result.failed_ids == (3,)
+    assert [item["mode"] for item in result.command_evidence] == ["individual", "batch"]
+
+
+def test_confirmed_retries_batch_only_with_complete_snapshot_and_attempt_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report_path = tmp_path / "report.json"
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs):
+        commands.append(command)
+        if "--provider-snapshot-ids-json" in command:
+            report_path.write_text(json.dumps({
+                "explicit_fixture_ids": [1, 2],
+                "atomic_published_fixture_ids": [1, 2],
+                "atomic_failed_fixtures": [],
+            }), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(queue.subprocess, "run", fake_run)
+    result = queue.export_batch([1, 2], [8], str(report_path), {1: 101, 2: 202},
+                                attempt_by_id={1: 2, 2: 3})
+    assert result.exported_ids == (1, 2)
+    assert result.batched_fixture_ids == (1, 2)
+    assert len(commands) == 1
+
+    commands.clear()
+    result = queue.export_batch([1, 2], [8], str(report_path), {1: 101},
+                                attempt_by_id={1: 2, 2: 3})
+    assert result.exported_ids == (1, 2)
     assert result.batched_fixture_ids == ()
-    assert result.exported_ids == (1, 2, 3)
+    assert len(commands) == 2
+
+    commands.clear()
+    result = queue.export_batch([1, 2], [8], str(report_path), {1: 101, 2: 202},
+                                attempt_by_id={1: 2})
+    assert result.exported_ids == (1, 2)
+    assert result.batched_fixture_ids == ()
+    assert len(commands) == 2
 
 
 def test_exporter_reports_partial_atomic_results_and_filters_ancillary_rows(

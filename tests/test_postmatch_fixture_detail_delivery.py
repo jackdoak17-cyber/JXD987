@@ -502,3 +502,52 @@ def test_compact_fixture_detail_storage_keeps_export_fields_without_raw_payloads
         for row in session.query(FixtureStatistic).filter_by(fixture_id=9001)
     )
     session.close()
+
+
+def test_lineup_detail_store_keeps_valued_and_null_provider_rows_after_retry(tmp_path) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'source.sqlite'}", future=True)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, future=True)()
+    payload = provider_payload()
+    payload["lineups"][0]["details"] = [
+        {"type_id": 119, "data": {"value": 90}},
+        {"type_id": 120, "data": {}},
+    ]
+    service = SyncService(client=object(), session=session)
+    for expected in (90, 45):
+        payload["lineups"][0]["details"][0]["data"]["value"] = expected
+        service._store_fixture_raw(payload, full_detail=True, retain_raw=False)
+        session.commit()
+        values = {
+            row.type_id: row.value
+            for row in session.query(FixturePlayerStatistic).filter_by(fixture_id=9001, player_id=11)
+            if row.type_id in (119, 120)
+        }
+        assert values == {119: expected, 120: None}
+    session.close()
+
+
+@pytest.mark.parametrize("last_value", [None, 45])
+@pytest.mark.parametrize("retain_raw", [False, True])
+def test_lineup_detail_mixed_duplicate_order_preserves_last_row(
+    tmp_path, last_value: int | None, retain_raw: bool
+) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'source.sqlite'}", future=True)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, future=True)()
+    payload = provider_payload()
+    valued = {"type_id": 119, "data": {"value": 45}}
+    null = {"type_id": 119, "data": {}}
+    details = [valued, null] if last_value is None else [null, valued]
+    payload["lineups"][0]["details"] = details
+    service = SyncService(client=object(), session=session)
+    service._store_fixture_raw(payload, full_detail=True, retain_raw=retain_raw)
+    session.commit()
+    session.expire_all()
+    rows = session.query(FixturePlayerStatistic).filter_by(
+        fixture_id=9001, player_id=11, type_id=119
+    ).all()
+    assert len(rows) == 1
+    assert rows[0].value == last_value
+    assert rows[0].extra == (details[-1] if retain_raw else None)
+    session.close()

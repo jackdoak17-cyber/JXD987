@@ -115,6 +115,62 @@ def test_queue_exports_safe_subset_when_one_fixture_is_unsafe() -> None:
     assert result.unsafe_ids == (3,)
 
 
+def test_retry_batch_still_withholds_first_sparse_confirmation() -> None:
+    calls: list[list[int]] = []
+    early = _candidate(1)
+    early["assessment"] = _assessment("provider_sparse")
+    early["stable_count"] = 1
+    confirmed = _candidate(2)
+    confirmed["assessment"] = _assessment("provider_sparse")
+    confirmed["stable_count"] = 2
+
+    def fake_export(fixture_ids: list[int]) -> queue.ExportCommandResult:
+        calls.append(fixture_ids)
+        return queue.ExportCommandResult.success(fixture_ids)
+
+    result = queue.export_candidates([early, confirmed], fake_export)
+    assert calls == [[2]]
+    assert result.exported_ids == (2,)
+    assert result.unsafe_ids == (1,)
+    assert result.partition.decisions[1].reason_code == "provider_pending"
+
+
+def test_only_stably_confirmed_sparse_retries_enter_bounded_batch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    import json
+    import subprocess
+    from pathlib import Path
+
+    report_path = tmp_path / "retry-report.json"
+    calls: list[list[str]] = []
+    candidates = [_candidate(fixture_id) for fixture_id in (1, 2, 3)]
+    for candidate, count in zip(candidates, (1, 2, 2)):
+        candidate["assessment"] = _assessment("provider_sparse")
+        candidate["stable_count"] = count
+
+    def fake_run(command: list[str], **_kwargs):
+        calls.append(command)
+        snapshot_path = Path(command[command.index("--provider-snapshot-ids-json") + 1])
+        assert json.loads(snapshot_path.read_text()) == {"2": 202, "3": 303}
+        report_path.write_text(json.dumps({
+            "explicit_fixture_ids": [2, 3],
+            "atomic_published_fixture_ids": [2, 3],
+            "atomic_failed_fixtures": [],
+        }), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(queue.subprocess, "run", fake_run)
+    result = queue.export_candidates(candidates, lambda ids: queue.export_batch(
+        ids, [8], str(report_path), {2: 202, 3: 303},
+        attempt_by_id={2: 2, 3: 2},
+    ))
+    assert result.exported_ids == (2, 3)
+    assert result.unsafe_ids == (1,)
+    assert len(calls) == 1
+    assert calls[0][calls[0].index("--fixture-ids") + 1] == "2,3"
+
+
 def test_batch_export_transport_failure_marks_attempted_fixtures_retryable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
