@@ -3,10 +3,16 @@
 ## Source of truth
 
 `public.official_team_standings` is the canonical standard league table. It is
-published from SportMonks season standings and never reconstructed from fixture
-scores for customer display. `public.official_standing_corrections` retains the
-provider correction evidence, but the correction is not applied again because
-the official standing row already supplies position and points.
+published from SportMonks season standings. For a fully completed 20-team La
+Liga season, the publisher independently verifies all 380 final fixture scores
+and applies the RFEF final-table head-to-head tiebreak to tied positions.
+Provider points and record totals remain unchanged; every changed provider
+position is recorded in the sync-run evidence. An incomplete final-season
+fixture set fails publication. The 2024/25 archived backfill is guarded by
+`20261213143000_laliga_2024_final_tiebreak_positions.sql` in the website repo.
+`public.official_standing_corrections` retains the provider correction
+evidence, but those point corrections are not applied again because the
+provider row already supplies corrected points.
 
 Fixture scores may be used by offline audits, but no fixture-derived table,
 cache, release row or copied metric rank is a customer data source.
