@@ -33,6 +33,7 @@ from jxd import SportMonksClient
 from jxd.db import get_session
 from jxd.sync import SyncService
 from scripts.postmatch_fixture_detail_delivery import (
+    EXPORT_LOCK_EARLY_RETRY_MARKER,
     FINISHED_STATUSES,
     TRACKED_PLAYER_STAT_TYPES,
     activate_provider_snapshot,
@@ -41,6 +42,7 @@ from scripts.postmatch_fixture_detail_delivery import (
     candidate_target_fixture_ids,
     compare_snapshots,
     ensure_ledger,
+    export_lock_retry_decision,
     iso,
     normalized_provider_hash,
     persist_provider_snapshot,
@@ -196,12 +198,30 @@ def record_export_failure(
     *,
     now: datetime | None = None,
     target_conn: Any | None = None,
-) -> None:
+) -> tuple[str, bool]:
     """Keep an attempted fixture retryable without changing its attempt number."""
     fixture_id = int(candidate["fixture_id"])
     attempt = int(candidate.get("attempt") or 1)
     current = now or datetime.now(timezone.utc)
     message = result.message or "fixture-detail export failed"
+    prior_retry_used = bool(candidate.get("prior_export_lock_retry_used"))
+    next_attempt_at, retry_used = export_lock_retry_decision(
+        fixture_id,
+        attempt,
+        current,
+        message=message,
+        failure_class=result.failure_class or "",
+        stage=result.stage or "",
+        assessment=candidate.get("assessment"),
+        stable_count=int(candidate.get("stable_count") or 0),
+        snapshot_id=candidate.get("snapshot_id"),
+        prior_retry_used=prior_retry_used,
+    )
+    error = f"{result.failure_class or 'exporter'}:{result.stage or 'unknown'}: {message}"
+    # The marker survives a second failure for the same normalized payload.
+    # It is carried in existing text evidence, so serving reason codes and
+    # database constraints remain unchanged.
+    error = (EXPORT_LOCK_EARLY_RETRY_MARKER + " " if retry_used else "") + error[-3500:]
     update_ledger(
         conn,
         fixture_id,
@@ -209,10 +229,11 @@ def record_export_failure(
         attempt,
         assessment=candidate.get("assessment"),
         source=candidate.get("source"),
-        error=f"{result.failure_class or 'exporter'}:{result.stage or 'unknown'}: {message}"[-4000:],
-        next_attempt_at=backoff_time(attempt, current),
+        error=error,
+        next_attempt_at=next_attempt_at,
     )
     publish_delivery_status(target_url, conn, fixture_id, target_conn=target_conn)
+    return next_attempt_at, retry_used
 
 
 def cohort_limited_fixture_ids(
@@ -836,13 +857,13 @@ def main() -> int:
                 target_meta = target_metadata.get(fixture_id)
                 meta = source_meta_row or (target_meta[:3] if target_meta else None)
                 prior = conn.execute(
-                    "select provider_team_stat_count,provider_player_stat_count,last_normalized_hash,stable_fetch_count,provider_status from fixture_detail_deliveries where fixture_id = ?",
+                    "select provider_team_stat_count,provider_player_stat_count,last_normalized_hash,stable_fetch_count,provider_status,last_error from fixture_detail_deliveries where fixture_id = ?",
                     (fixture_id,),
                 ).fetchone()
                 if prior is None and target_meta:
                     hydrate_missing_source_delivery_history(conn, fixture_id, target_meta)
                     prior = conn.execute(
-                        "select provider_team_stat_count,provider_player_stat_count,last_normalized_hash,stable_fetch_count,provider_status from fixture_detail_deliveries where fixture_id = ?",
+                        "select provider_team_stat_count,provider_player_stat_count,last_normalized_hash,stable_fetch_count,provider_status,last_error from fixture_detail_deliveries where fixture_id = ?",
                         (fixture_id,),
                     ).fetchone()
                 prior_team_count = int(prior[0] or 0) if prior else 0
@@ -866,6 +887,7 @@ def main() -> int:
                     "prior_player_count": prior_player_count,
                     "prior_hash": prior_hash,
                     "prior_stable": prior_stable,
+                    "prior_export_lock_error": str(prior[5] or "") if prior else "",
                 }
             report["stage_seconds"]["source_context"] = round(
                 report["stage_seconds"].get("source_context", 0.0)
@@ -1024,13 +1046,23 @@ def main() -> int:
                             3,
                         )
                     if assessment.status == "provider_sparse":
+                        retained_lock_marker = (
+                            context["prior_export_lock_error"]
+                            if context["prior_hash"] == normalized_hash
+                            and context["prior_export_lock_error"].startswith(EXPORT_LOCK_EARLY_RETRY_MARKER)
+                            else None
+                        )
                         update_ledger(conn, fixture_id, "running", attempt, assessment, source=source,
                                       payload_hash=payload_hash, normalized_hash=normalized_hash,
-                                      stable_fetch_count=stable_count)
+                                      stable_fetch_count=stable_count, error=retained_lock_marker)
                         publish_delivery_status(target_url, conn, fixture_id, target_conn=shared_target_connection())
                     if not meta:
                         meta = conn.execute("select league_id,season_id,starting_at from fixtures where id=?", (fixture_id,)).fetchone()
-                    accepted.append({"fixture_id": fixture_id, "attempt": attempt, "assessment": assessment, "source": source, "snapshot_id": snapshot_id, "payload_hash": payload_hash, "normalized_hash": normalized_hash, "stable_count": stable_count, "meta": meta})
+                    accepted.append({"fixture_id": fixture_id, "attempt": attempt, "assessment": assessment, "source": source, "snapshot_id": snapshot_id, "payload_hash": payload_hash, "normalized_hash": normalized_hash, "stable_count": stable_count, "meta": meta,
+                                     "prior_export_lock_retry_used": (
+                                         context["prior_hash"] == normalized_hash
+                                         and context["prior_export_lock_error"].startswith(EXPORT_LOCK_EARLY_RETRY_MARKER)
+                                     )})
                 except ProviderFixtureUnavailableError as exc:
                     message = str(exc)[-4000:]
                     review_at = mark_provider_unavailable(
@@ -1143,7 +1175,7 @@ def main() -> int:
                             message="fixture was not included in the successful export result",
                         ),
                     )
-                    record_export_failure(
+                    next_at, early_retry_used = record_export_failure(
                         conn,
                         target_url,
                         item,
@@ -1156,6 +1188,8 @@ def main() -> int:
                             "stage": failure.stage or "export",
                             "failure_class": failure.failure_class or "exporter",
                             "error": failure.message or "fixture-detail export failed",
+                            "next_attempt_at": next_at,
+                            "early_retry_used": early_retry_used,
                         }
                     )
 

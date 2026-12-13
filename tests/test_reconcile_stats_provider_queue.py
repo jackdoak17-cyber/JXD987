@@ -6,6 +6,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 from scripts import reconcile_stats_provider_queue as queue
 from scripts import postmatch_fixture_detail_delivery as postmatch
@@ -42,6 +43,98 @@ class FakeSportMonksClient:
             for fixture_id in returned
         ]
         return {"data": rows if "/multi/" in endpoint else rows[0]}
+
+
+def test_confirmed_sparse_publish_lock_gets_one_ordinary_early_retry(monkeypatch) -> None:
+    """The 19732590 failure must not inherit the fourth attempt's 180m delay."""
+    updates: list[dict[str, object]] = []
+    publications: list[int] = []
+    monkeypatch.setattr(queue, "update_ledger", lambda *_args, **kwargs: updates.append(kwargs))
+    monkeypatch.setattr(queue, "publish_delivery_status", lambda _url, _conn, fixture_id, **_kwargs:
+                        publications.append(fixture_id))
+    now = datetime(2026, 12, 13, 17, 41, 5, tzinfo=timezone.utc)
+    failure = queue.ExportCommandResult.failure(
+        fixture_ids=[19732590], failure_class="exporter", stage="fixture_detail_publish",
+        message="Atomic fixture-detail publish failed for fixture 19732590: "
+                "canceling statement due to lock timeout",
+    )
+    candidate = {
+        "fixture_id": 19732590, "attempt": 4,
+        "assessment": SimpleNamespace(status="provider_sparse"),
+        "source": object(), "snapshot_id": 310065, "stable_count": 2,
+        "prior_export_lock_retry_used": False,
+    }
+    due, early = queue.record_export_failure(None, "postgres://unused", candidate, failure, now=now)
+    assert (due, early) == ("2026-12-13T17:56:05Z", True)
+    assert updates[-1]["next_attempt_at"] == "2026-12-13T17:56:05Z"
+    assert str(updates[-1]["error"]).startswith(postmatch.EXPORT_LOCK_EARLY_RETRY_MARKER)
+    assert updates[-1]["assessment"] is candidate["assessment"]
+    assert updates[-1]["source"] is candidate["source"]
+    assert publications == [19732590]
+
+    candidate["attempt"] = 5
+    candidate["prior_export_lock_retry_used"] = True
+    due, early = queue.record_export_failure(None, "postgres://unused", candidate, failure, now=now)
+    assert (due, early) == (postmatch.backoff_time(5, now), True)
+    assert updates[-1]["next_attempt_at"] == postmatch.backoff_time(5, now)
+    assert str(updates[-1]["error"]).startswith(postmatch.EXPORT_LOCK_EARLY_RETRY_MARKER)
+    assert publications == [19732590, 19732590]
+
+
+def test_early_publish_retry_keeps_quality_and_exact_failure_guards() -> None:
+    now = datetime(2026, 12, 13, 17, 41, 5, tzinfo=timezone.utc)
+    base = dict(
+        fixture_id=19732590, attempt=4, now=now,
+        message="Atomic fixture-detail publish failed for fixture 19732590: "
+                "canceling statement due to lock timeout",
+        failure_class="exporter", stage="fixture_detail_publish",
+        assessment=SimpleNamespace(status="provider_sparse"),
+        stable_count=2, snapshot_id=310065, prior_retry_used=False,
+    )
+    for changed in (
+        {"stable_count": 1}, {"snapshot_id": None},
+        {"assessment": SimpleNamespace(status="provider_pending")},
+        {"failure_class": "provider"}, {"stage": "batch_outcome_unverified"},
+        {"message": "Atomic fixture-detail publish failed for fixture 19732590: foreign key violation"},
+        {"message": "Atomic fixture-detail publish failed for fixture 19732591: canceling statement due to lock timeout"},
+        {"prior_retry_used": True},
+    ):
+        due, _used = postmatch.export_lock_retry_decision(**(base | changed))
+        assert due == postmatch.backoff_time(4, now)
+
+
+def test_early_retry_marker_survives_a_crashed_running_attempt() -> None:
+    conn = sqlite3.connect(":memory:")
+    ensure_ledger(conn)
+    marker = postmatch.EXPORT_LOCK_EARLY_RETRY_MARKER
+    conn.execute(
+        "insert into fixture_detail_deliveries "
+        "(fixture_id,status,attempts,first_seen_at,updated_at,last_error) "
+        "values (19732590,'export_failed',4,'2026-12-13T15:07:06Z',"
+        "'2026-12-13T17:41:05Z',?)",
+        (marker + " exporter:fixture_detail_publish: lock timeout",),
+    )
+    attempt = postmatch.ledger_attempt_start(
+        conn, 19732590, datetime(2026, 12, 13, 18, 7, tzinfo=timezone.utc),
+    )
+    assert attempt == 5
+    status, last_error = conn.execute(
+        "select status,last_error from fixture_detail_deliveries where fixture_id=19732590"
+    ).fetchone()
+    assert status == "running"
+    assert last_error.startswith(marker)
+    postmatch.update_ledger(conn, 19732590, "running", attempt, error=last_error)
+    assert conn.execute(
+        "select last_error from fixture_detail_deliveries where fixture_id=19732590"
+    ).fetchone()[0].startswith(marker)
+
+    conn.execute("update fixture_detail_deliveries set last_error='ordinary failure' where fixture_id=19732590")
+    postmatch.ledger_attempt_start(
+        conn, 19732590, datetime(2026, 12, 13, 18, 22, tzinfo=timezone.utc),
+    )
+    assert conn.execute(
+        "select last_error from fixture_detail_deliveries where fixture_id=19732590"
+    ).fetchone()[0] is None
 
 
 def test_no_candidate_run_skips_source_schema_preparation(monkeypatch, tmp_path) -> None:
@@ -108,6 +201,53 @@ def test_short_window_is_due_only_and_bounded_at_the_worker(monkeypatch, tmp_pat
     assert report["fetch_concurrency"] <= 2
     assert report["bulk_size"] <= 2
     assert report["provider_http_calls"] == 0
+
+
+def test_short_window_only_retries_a_due_confirmed_publish_lock(monkeypatch) -> None:
+    queries: list[str] = []
+    limits: list[int] = []
+
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, statement, params):
+            queries.append(statement)
+            limits.append(params[-1])
+
+        def fetchall(self):
+            return []
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def cursor(self):
+            return Cursor()
+
+    monkeypatch.setattr(postmatch.psycopg2, "connect", lambda *_args, **_kwargs: Connection())
+    assert postmatch.candidate_target_fixture_ids(
+        "postgres://unused", [8, 9, 82, 301, 384, 564], 20,
+        short_window_due_only=True,
+    ) == []
+    assert len(queries) == 1
+    assert limits == [2]
+    sql = queries[0]
+    assert "d.status = 'export_failed'" in sql
+    assert "d.stable_fetch_count >= 2" in sql
+    assert "d.provider_finished is true" in sql
+    assert "d.accepted_snapshot_id is null" in sql
+    assert "d.next_attempt_at <= now()" in sql
+    assert "d.next_attempt_at <= d.last_attempted_at + interval '20 minutes'" in sql
+    assert "now() - interval '15 minutes'" in sql
+    assert "finish.finished_at is not null" in sql
+    assert postmatch.EXPORT_LOCK_EARLY_RETRY_MARKER in sql
 
 
 def test_jef_short_lease_uses_actual_canonical_admission_clock(tmp_path) -> None:
@@ -249,7 +389,7 @@ def test_short_candidate_query_requires_recent_final_and_due_confirmation(monkey
     assert "f.starting_at >= now() - interval '8 hours'" in sql
     assert "d.fixture_id is null" in sql
     assert "d.status = 'provider_pending'" in sql
-    assert sql.count("d.accepted_snapshot_id is null") == 3
+    assert sql.count("d.accepted_snapshot_id is null") == 4
     assert "d.status = 'running'" in sql
     assert "<= now() - interval '2 minutes'" in sql
     assert "'provider_pending_optional_metrics'" in sql
@@ -647,6 +787,11 @@ def test_first_null_launch_deadlines_preempt_nonlaunch_and_duplicate_cohort(monk
     assert len(batch) <= 20
     live_sql = next(query for query in queries if "row_number() over" in query)
     assert "when f.league_id in (8,9,82,301,384,564)" in live_sql
+    assert "d.status = 'export_failed'" in live_sql
+    assert "left(d.last_error, length('export_lock_early_retry_used;'))" in live_sql
+    assert "d.stable_fetch_count >= 2" in live_sql
+    assert "d.next_attempt_at <= now()" in live_sql
+    assert "finish.finished_at is not null" in live_sql
     assert "then 0" in live_sql and "then 1" in live_sql
     assert "else 3" in live_sql
 
