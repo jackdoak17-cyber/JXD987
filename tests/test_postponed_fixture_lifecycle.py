@@ -615,6 +615,35 @@ def test_batched_export_keeps_per_fixture_snapshot_lineage_in_disposable_postgre
             (data["id"],),
         ) == [(snapshots[data["id"]],)]
 
+    # The same bounded exporter must retain each fixture's atomic lineage on
+    # later confirmed detail revisions, including different player values.
+    retry_snapshots = {}
+    for data in (payload(fixture_id=FIXTURE, shots=4),
+                 payload(fixture_id=FIXTURE + 1, shots=5)):
+        assessment = delivery.assess_provider_payload(data)
+        retry_snapshots[data["id"]] = delivery.persist_provider_snapshot(
+            replay.url, data["id"], 8, 10, data, assessment,
+            delivery.provider_payload_hash(data), delivery.normalized_provider_hash(data),
+        )
+        delivery.store_provider_detail(replay.engine, replay.client, data["id"], data, assessment)
+    mapping.write_text(json.dumps({str(key): value for key, value in retry_snapshots.items()}))
+    exporter.main()
+    retry_report = json.loads(report.read_text())
+    assert retry_report["atomic_published_fixture_ids"] == [FIXTURE, FIXTURE + 1]
+    assert retry_report["atomic_failed_fixtures"] == []
+    for fixture_id, shots in ((FIXTURE, 4), (FIXTURE + 1, 5)):
+        with replay.engine.connect() as source:
+            raw = source.connection.driver_connection
+            assert not delivery.compare_snapshots(
+                delivery.source_snapshot(raw, fixture_id),
+                delivery.target_snapshot(replay.conn, fixture_id),
+            )
+        assert replay.shots(fixture_id) == [(shots,)]
+        assert replay.sql(
+            "select distinct provider_snapshot_id from fixture_player_statistics where fixture_id=%s",
+            (fixture_id,),
+        ) == [(retry_snapshots[fixture_id],)]
+
 
 def test_discovery_alone_quarantines_postponement_until_complete_recovery(replay):
     replay.discover(payload())
