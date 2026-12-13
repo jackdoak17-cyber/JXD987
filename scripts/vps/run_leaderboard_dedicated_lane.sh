@@ -105,6 +105,7 @@ codes=(
     ('database admission found nonzero lock_waiters','lock_waiter'),
     ('pipeline state is outside the green-or-p95 lane envelope','resource_envelope'),
     ('disk resource evidence is not fresh enough','disk_evidence_stale'),
+    ('canceling statement due to lock timeout','resource_lock_timeout'),
 )
 code=next((value for prefix,value in codes if reason.startswith(prefix)),
           'other_preflight_rejection')

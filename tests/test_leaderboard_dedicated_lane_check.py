@@ -2,6 +2,9 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
+import sys
 
 import pytest
 
@@ -17,6 +20,7 @@ from scripts.leaderboard_dedicated_lane_check import (
     P95,
     RETIRED_ROLLING_TEMP_FAILURE,
     SOURCE_EVIDENCE_FAILURE,
+    GUARD_LOCK_TIMEOUT,
     discover_recovery_run,
     validate_after,
     validate_before,
@@ -364,9 +368,36 @@ def test_dedicated_wrapper_uses_the_steady_two_lock_scheduler():
     assert 'log_admission_failure "$work/database-recovery.json" auto_recovery' in wrapper
     assert 'source_release_mismatch' in wrapper
     assert 'idle_transaction' in wrapper
+    assert 'resource_lock_timeout' in wrapper
     assert "--fixture-limit 50 --max-seconds 180" in wrapper
     assert "--capture-limit 25 --cohort-limit 8 --job-limit 25" in wrapper
     assert '--league-ids "8,9,82,301,384,564"' in wrapper
+
+
+def test_admission_logger_redacts_synthetic_failed_json(tmp_path):
+    wrapper = (Path(__file__).resolve().parents[1] /
+               "scripts/vps/run_leaderboard_dedicated_lane.sh").read_text()
+    embedded = re.search(
+        r"log_admission_failure\(\) \{\n  python3 - \"\$1\" \"\$2\" <<'PY' >&2\n(.*?)\nPY\n\}",
+        wrapper, re.S,
+    )
+    assert embedded is not None
+    failure = tmp_path / "failed.json"
+    failure.write_text(json.dumps({"ok": False,
+        "reason": "canceling statement due to lock timeout; token=NEVER_PRINT_ME"}))
+    result = subprocess.run(
+        [sys.executable, "-c", embedded.group(1), str(failure), "auto_recovery"],
+        capture_output=True, text=True, check=True,
+    )
+    assert "phase=auto_recovery reason_code=resource_lock_timeout" in result.stdout
+    assert "NEVER_PRINT_ME" not in result.stdout + result.stderr
+    failure.write_text("invalid json with NEVER_PRINT_ME")
+    result = subprocess.run(
+        [sys.executable, "-c", embedded.group(1), str(failure), "before"],
+        capture_output=True, text=True, check=True,
+    )
+    assert "phase=before reason_code=other_preflight_rejection" in result.stdout
+    assert "NEVER_PRINT_ME" not in result.stdout + result.stderr
     assert "LEADERBOARD_DEDICATED_LANE_COHORT" in wrapper
     assert '--cohort-limit 1' in wrapper
     assert '"${scope_args[@]}"' in wrapper
@@ -740,3 +771,56 @@ def test_recovery_acknowledges_only_completed_known_guard_failures():
         validate_recovery(
             value, Connection("some other failure"), RELEASE, 2668, receipt_id,
         )
+
+
+def test_exact_completed_guard_lock_timeout_requires_later_green_interval():
+    started = dt.datetime(2026, 12, 13, 17, 59, 7, tzinfo=dt.timezone.utc)
+    finished = dt.datetime(2026, 12, 13, 18, 0, 42, tzinfo=dt.timezone.utc)
+    summary = (
+        'canceling statement due to lock timeout\n'
+        'CONTEXT:  while locking tuple (31,5) in relation "pipeline_state"\n'
+        'SQL statement "SELECT *                     FROM leaderboard_shadow_v1.pipeline_state\n'
+        '  WHERE singleton\n  FOR UPDATE"\n'
+        'PL/pgSQL function leaderboard_shadow_v1.enforce_resource_guard(boolean) line 20 at SQL statement\n'
+        'PL/pgSQL function leaderboard_shadow_v1.enforce_dedicated_lane_resource_guard_v1(boolean) line 10 at assignment\n'
+    )
+    assert GUARD_LOCK_TIMEOUT.fullmatch(summary)
+    run = {
+        "run_id": 8353, "release_sha": RELEASE, "started_at": started,
+        "finished_at": finished, "claimed_count": 26, "succeeded_count": 26,
+        "failed_count": 1, "failure_summary": summary,
+        "resource_accounting_mode": "database_window_fallback",
+        "resource_window_finished_at": finished,
+        "wal_bytes": 116_107_552, "resource_temp_bytes": 124_410_412,
+    }
+
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def execute(self, *_args): return None
+        def fetchone(self): return run
+        def fetchall(self): return [run]
+
+    class Connection:
+        def cursor(self, **_kwargs): return Cursor()
+
+    value = snapshot()
+    value["status"].update({"resource_paused": False, "resource_pause_reason": None})
+    value["status"]["resource_guard"] = {"ok": True, "breaches": []}
+    value["trial"]["last_resource_check_at"] = finished + dt.timedelta(seconds=1)
+    receipt = "20261213T175906Z-2cf0d9a6bffc5ecc"
+    with pytest.raises(RuntimeError, match="recorded a failure"):
+        validate_after(value, Connection(), RELEASE, 8353)
+    assert validate_recovery(value, Connection(), RELEASE, 8353, receipt)[
+        "acknowledged_failure"] == summary
+    value["trial"]["last_resource_check_at"] = finished - dt.timedelta(seconds=3)
+    with pytest.raises(RuntimeError, match="later resource check"):
+        validate_recovery(value, Connection(), RELEASE, 8353, receipt)
+    value["trial"]["last_resource_check_at"] = finished + dt.timedelta(seconds=1)
+    run["failure_summary"] = summary.replace('relation "pipeline_state"', 'relation "other_state"')
+    with pytest.raises(RuntimeError, match="recorded a failure"):
+        validate_recovery(value, Connection(), RELEASE, 8353, receipt)
+    run["failure_summary"] = summary
+    run["wal_bytes"] = MAX_DATABASE_WINDOW_WAL_BYTES + 1
+    with pytest.raises(RuntimeError, match="WAL or temp stop"):
+        validate_recovery(value, Connection(), RELEASE, 8353, receipt)
