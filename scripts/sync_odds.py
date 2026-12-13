@@ -34,7 +34,7 @@ from jxd.models import Base
 from jxd.odds_api_client import OddsApiClient, OddsApiError
 from scripts.odds_provider_run_metrics import summarize_fetch, write_run_metric
 from scripts.p3_report_handoff import write_report_atomic
-from scripts.fixture_placeholder_policy import POLICY_VERSION, expected_unresolved_placeholder
+from scripts.fixture_placeholder_policy import POLICY_VERSION, MAX_PENDING_REFRESH_AGE, expected_unresolved_placeholder, resolved_provider_identity
 from scripts.p3_identity_isolation import POLICY_VERSION as P3_ISOLATION_POLICY_VERSION, certify as certify_p3_isolation, scope_sha256
 from scripts.odds_quote_verification import (
     is_verifiable_quote_row,
@@ -1395,7 +1395,8 @@ def filter_fixtures_by_priority(
     return filtered
 
 
-def p3_eligibility_snapshot(fixtures: List[Dict[str, object]], now: datetime) -> tuple[List[Dict[str, object]], Dict[str, object]]:
+def p3_eligibility_snapshot(fixtures: List[Dict[str, object]], now: datetime,
+                            source_scope: Optional[Dict[str, object]] = None) -> tuple[List[Dict[str, object]], Dict[str, object]]:
     """Account for every P3 fixture before the league coverage guard runs."""
     fields = ("fixture_id", "league_id", "starting_at", "status", "status_code",
               "home_team_id", "away_team_id", "home_team_name", "away_team_name",
@@ -1404,18 +1405,60 @@ def p3_eligibility_snapshot(fixtures: List[Dict[str, object]], now: datetime) ->
     rows = [{key: value.isoformat() if isinstance(value, datetime) else value
              for key in fields for value in [fixture.get(key)]}
             for fixture in sorted(fixtures, key=lambda item: int(item["fixture_id"]))]
-    digest = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
-    excluded = sorted((fixture for fixture in fixtures if expected_unresolved_placeholder(fixture, now)),
-                      key=lambda item: int(item["fixture_id"]))
-    excluded_ids = {int(fixture["fixture_id"]) for fixture in excluded}
+    pending: Dict[int, Dict[str, object]] = {}
+    if source_scope is not None:
+        pending_rows = source_scope.get("canonical_pending_placeholder_resolutions", [])
+        if not isinstance(pending_rows, list):
+            raise ValueError("P3 pending placeholder evidence is malformed")
+        for evidence in pending_rows:
+            if not isinstance(evidence, dict) or type(evidence.get("fixture_id")) is not int:
+                raise ValueError("P3 pending placeholder identity is malformed")
+            fixture_id = evidence["fixture_id"]
+            if fixture_id in pending:
+                raise ValueError("P3 pending placeholder identity is duplicated")
+            source, provider = evidence.get("source"), evidence.get("provider")
+            if not isinstance(source, dict) or not isinstance(provider, dict):
+                raise ValueError("P3 pending placeholder observations are missing")
+            if (fixture_id not in source_scope.get("p3_fixture_ids", [])
+                    or source.get("fixture_id") != fixture_id or provider.get("fixture_id") != fixture_id
+                    or source_scope.get("canonical_p3_starting_at", {}).get(str(fixture_id)) != source.get("starting_at")
+                    or not expected_unresolved_placeholder(source, now)
+                    or not resolved_provider_identity(provider, now)):
+                raise ValueError("P3 pending placeholder observations disagree")
+            refreshed = datetime.fromisoformat(str(evidence.get("provider_refreshed_at")).replace("Z", "+00:00"))
+            observed = datetime.fromisoformat(str(source_scope.get("observed_at")).replace("Z", "+00:00"))
+            if (refreshed.tzinfo is None or observed.tzinfo is None
+                    or not timedelta(0) <= observed - refreshed <= timedelta(minutes=30)
+                    or not timedelta(0) <= now - refreshed <= MAX_PENDING_REFRESH_AGE):
+                raise ValueError("P3 pending placeholder refresh is stale")
+            pending[fixture_id] = evidence
+    digest = hashlib.sha256(json.dumps({"local": rows, "pending": pending}, sort_keys=True,
+                                       separators=(",", ":"), default=str).encode()).hexdigest()
+    excluded = []
+    for fixture in sorted(fixtures, key=lambda item: int(item["fixture_id"])):
+        fixture_id = int(fixture["fixture_id"])
+        if expected_unresolved_placeholder(fixture, now):
+            excluded.append({"fixture_id": fixture_id, "league_id": int(fixture["league_id"]),
+                             "reason": "fresh_provider_placeholder", "provider_observed_at": fixture["provider_observed_at"]})
+        elif fixture_id in pending:
+            provider = pending[fixture_id]["provider"]
+            if any(str(provider.get(key)) != str(fixture.get(key)) for key in
+                   ("home_team_id", "away_team_id", "status", "status_code")) or (
+                    fixture.get("provider_placeholder") is not False
+                    or fixture.get("provider_participant_placeholder") is not False
+            ) or (
+                    parse_timestamp(provider.get("starting_at")) != parse_timestamp(fixture.get("starting_at"))
+            ):
+                raise ValueError("P3 local identity changed after targeted refresh")
+            excluded.append({"fixture_id": fixture_id, "league_id": int(fixture["league_id"]),
+                             "reason": "canonical_placeholder_pending", "provider_observed_at": pending[fixture_id]["provider_refreshed_at"]})
+    excluded_ids = {row["fixture_id"] for row in excluded}
     eligible = [fixture for fixture in fixtures if int(fixture["fixture_id"]) not in excluded_ids]
     report = {
         "policy_version": POLICY_VERSION,
         "scope_sha256": digest,
         "eligible_fixture_ids": sorted(int(fixture["fixture_id"]) for fixture in eligible),
-        "excluded": [{"fixture_id": int(fixture["fixture_id"]), "league_id": int(fixture["league_id"]),
-                      "reason": "fresh_provider_placeholder", "provider_observed_at": fixture["provider_observed_at"]}
-                     for fixture in excluded],
+        "excluded": excluded,
     }
     return eligible, report
 
@@ -3963,7 +4006,8 @@ def main() -> None:
     if args.priority == "p3":
         if args.stage_out and not args.p3_source_scope_report:
             raise SystemExit("P3 staging requires --p3-source-scope-report")
-        fixtures, p3_eligibility = p3_eligibility_snapshot(fixtures, datetime.now(timezone.utc))
+        source_scope = json.loads(args.p3_source_scope_report.read_text(encoding="utf-8")) if args.p3_source_scope_report else None
+        fixtures, p3_eligibility = p3_eligibility_snapshot(fixtures, datetime.now(timezone.utc), source_scope)
         if args.p3_source_scope_report:
             attach_p3_source_kickoffs(fixtures, args.p3_source_scope_report, datetime.now(timezone.utc))
         log.info("P3 fixture eligibility: eligible=%s excluded_placeholders=%s",

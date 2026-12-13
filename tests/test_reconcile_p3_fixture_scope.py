@@ -1,8 +1,15 @@
 import json
 import sys
 from datetime import datetime, timedelta, timezone
+import pytest
 
 from scripts import reconcile_p3_fixture_scope as scope
+
+
+@pytest.fixture(autouse=True)
+def _stub_new_identity_reads(monkeypatch):
+    monkeypatch.setattr(scope, "canonical_placeholder_rows", lambda *_args: {})
+    monkeypatch.setattr(scope, "local_identity_rows", lambda *_args: {})
 
 
 class _Connection:
@@ -147,8 +154,8 @@ def test_unanswered_provider_refresh_fails_even_if_old_flags_were_fresh(monkeypa
 
 def test_refreshes_present_kickoff_from_provider_and_checks_source_parity(monkeypatch, tmp_path):
     fixture_id = 19744935
-    source_kickoff = datetime(2026, 12, 13, 20, tzinfo=timezone.utc)
-    local = {fixture_id: datetime(2026, 12, 13, tzinfo=timezone.utc)}
+    source_kickoff = datetime.now(timezone.utc) + timedelta(days=3)
+    local = {fixture_id: datetime.now(timezone.utc) + timedelta(hours=20)}
 
     class Service:
         def __init__(self, *_args):
@@ -185,9 +192,9 @@ def test_refreshes_present_kickoff_from_provider_and_checks_source_parity(monkey
 
 def test_provider_kickoff_conflicting_with_canonical_source_stays_blocked(monkeypatch, tmp_path):
     fixture_id = 19744935
-    source_kickoff = datetime(2026, 12, 13, 20, tzinfo=timezone.utc)
-    provider_kickoff = datetime(2026, 12, 14, 20, tzinfo=timezone.utc)
-    local = {fixture_id: datetime(2026, 12, 13, tzinfo=timezone.utc)}
+    source_kickoff = datetime.now(timezone.utc) + timedelta(days=3)
+    provider_kickoff = source_kickoff + timedelta(days=1)
+    local = {fixture_id: datetime.now(timezone.utc) + timedelta(hours=20)}
 
     class Service:
         def __init__(self, *_args):
@@ -221,8 +228,8 @@ def test_provider_kickoff_conflicting_with_canonical_source_stays_blocked(monkey
 
 def test_reconcile_cap_blocks_provider_calls_for_mass_drift(monkeypatch, tmp_path):
     ids = list(range(1000, 1026))
-    source_time = datetime(2026, 12, 13, 20, tzinfo=timezone.utc)
-    local_time = datetime(2026, 12, 13, tzinfo=timezone.utc)
+    source_time = datetime.now(timezone.utc) + timedelta(days=3)
+    local_time = datetime.now(timezone.utc) + timedelta(hours=20)
     monkeypatch.setattr(scope.psycopg2, "connect", lambda *_a, **_kw: _Connection())
     monkeypatch.setattr(scope, "get_db_url", lambda: "postgres://unused")
     monkeypatch.setattr(scope, "canonical_ids", lambda *_a: (ids, ids,

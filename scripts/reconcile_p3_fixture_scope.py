@@ -20,7 +20,7 @@ from sqlalchemy import create_engine
 from jxd import SportMonksClient, SyncService
 from jxd.db import get_session, _db_path
 from scripts.validate_moneyline_coverage import HIDDEN_FIXTURE_STATUSES, get_db_url
-from scripts.fixture_placeholder_policy import MAX_EVIDENCE_AGE
+from scripts.fixture_placeholder_policy import MAX_EVIDENCE_AGE, expected_unresolved_placeholder, resolved_provider_identity
 
 MAX_RECONCILE_IDS = 25
 KICKOFF_TOLERANCE = timedelta(seconds=1)
@@ -104,6 +104,52 @@ def canonical_placeholder_evidence(conn, ids: list[int]) -> dict[int, tuple[bool
                 for row in cur.fetchall()}
 
 
+def canonical_placeholder_rows(conn, ids: list[int]) -> dict[int, dict]:
+    if not ids:
+        return {}
+    with conn.cursor() as cur:
+        cur.execute("""select id, starting_at, status, status_code, home_team_id, away_team_id,
+                              home_score, away_score, provider_placeholder,
+                              provider_participant_placeholder, provider_observed_at
+                       from public.fixtures where id = any(%s)""", (ids,))
+        return {int(row[0]): dict(zip(
+            ("fixture_id", "starting_at", "status", "status_code", "home_team_id",
+             "away_team_id", "home_score", "away_score", "provider_placeholder",
+             "provider_participant_placeholder", "provider_observed_at"), row
+        )) for row in cur.fetchall()}
+
+
+def local_identity_rows(db_path: str, ids: list[int]) -> dict[int, dict]:
+    if not ids:
+        return {}
+    with sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True) as conn:
+        rows = conn.execute(
+            f"select id, starting_at, status, status_code, home_team_id, away_team_id, "
+            f"home_score, away_score, extra from fixtures where id in ({','.join('?' for _ in ids)})", ids
+        ).fetchall()
+    result = {}
+    for row in rows:
+        try:
+            extra = json.loads(row[8]) if isinstance(row[8], str) else row[8]
+        except (TypeError, ValueError):
+            extra = None
+        extra = extra if isinstance(extra, dict) else {}
+        participants = extra.get("participants")
+        participants = [p for p in participants if isinstance(p, dict)] if isinstance(participants, list) else []
+        participant_ids = {p.get("id") for p in participants}
+        real_participants = (len(participants) == 2
+                             and participant_ids == {row[4], row[5]}
+                             and all(p.get("placeholder") is False for p in participants))
+        result[int(row[0])] = dict(zip(
+            ("fixture_id", "starting_at", "status", "status_code", "home_team_id",
+             "away_team_id", "home_score", "away_score"), row[:8]
+        )) | {
+            "provider_placeholder": extra.get("placeholder"),
+            "provider_participant_placeholder": False if real_participants else None,
+        }
+    return result
+
+
 def local_placeholder_evidence(db_path: str, ids: list[int]) -> dict[int, tuple[bool, datetime | None]]:
     if not ids:
         return {}
@@ -142,6 +188,30 @@ def evidence_refresh_ids(source: dict[int, tuple[bool, datetime | None]],
     return sorted(refresh)
 
 
+def pending_placeholder_resolutions(source_rows: dict[int, dict], resolved_rows: dict[int, dict],
+                                    refresh_ids: list[int], requested_ids: list[int],
+                                    reconciled: int, now: datetime) -> list[dict]:
+    """Source placeholders resolved by this exact targeted provider fetch only."""
+    if reconciled != len(requested_ids):
+        return []
+    pending = []
+    for fixture_id in sorted(set(refresh_ids) & set(requested_ids)):
+        source_row = source_rows.get(fixture_id)
+        local_row = resolved_rows.get(fixture_id)
+        if (source_row is None or local_row is None
+                or not expected_unresolved_placeholder(source_row, now)
+                or not resolved_provider_identity(local_row, now)):
+            continue
+        pending.append({
+            "fixture_id": fixture_id,
+            "source": {key: value.isoformat() if isinstance(value, datetime) else value
+                       for key, value in source_row.items()},
+            "provider": local_row,
+            "provider_refreshed_at": datetime.now(timezone.utc).isoformat(),
+        })
+    return pending
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--leagues", required=True)
@@ -157,6 +227,7 @@ def main() -> int:
         conn.set_session(readonly=True)
         source_ids, p3_ids, source_kickoffs = canonical_ids(conn, league_ids, args.days_forward, now)
         source_evidence = canonical_placeholder_evidence(conn, p3_ids)
+        source_placeholder_rows = canonical_placeholder_rows(conn, p3_ids)
     missing = sorted(set(source_ids) - local_ids(_db_path(), source_ids))
     refresh = evidence_refresh_ids(source_evidence,
                                    local_placeholder_evidence(_db_path(), p3_ids), now)
@@ -192,6 +263,10 @@ def main() -> int:
         or abs(source_kickoffs[fixture_id] - local_after[fixture_id]) > KICKOFF_TOLERANCE
     })
     after = local_placeholder_evidence(_db_path(), p3_ids)
+    resolved_rows = local_identity_rows(_db_path(), refresh) if reconciled == len(requested) else {}
+    pending_resolutions = pending_placeholder_resolutions(
+        source_placeholder_rows, resolved_rows, refresh, requested, reconciled, now
+    )
     unresolved_evidence = sorted(fixture_id for fixture_id in refresh if (
         fixture_id not in after or
         (after[fixture_id][0] and (after[fixture_id][1] is None
@@ -211,6 +286,7 @@ def main() -> int:
             str(fixture_id): source_kickoffs[fixture_id].isoformat()
             if source_kickoffs[fixture_id] else None for fixture_id in p3_ids
         },
+        "canonical_pending_placeholder_resolutions": pending_resolutions,
         "kickoff_drift_comparison": [
             {"fixture_id": fixture_id,
              "canonical_starting_at": source_kickoffs[fixture_id].isoformat() if source_kickoffs[fixture_id] else None,

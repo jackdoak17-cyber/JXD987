@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
+from scripts.fixture_placeholder_policy import MAX_PENDING_REFRESH_AGE, expected_unresolved_placeholder, resolved_provider_identity
 
 POLICY_VERSION = "p3-identity-isolation-v1"
 MAX_CONFLICTS = 1
@@ -21,6 +22,7 @@ def scope_sha256(scope: dict) -> str:
     payload = {
         "p3_fixture_ids": scope.get("p3_fixture_ids"),
         "canonical_p3_starting_at": scope.get("canonical_p3_starting_at"),
+        "canonical_pending_placeholder_resolutions": scope.get("canonical_pending_placeholder_resolutions", []),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -66,6 +68,26 @@ def certify(report: dict, scope: dict, now: datetime) -> list[dict]:
         raise ValueError("P3 source IDs are invalid")
     if set(kickoffs) != {str(value) for value in source_ids}:
         raise ValueError("P3 source kickoffs are incomplete")
+    pending_rows = scope.get("canonical_pending_placeholder_resolutions", [])
+    if not isinstance(pending_rows, list):
+        raise ValueError("P3 pending placeholder evidence is malformed")
+    pending_ids: set[int] = set()
+    for evidence in pending_rows:
+        if not isinstance(evidence, dict) or type(evidence.get("fixture_id")) is not int:
+            raise ValueError("P3 pending placeholder identity is malformed")
+        fixture_id = evidence["fixture_id"]
+        source, provider = evidence.get("source"), evidence.get("provider")
+        if (fixture_id in pending_ids or fixture_id not in source_ids
+                or not isinstance(source, dict) or not isinstance(provider, dict)
+                or source.get("fixture_id") != fixture_id or provider.get("fixture_id") != fixture_id
+                or source.get("starting_at") != kickoffs[str(fixture_id)]
+                or not expected_unresolved_placeholder(source, now)
+                or not resolved_provider_identity(provider, now)):
+            raise ValueError("P3 pending placeholder evidence disagrees")
+        refreshed = _instant(evidence.get("provider_refreshed_at"))
+        if not timedelta(0) <= source_at - refreshed <= timedelta(minutes=30) or not timedelta(0) <= now - refreshed <= MAX_PENDING_REFRESH_AGE:
+            raise ValueError("P3 pending placeholder provider observation is stale")
+        pending_ids.add(fixture_id)
     eligible = eligibility.get("eligible_fixture_ids")
     excluded = eligibility.get("excluded")
     if not isinstance(eligible, list) or not isinstance(excluded, list):
@@ -75,6 +97,10 @@ def certify(report: dict, scope: dict, now: datetime) -> list[dict]:
     if (len(eligible_ids) != len(eligible) or len(excluded_ids) != len(excluded)
             or eligible_ids & excluded_ids or eligible_ids | excluded_ids != set(source_ids)):
         raise ValueError("P3 eligibility does not account for source scope")
+    pending_excluded = {row.get("fixture_id") for row in excluded if isinstance(row, dict)
+                        and row.get("reason") == "canonical_placeholder_pending"}
+    if pending_excluded != pending_ids:
+        raise ValueError("P3 pending placeholder exclusion disagrees with source")
     covered = {row.get("fixture_id") for row in rows if isinstance(row, dict)}
     if len(covered) != len(rows) or covered != eligible_ids or report.get("fixtures_in_scope") != len(eligible_ids):
         raise ValueError("P3 provider coverage does not account for eligible fixtures")
