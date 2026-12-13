@@ -306,6 +306,21 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
         self.assertEqual(report["projection_rows_written"], 0)
         self.assertEqual(report["projection_rows_verified"]["schedule"], 10)
         self.assertTrue(all(component["rows_written"] == 0 for component in report["components"].values()))
+        self.assertEqual({key: value["retained_rows"] for key, value in report["components"].items()},
+                         {"schedule": 10, "metrics": 880, "odds": 30})
+
+    def test_noop_rejects_retained_odds_count_without_writing_a_run(self) -> None:
+        cursor = Mock()
+        with patch.object(publisher, "require_matching_receipt", return_value=(31, "a" * 64)):
+            with self.assertRaisesRegex(RuntimeError, "retained odds rows differ"):
+                record_verified_noop(
+                    cursor, "00000000-0000-4000-8000-000000000001",
+                    datetime(2026, 10, 7, tzinfo=UTC).date(),
+                    datetime(2026, 11, 21, tzinfo=UTC).date(),
+                    1232, 19000, {}, {}, {"schedule": 10, "metrics": 880, "odds": 30},
+                    datetime(2026, 10, 7, 14, 1, tzinfo=UTC), {"components": {}},
+                )
+        cursor.execute.assert_not_called()
 
     def test_release_lease_is_bounded_by_source_freshness(self) -> None:
         freshness = {
