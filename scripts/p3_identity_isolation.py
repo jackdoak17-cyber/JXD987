@@ -80,6 +80,7 @@ def certify(report: dict, scope: dict, now: datetime) -> list[dict]:
         if (fixture_id in pending_ids or fixture_id not in source_ids
                 or not isinstance(source, dict) or not isinstance(provider, dict)
                 or source.get("fixture_id") != fixture_id or provider.get("fixture_id") != fixture_id
+                or provider.get("provider_observed_at") != evidence.get("provider_refreshed_at")
                 or source.get("starting_at") != kickoffs[str(fixture_id)]
                 or not expected_unresolved_placeholder(source, now)
                 or not resolved_provider_identity(provider, now)):

@@ -21,6 +21,7 @@ from jxd import SportMonksClient, SyncService
 from jxd.db import get_session, _db_path
 from scripts.validate_moneyline_coverage import HIDDEN_FIXTURE_STATUSES, get_db_url
 from scripts.fixture_placeholder_policy import MAX_EVIDENCE_AGE, expected_unresolved_placeholder, resolved_provider_identity
+from scripts.export_to_supabase import extract_half_time_scores
 
 MAX_RECONCILE_IDS = 25
 KICKOFF_TOLERANCE = timedelta(seconds=1)
@@ -109,14 +110,15 @@ def canonical_placeholder_rows(conn, ids: list[int]) -> dict[int, dict]:
         return {}
     with conn.cursor() as cur:
         cur.execute("""select id, starting_at, status, status_code, home_team_id, away_team_id,
-                              home_score, away_score, provider_placeholder,
+                              home_score, away_score, home_ht_score, away_ht_score, provider_placeholder,
                               provider_participant_placeholder, provider_observed_at
                        from public.fixtures where id = any(%s)""", (ids,))
         return {int(row[0]): dict(zip(
             ("fixture_id", "starting_at", "status", "status_code", "home_team_id",
-             "away_team_id", "home_score", "away_score", "provider_placeholder",
-             "provider_participant_placeholder", "provider_observed_at"), row
-        )) for row in cur.fetchall()}
+             "away_team_id", "home_score", "away_score", "home_ht_score", "away_ht_score",
+             "provider_placeholder", "provider_participant_placeholder", "provider_observed_at"), row
+        )) | {"has_provider_scores": any(value is not None for value in row[6:10])}
+                for row in cur.fetchall()}
 
 
 def local_identity_rows(db_path: str, ids: list[int]) -> dict[int, dict]:
@@ -140,12 +142,17 @@ def local_identity_rows(db_path: str, ids: list[int]) -> dict[int, dict]:
         real_participants = (len(participants) == 2
                              and participant_ids == {row[4], row[5]}
                              and all(p.get("placeholder") is False for p in participants))
+        home_ht_score, away_ht_score = extract_half_time_scores(extra)
         result[int(row[0])] = dict(zip(
             ("fixture_id", "starting_at", "status", "status_code", "home_team_id",
              "away_team_id", "home_score", "away_score"), row[:8]
         )) | {
             "provider_placeholder": extra.get("placeholder"),
             "provider_participant_placeholder": False if real_participants else None,
+            "provider_observed_at": extra.get("_provider_observed_at"),
+            "home_ht_score": home_ht_score,
+            "away_ht_score": away_ht_score,
+            "has_provider_scores": bool(extra.get("scores")),
         }
     return result
 
@@ -190,9 +197,10 @@ def evidence_refresh_ids(source: dict[int, tuple[bool, datetime | None]],
 
 def pending_placeholder_resolutions(source_rows: dict[int, dict], resolved_rows: dict[int, dict],
                                     refresh_ids: list[int], requested_ids: list[int],
-                                    reconciled: int, now: datetime) -> list[dict]:
+                                    reconciled: int, fetch_started_at: datetime | None,
+                                    fetch_completed_at: datetime | None, now: datetime) -> list[dict]:
     """Source placeholders resolved by this exact targeted provider fetch only."""
-    if reconciled != len(requested_ids):
+    if reconciled != len(requested_ids) or fetch_started_at is None or fetch_completed_at is None:
         return []
     pending = []
     for fixture_id in sorted(set(refresh_ids) & set(requested_ids)):
@@ -202,12 +210,15 @@ def pending_placeholder_resolutions(source_rows: dict[int, dict], resolved_rows:
                 or not expected_unresolved_placeholder(source_row, now)
                 or not resolved_provider_identity(local_row, now)):
             continue
+        observed = _observed(local_row.get("provider_observed_at"))
+        if observed is None or not fetch_started_at <= observed <= fetch_completed_at:
+            continue
         pending.append({
             "fixture_id": fixture_id,
             "source": {key: value.isoformat() if isinstance(value, datetime) else value
                        for key, value in source_row.items()},
             "provider": local_row,
-            "provider_refreshed_at": datetime.now(timezone.utc).isoformat(),
+            "provider_refreshed_at": observed.isoformat(),
         })
     return pending
 
@@ -224,7 +235,7 @@ def main() -> int:
 
     now = datetime.now(timezone.utc)
     with psycopg2.connect(get_db_url(), connect_timeout=15) as conn:
-        conn.set_session(readonly=True)
+        conn.set_session(readonly=True, isolation_level="REPEATABLE READ")
         source_ids, p3_ids, source_kickoffs = canonical_ids(conn, league_ids, args.days_forward, now)
         source_evidence = canonical_placeholder_evidence(conn, p3_ids)
         source_placeholder_rows = canonical_placeholder_rows(conn, p3_ids)
@@ -241,6 +252,8 @@ def main() -> int:
     )
     requested = sorted(set(missing) | set(refresh) | set(drift))
     reconciled = 0
+    fetch_started_at = None
+    fetch_completed_at = None
     over_budget = len(requested) > MAX_RECONCILE_IDS
     if requested and not over_budget:
         engine = create_engine(f"sqlite:///{Path(_db_path()).resolve()}", future=True)
@@ -248,9 +261,12 @@ def main() -> int:
         try:
             service = SyncService(SportMonksClient(), session)
             service.ensure_schema()
+            fetch_started_at = datetime.now(timezone.utc)
             reconciled = service.reconcile_fixtures(
-                requested, includes=["participants", "scores", "state"]
+                requested, includes=["participants", "scores", "state"],
+                require_exact_id=True, mark_provider_observed=True,
             )
+            fetch_completed_at = datetime.now(timezone.utc)
         finally:
             session.close()
             engine.dispose()
@@ -265,7 +281,8 @@ def main() -> int:
     after = local_placeholder_evidence(_db_path(), p3_ids)
     resolved_rows = local_identity_rows(_db_path(), refresh) if reconciled == len(requested) else {}
     pending_resolutions = pending_placeholder_resolutions(
-        source_placeholder_rows, resolved_rows, refresh, requested, reconciled, now
+        source_placeholder_rows, resolved_rows, refresh, requested, reconciled,
+        fetch_started_at, fetch_completed_at, now
     )
     unresolved_evidence = sorted(fixture_id for fixture_id in refresh if (
         fixture_id not in after or

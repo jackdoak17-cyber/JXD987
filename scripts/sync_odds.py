@@ -35,6 +35,7 @@ from jxd.odds_api_client import OddsApiClient, OddsApiError
 from scripts.odds_provider_run_metrics import summarize_fetch, write_run_metric
 from scripts.p3_report_handoff import write_report_atomic
 from scripts.fixture_placeholder_policy import POLICY_VERSION, MAX_PENDING_REFRESH_AGE, expected_unresolved_placeholder, resolved_provider_identity
+from scripts.export_to_supabase import extract_half_time_scores
 from scripts.p3_identity_isolation import POLICY_VERSION as P3_ISOLATION_POLICY_VERSION, certify as certify_p3_isolation, scope_sha256
 from scripts.odds_quote_verification import (
     is_verifiable_quote_row,
@@ -1237,6 +1238,7 @@ def load_fixtures(
     days_back: int,
     days_forward: int,
     calendar_history: bool = False,
+    force_fixture_ids: Optional[List[int]] = None,
 ) -> List[Dict[str, object]]:
     if not league_ids:
         return []
@@ -1263,16 +1265,17 @@ def load_fixtures(
         left join teams th on th.id = f.home_team_id
         left join teams ta on ta.id = f.away_team_id
         where f.league_id in :league_ids
-          and f.starting_at >= :start_dt
-          and f.starting_at < :end_dt
+          and ((f.starting_at >= :start_dt and f.starting_at < :end_dt)
+               or f.id in :force_fixture_ids)
         """
-    ).bindparams(bindparam("league_ids", expanding=True))
+    ).bindparams(bindparam("league_ids", expanding=True), bindparam("force_fixture_ids", expanding=True))
     rows = session.execute(
         stmt,
         {
             "league_ids": league_ids,
             "start_dt": start_dt_sql,
             "end_dt": end_dt_sql,
+            "force_fixture_ids": force_fixture_ids or [],
         },
     ).fetchall()
     complete_moneyline_fixture_ids = load_fixture_moneyline_completeness(
@@ -1300,6 +1303,7 @@ def load_fixtures(
         participants = extra.get("participants")
         participant_flags = [item.get("placeholder") for item in participants
                              if isinstance(item, dict)] if isinstance(participants, list) else []
+        home_ht_score, away_ht_score = extract_half_time_scores(extra)
         fixtures.append(
             {
                 "fixture_id": int(row.id),
@@ -1313,6 +1317,8 @@ def load_fixtures(
                 "away_team_name": row.away_name,
                 "home_score": row.home_score,
                 "away_score": row.away_score,
+                "home_ht_score": home_ht_score,
+                "away_ht_score": away_ht_score,
                 "provider_placeholder": extra.get("placeholder") if isinstance(extra.get("placeholder"), bool) else None,
                 "provider_participant_placeholder": any(flag is True for flag in participant_flags) if participant_flags else None,
                 "provider_observed_at": extra.get("_provider_observed_at"),
@@ -1375,10 +1381,12 @@ def fixture_priority_in_scope(
 def filter_fixtures_by_priority(
     fixtures: List[Dict[str, object]],
     priority: Optional[str],
+    force_fixture_ids: Optional[List[int]] = None,
 ) -> List[Dict[str, object]]:
     if priority is None:
         return fixtures
     now_utc = utc_now_naive()
+    forced = set(force_fixture_ids or []) if priority == "p3" else set()
     filtered: List[Dict[str, object]] = []
     for fixture in fixtures:
         if priority == "settled-history":
@@ -1387,7 +1395,7 @@ def filter_fixtures_by_priority(
             # from the historical provider lookup.
             filtered.append(fixture)
             continue
-        if fixture_priority_in_scope(fixture.get("starting_at"), now_utc, priority):
+        if fixture_priority_in_scope(fixture.get("starting_at"), now_utc, priority) or int(fixture["fixture_id"]) in forced:
             fixture["_priority_write_owned"] = (
                 fixture_priority_bucket(fixture.get("starting_at"), now_utc) == priority
             )
@@ -1398,9 +1406,12 @@ def filter_fixtures_by_priority(
 def p3_eligibility_snapshot(fixtures: List[Dict[str, object]], now: datetime,
                             source_scope: Optional[Dict[str, object]] = None) -> tuple[List[Dict[str, object]], Dict[str, object]]:
     """Account for every P3 fixture before the league coverage guard runs."""
+    def utc_naive(value: object) -> Optional[datetime]:
+        parsed = parse_timestamp(value)
+        return parsed.astimezone(timezone.utc).replace(tzinfo=None) if parsed and parsed.tzinfo else parsed
     fields = ("fixture_id", "league_id", "starting_at", "status", "status_code",
               "home_team_id", "away_team_id", "home_team_name", "away_team_name",
-              "home_score", "away_score", "provider_placeholder",
+              "home_score", "away_score", "home_ht_score", "away_ht_score", "provider_placeholder",
               "provider_participant_placeholder", "provider_observed_at", "has_provider_scores")
     rows = [{key: value.isoformat() if isinstance(value, datetime) else value
              for key in fields for value in [fixture.get(key)]}
@@ -1421,6 +1432,7 @@ def p3_eligibility_snapshot(fixtures: List[Dict[str, object]], now: datetime,
                 raise ValueError("P3 pending placeholder observations are missing")
             if (fixture_id not in source_scope.get("p3_fixture_ids", [])
                     or source.get("fixture_id") != fixture_id or provider.get("fixture_id") != fixture_id
+                    or provider.get("provider_observed_at") != evidence.get("provider_refreshed_at")
                     or source_scope.get("canonical_p3_starting_at", {}).get(str(fixture_id)) != source.get("starting_at")
                     or not expected_unresolved_placeholder(source, now)
                     or not resolved_provider_identity(provider, now)):
@@ -1444,10 +1456,14 @@ def p3_eligibility_snapshot(fixtures: List[Dict[str, object]], now: datetime,
             provider = pending[fixture_id]["provider"]
             if any(str(provider.get(key)) != str(fixture.get(key)) for key in
                    ("home_team_id", "away_team_id", "status", "status_code")) or (
+                    any(provider.get(key) != fixture.get(key) for key in
+                        ("home_score", "away_score", "home_ht_score", "away_ht_score", "has_provider_scores"))
+                    or
                     fixture.get("provider_placeholder") is not False
                     or fixture.get("provider_participant_placeholder") is not False
+                    or fixture.get("has_provider_scores") is not False
             ) or (
-                    parse_timestamp(provider.get("starting_at")) != parse_timestamp(fixture.get("starting_at"))
+                    utc_naive(provider.get("starting_at")) != utc_naive(fixture.get("starting_at"))
             ):
                 raise ValueError("P3 local identity changed after targeted refresh")
             excluded.append({"fixture_id": fixture_id, "league_id": int(fixture["league_id"]),
@@ -3991,22 +4007,27 @@ def main() -> None:
                 svc.sync_upcoming_window(league_ids, days_forward=args.days_forward,
                                          days_back=args.days_back if args.refresh_only else 0, **kwargs)
 
+    source_scope = (json.loads(args.p3_source_scope_report.read_text(encoding="utf-8"))
+                    if args.priority == "p3" and args.p3_source_scope_report else None)
+    forced_p3_ids = ([row.get("fixture_id") for row in source_scope.get("canonical_pending_placeholder_resolutions", [])
+                      if isinstance(row, dict) and type(row.get("fixture_id")) is int]
+                     if isinstance(source_scope, dict) else [])
     fixtures = load_fixtures(
         session,
         league_ids,
         args.days_back,
         args.days_forward,
         calendar_history,
+        force_fixture_ids=forced_p3_ids,
     )
     if args.priority:
         before = len(fixtures)
-        fixtures = filter_fixtures_by_priority(fixtures, args.priority)
+        fixtures = filter_fixtures_by_priority(fixtures, args.priority, forced_p3_ids)
         log.info("Priority filter=%s fixtures_in_scope=%s/%s", args.priority, len(fixtures), before)
     p3_eligibility = None
     if args.priority == "p3":
         if args.stage_out and not args.p3_source_scope_report:
             raise SystemExit("P3 staging requires --p3-source-scope-report")
-        source_scope = json.loads(args.p3_source_scope_report.read_text(encoding="utf-8")) if args.p3_source_scope_report else None
         fixtures, p3_eligibility = p3_eligibility_snapshot(fixtures, datetime.now(timezone.utc), source_scope)
         if args.p3_source_scope_report:
             attach_p3_source_kickoffs(fixtures, args.p3_source_scope_report, datetime.now(timezone.utc))

@@ -59,5 +59,7 @@ def resolved_provider_identity(row: Mapping[str, object], now: datetime) -> bool
         and row.get("provider_participant_placeholder") is False
         and str(row.get("status") or "").upper() == "NS"
         and str(row.get("status_code") or "").upper() == "NS"
-        and row.get("home_score") is None and row.get("away_score") is None
+        and all(row.get(field) is None for field in
+                ("home_score", "away_score", "home_ht_score", "away_ht_score"))
+        and row.get("has_provider_scores") is False
     )

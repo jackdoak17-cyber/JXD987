@@ -88,12 +88,14 @@ def main() -> int:
     engine = get_engine()
     session = get_session(engine)
     try:
+        forced = [row.get("fixture_id") for row in scope.get("canonical_pending_placeholder_resolutions", [])
+                  if isinstance(row, dict) and type(row.get("fixture_id")) is int]
         fixtures = load_fixtures(session, [int(value) for value in args.leagues.split(",") if value],
-                                 args.days_back, args.days_forward)
+                                 args.days_back, args.days_forward, force_fixture_ids=forced)
     finally:
         session.close()
         engine.dispose()
-    fixtures = filter_fixtures_by_priority(fixtures, "p3")
+    fixtures = filter_fixtures_by_priority(fixtures, "p3", forced)
     return 0 if reusable(report.get("fixture_eligibility") or {}, fixtures,
                          datetime.now(timezone.utc), args.remaining_runtime_seconds, scope) else 1
 

@@ -23,6 +23,7 @@ def fixture(**changes):
         "status": "NS", "status_code": "NS", "home_team_id": 260131,
         "away_team_id": 260131, "home_team_name": "TBC", "away_team_name": "TBC",
         "home_score": None, "away_score": None,
+        "home_ht_score": None, "away_ht_score": None, "has_provider_scores": False,
         "provider_placeholder": True, "provider_participant_placeholder": True,
         "provider_observed_at": (NOW - timedelta(hours=3)).isoformat(),
     }
@@ -104,14 +105,15 @@ def test_canonical_placeholder_resolved_only_in_targeted_provider_refresh_is_def
     resolved = fixture(starting_at=provider_start, home_team_id=292, away_team_id=641,
                        home_team_name="Vancouver Whitecaps", away_team_name="New England",
                        provider_placeholder=False, provider_participant_placeholder=False,
-                       provider_observed_at=None)
+                       provider_observed_at=(now - timedelta(minutes=1)).isoformat())
     other = fixture(fixture_id=88, league_id=8, starting_at=provider_start,
                     home_team_id=1, away_team_id=2, provider_placeholder=False,
                     provider_participant_placeholder=False)
     provider = {key: resolved[key] for key in (
         "fixture_id", "starting_at", "status", "status_code", "home_team_id",
         "away_team_id", "home_score", "away_score", "provider_placeholder",
-        "provider_participant_placeholder")}
+        "provider_participant_placeholder", "provider_observed_at", "home_ht_score",
+        "away_ht_score", "has_provider_scores")}
     provider["starting_at"] = provider_start.isoformat()
     source_row = {key: source[key] for key in provider}
     source_row["starting_at"] = canonical_start.isoformat()
@@ -122,19 +124,22 @@ def test_canonical_placeholder_resolved_only_in_targeted_provider_refresh_is_def
         "canonical_p3_starting_at": {"19914176": canonical_start.isoformat(), "88": provider_start.isoformat()},
         "canonical_pending_placeholder_resolutions": [{
             "fixture_id": 19914176, "source": source_row, "provider": provider,
-            "provider_refreshed_at": (now - timedelta(minutes=1)).isoformat(),
+            "provider_refreshed_at": resolved["provider_observed_at"],
         }],
         "missing_fixture_ids": [], "unresolved_kickoff_drift_ids": [],
         "unresolved_fixture_ids": [], "unresolved_placeholder_evidence_ids": [],
     }
     assert [row["fixture_id"] for row in pending_placeholder_resolutions(
-        {19914176: source_row}, {19914176: provider}, [19914176], [19914176], 1, now
+        {19914176: source_row}, {19914176: provider}, [19914176], [19914176], 1,
+        now - timedelta(minutes=2), now, now
     )] == [19914176]
     assert pending_placeholder_resolutions(
-        {19914176: source_row}, {19914176: provider}, [19914176], [19914176], 0, now
+        {19914176: source_row}, {19914176: provider}, [19914176], [19914176], 0,
+        now - timedelta(minutes=2), now, now
     ) == []
     assert pending_placeholder_resolutions(
-        {19914176: source_row}, {19914176: provider}, [], [19914176], 1, now
+        {19914176: source_row}, {19914176: provider}, [], [19914176], 1,
+        now - timedelta(minutes=2), now, now
     ) == []
     eligible, eligibility = p3_eligibility_snapshot([resolved, other], now, scope)
     assert [row["fixture_id"] for row in eligible] == [88]
@@ -175,3 +180,41 @@ def test_canonical_placeholder_resolved_only_in_targeted_provider_refresh_is_def
         dict(matched(19914176), event={"date": canonical_start.isoformat()}), matched(88)])
     with pytest.raises(ValueError, match="wrong date"):
         certify(shifted, corrected, now + timedelta(minutes=2))
+
+
+def test_exact_pending_fixture_survives_local_future_window_move(monkeypatch):
+    now = datetime(2026, 12, 13, 9, 24, tzinfo=timezone.utc)
+    source_start = now + timedelta(days=6)
+    provider_start = now + timedelta(days=20)
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(text("create table teams (id integer primary key, name text, short_code text)"))
+        conn.execute(text("create table fixtures (id integer primary key, league_id integer, starting_at text, status text, status_code text, home_team_id integer, away_team_id integer, home_score integer, away_score integer, extra text)"))
+        conn.execute(text("insert into teams values (292,'Vancouver Whitecaps','VAN'),(641,'New England','NER')"))
+        conn.execute(text("insert into fixtures values (19914176,779,:start,'NS','NS',292,641,null,null,:extra)"), {
+            "start": provider_start.isoformat(),
+            "extra": json.dumps({"placeholder": False, "scores": [], "participants": [
+                {"id": 292, "placeholder": False}, {"id": 641, "placeholder": False}],
+                "_provider_observed_at": (now - timedelta(minutes=1)).isoformat()}),
+        })
+    monkeypatch.setattr(sync_odds, "fixture_window_bounds", lambda *_args: (now, now + timedelta(days=14)))
+    monkeypatch.setattr(sync_odds, "utc_now_naive", lambda: now.replace(tzinfo=None))
+    monkeypatch.setattr(sync_odds, "load_fixture_moneyline_completeness", lambda *_args: set())
+    with Session(engine) as session:
+        assert sync_odds.load_fixtures(session, [779], 0, 14) == []
+        forced = sync_odds.load_fixtures(session, [779], 0, 14, force_fixture_ids=[19914176])
+    assert [row["fixture_id"] for row in sync_odds.filter_fixtures_by_priority(forced, "p3", [19914176])] == [19914176]
+    source = fixture(starting_at=source_start, provider_observed_at=(now - timedelta(hours=3)).isoformat())
+    source["starting_at"] = source_start.isoformat()
+    provider = fixture(starting_at=provider_start, home_team_id=292, away_team_id=641,
+                       provider_placeholder=False, provider_participant_placeholder=False,
+                       provider_observed_at=(now - timedelta(minutes=1)).isoformat())
+    provider["starting_at"] = provider_start.isoformat()
+    scope = {"source": "public.fixtures", "observed_at": now.isoformat(),
+             "p3_fixture_ids": [19914176], "canonical_p3_starting_at": {"19914176": source_start.isoformat()},
+             "canonical_pending_placeholder_resolutions": [{"fixture_id": 19914176, "source": source,
+                                                               "provider": provider,
+                                                               "provider_refreshed_at": provider["provider_observed_at"]}]}
+    eligible, report = p3_eligibility_snapshot(forced, now, scope)
+    assert eligible == []
+    assert report["excluded"][0]["reason"] == "canonical_placeholder_pending"

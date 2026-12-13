@@ -1074,10 +1074,12 @@ class SyncService:
                         for p in (raw.get("participants") or []) if isinstance(p, dict)
                     ],
                 }),
-                "_provider_observed_at": datetime.now(timezone.utc).isoformat()
-                if raw.get("placeholder") is True
-                or any(p.get("placeholder") is True for p in (raw.get("participants") or []) if isinstance(p, dict))
-                else None,
+                "_provider_observed_at": raw.get("_provider_observed_at") or (
+                    datetime.now(timezone.utc).isoformat()
+                    if raw.get("placeholder") is True
+                    or any(p.get("placeholder") is True for p in (raw.get("participants") or []) if isinstance(p, dict))
+                    else None
+                ),
             },
         }
         if has_lineup_confirmed:
@@ -1726,6 +1728,9 @@ class SyncService:
         self,
         fixture_ids: Sequence[int],
         includes: Optional[Sequence[str]] = None,
+        *,
+        require_exact_id: bool = False,
+        mark_provider_observed: bool = False,
     ) -> int:
         if includes is None:
             includes = [
@@ -1755,6 +1760,13 @@ class SyncService:
             if not data:
                 log.warning("Reconcile missing data for fixture %s", fixture_id)
                 continue
+            if require_exact_id and (not isinstance(data, dict) or type(data.get("id")) is not int
+                                     or data["id"] != fixture_id):
+                log.warning("Reconcile returned wrong fixture identity for %s", fixture_id)
+                continue
+            if mark_provider_observed:
+                data = dict(data)
+                data["_provider_observed_at"] = datetime.now(timezone.utc).isoformat()
             self._store_fixture_raw(
                 data,
                 log_changes=True,
