@@ -190,12 +190,36 @@ PY
   exit 0
 fi
 
+# Begin bounded ordinary admission recheck. The worker lock is already held;
+# the shared database-heavy slot is acquired only after a fresh green result.
 if ! "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" before \
   >"$work/database-before.json"; then
   # Preserve a concise, secret-free code before the temporary verdict is removed.
   log_admission_failure "$work/database-before.json" before
-  exit 75
+  if python3 - "$work/database-before.json" <<'PY'
+import json,sys
+try:
+    result=json.load(open(sys.argv[1],encoding='utf-8'))
+except (OSError,ValueError,TypeError):
+    result={}
+allowed={
+    'database admission found nonzero idle_in_transaction',
+    'database admission found nonzero lock_waiters',
+}
+raise SystemExit(0 if result.get('ok') is False and result.get('reason') in allowed else 1)
+PY
+  then
+    sleep 4
+    if ! "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" before \
+      >"$work/database-before-recheck.json"; then
+      log_admission_failure "$work/database-before-recheck.json" recheck
+      exit 75
+    fi
+  else
+    exit 75
+  fi
 fi
+# End bounded ordinary admission recheck.
 
 run_one() {
   python3 - "$LANE_QUARANTINE" "$receipt_id" <<'PY'

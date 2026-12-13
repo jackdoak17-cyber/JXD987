@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 
@@ -403,6 +404,63 @@ def test_admission_logger_redacts_synthetic_failed_json(tmp_path):
     assert '--cohort-limit 1' in wrapper
     assert '"${scope_args[@]}"' in wrapper
     assert MAX_RUN_DURATION_SECONDS == 185
+
+
+@pytest.mark.parametrize("reasons,expected_status,expected_phases,expected_checks", [
+    ([None], 0, [], 1),
+    (["database admission found nonzero idle_in_transaction", None], 0, ["before"], 2),
+    (["database admission found nonzero lock_waiters",
+      "database admission found nonzero lock_waiters"], 75, ["before", "recheck"], 2),
+    (["database admission found nonzero idle_in_transaction",
+      "latest source cycle is not a successful matching release"], 75,
+     ["before", "recheck"], 2),
+    (["disk resource evidence is not fresh enough to start the lane"], 75,
+     ["before"], 1),
+])
+def test_ordinary_admission_rechecks_only_transient_blockers(
+    tmp_path, reasons, expected_status, expected_phases, expected_checks,
+):
+    wrapper = (Path(__file__).resolve().parents[1] /
+               "scripts/vps/run_leaderboard_dedicated_lane.sh").read_text()
+    block = wrapper.split("# Begin bounded ordinary admission recheck.", 1)[1].split(
+        "# End bounded ordinary admission recheck.", 1)[0]
+    block = block[block.index('if ! "$ROOT/.venv/bin/python3"'):]
+    root = tmp_path / "runtime"
+    mock = root / ".venv/bin/python3"
+    mock.parent.mkdir(parents=True)
+    mock.write_text("#!" + sys.executable + "\n" + """
+import json,os,sys
+from pathlib import Path
+counter=Path(os.environ['MOCK_INDEX_FILE'])
+index=int(counter.read_text()) if counter.exists() else 0
+sequence=json.loads(os.environ['MOCK_SEQUENCE'])
+counter.write_text(str(index+1))
+reason=sequence[index]
+print(json.dumps({'ok':reason is None,'reason':reason}))
+sys.exit(0 if reason is None else 1)
+""")
+    mock.chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+    phases = tmp_path / "phases"
+    sleeps = tmp_path / "sleeps"
+    shell = ("set -euo pipefail\n"
+             + "ROOT=" + shlex.quote(str(root)) + "\n"
+             + "work=" + shlex.quote(str(work)) + "\n"
+             + 'log_admission_failure() { printf "%s\\n" "$2" >> "$PHASES"; }\n'
+             + 'sleep() { printf "%s\\n" "$1" >> "$SLEEPS"; }\n'
+             + block + '\nprintf "ADMITTED\\n"\n')
+    env = {**os.environ, "MOCK_INDEX_FILE": str(tmp_path / "index"),
+           "MOCK_SEQUENCE": json.dumps(reasons), "PHASES": str(phases),
+           "SLEEPS": str(sleeps)}
+    result = subprocess.run(["bash", "-c", shell], env=env,
+                            capture_output=True, text=True)
+    assert result.returncode == expected_status, result.stderr
+    assert int((tmp_path / "index").read_text()) == expected_checks
+    assert (phases.read_text().splitlines() if phases.exists() else []) == expected_phases
+    assert (sleeps.read_text().splitlines() if sleeps.exists() else []) == (
+        ["4"] if expected_checks == 2 else [])
+    assert ("ADMITTED" in result.stdout) is (expected_status == 0)
     assert "--recover-completed" in wrapper
     assert "recover-auto" in wrapper
     assert "--empty --quarantine" in wrapper
