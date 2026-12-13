@@ -463,14 +463,10 @@ def reconcile_final_la_liga_positions(
     if len(fixtures) != 380:
         raise ValueError(f"final La Liga season {target.season_id} has {len(fixtures)} scored fixtures, expected 380")
     team_ids = {int(row["team_id"]) for row in standings}
-    appearances = {team_id: 0 for team_id in team_ids}
-    for home_id, away_id, _home_goals, _away_goals in fixtures:
-        if home_id not in team_ids or away_id not in team_ids or home_id == away_id:
-            raise ValueError("final La Liga fixture has an invalid team identity")
-        appearances[home_id] += 1
-        appearances[away_id] += 1
-    if any(count != 38 for count in appearances.values()):
-        raise ValueError("final La Liga fixtures do not cover 38 games for every team")
+    expected_pairs = {(home, away) for home in team_ids for away in team_ids if home != away}
+    fixture_pairs = {(home, away) for home, away, _home_goals, _away_goals in fixtures}
+    if fixture_pairs != expected_pairs or len(fixture_pairs) != len(fixtures):
+        raise ValueError("final La Liga fixtures must contain one match per home and away pairing")
 
     groups: dict[int, list[dict[str, Any]]] = {}
     for row in standings:

@@ -67,6 +67,10 @@ def test_final_la_liga_head_to_head_corrects_all_eight_2024_25_positions() -> No
     }
     with pytest.raises(ValueError, match="expected 380"):
         reconcile_final_la_liga_positions(target, standings, fixtures[:-1])
+    # Removing the reverse leg and duplicating the first leg retains both
+    # clubs' game counts, but does not prove the completed schedule.
+    with pytest.raises(ValueError, match="one match per home and away pairing"):
+        reconcile_final_la_liga_positions(target, standings, fixtures[:1] + fixtures[:1] + fixtures[2:])
 
 
 def test_unfinished_la_liga_keeps_provider_positions() -> None:
