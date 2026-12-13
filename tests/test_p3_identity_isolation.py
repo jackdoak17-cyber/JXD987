@@ -18,6 +18,11 @@ def evidence():
         },
         "missing_fixture_ids": [], "unresolved_kickoff_drift_ids": [],
         "unresolved_fixture_ids": [], "unresolved_placeholder_evidence_ids": [],
+        "source_recovery_contract_version": 1, "source_fixture_count": 3,
+        "final_source_fixture_count": 3, "initial_missing_fixture_ids": [],
+        "canonical_initial_missing_starting_at": {},
+        "recovered_missing_fixtures": [], "reconcile_request_count": 0,
+        "provider_reconciled_count": 0, "reconcile_request_limit": 25,
     }
     matched = lambda fixture_id: {
         "fixture_id": fixture_id, "league_id": 591, "matching_status": "matched",

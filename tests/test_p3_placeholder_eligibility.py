@@ -128,6 +128,11 @@ def test_canonical_placeholder_resolved_only_in_targeted_provider_refresh_is_def
         }],
         "missing_fixture_ids": [], "unresolved_kickoff_drift_ids": [],
         "unresolved_fixture_ids": [], "unresolved_placeholder_evidence_ids": [],
+        "source_recovery_contract_version": 1, "source_fixture_count": 2,
+        "final_source_fixture_count": 2, "initial_missing_fixture_ids": [],
+        "canonical_initial_missing_starting_at": {},
+        "recovered_missing_fixtures": [], "reconcile_request_count": 0,
+        "provider_reconciled_count": 0, "reconcile_request_limit": 25,
     }
     assert [row["fixture_id"] for row in pending_placeholder_resolutions(
         {19914176: source_row}, {19914176: provider}, [19914176], [19914176], 1,

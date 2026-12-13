@@ -22,6 +22,7 @@ from jxd.db import get_session, _db_path
 from scripts.validate_moneyline_coverage import HIDDEN_FIXTURE_STATUSES, get_db_url
 from scripts.fixture_placeholder_policy import MAX_EVIDENCE_AGE, expected_unresolved_placeholder, resolved_provider_identity
 from scripts.export_to_supabase import extract_half_time_scores
+from scripts.p3_identity_isolation import RECOVERY_CONTRACT_VERSION, verified_missing_recovery
 
 MAX_RECONCILE_IDS = 25
 KICKOFF_TOLERANCE = timedelta(seconds=1)
@@ -109,15 +110,15 @@ def canonical_placeholder_rows(conn, ids: list[int]) -> dict[int, dict]:
     if not ids:
         return {}
     with conn.cursor() as cur:
-        cur.execute("""select id, starting_at, status, status_code, home_team_id, away_team_id,
+        cur.execute("""select id, league_id, starting_at, status, status_code, home_team_id, away_team_id,
                               home_score, away_score, home_ht_score, away_ht_score, provider_placeholder,
                               provider_participant_placeholder, provider_observed_at
                        from public.fixtures where id = any(%s)""", (ids,))
         return {int(row[0]): dict(zip(
-            ("fixture_id", "starting_at", "status", "status_code", "home_team_id",
+            ("fixture_id", "league_id", "starting_at", "status", "status_code", "home_team_id",
              "away_team_id", "home_score", "away_score", "home_ht_score", "away_ht_score",
              "provider_placeholder", "provider_participant_placeholder", "provider_observed_at"), row
-        )) | {"has_provider_scores": any(value is not None for value in row[6:10])}
+        )) | {"has_provider_scores": any(value is not None for value in row[7:11])}
                 for row in cur.fetchall()}
 
 
@@ -126,13 +127,13 @@ def local_identity_rows(db_path: str, ids: list[int]) -> dict[int, dict]:
         return {}
     with sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True) as conn:
         rows = conn.execute(
-            f"select id, starting_at, status, status_code, home_team_id, away_team_id, "
+            f"select id, league_id, starting_at, status, status_code, home_team_id, away_team_id, "
             f"home_score, away_score, extra from fixtures where id in ({','.join('?' for _ in ids)})", ids
         ).fetchall()
     result = {}
     for row in rows:
         try:
-            extra = json.loads(row[8]) if isinstance(row[8], str) else row[8]
+            extra = json.loads(row[9]) if isinstance(row[9], str) else row[9]
         except (TypeError, ValueError):
             extra = None
         extra = extra if isinstance(extra, dict) else {}
@@ -140,16 +141,17 @@ def local_identity_rows(db_path: str, ids: list[int]) -> dict[int, dict]:
         participants = [p for p in participants if isinstance(p, dict)] if isinstance(participants, list) else []
         participant_ids = {p.get("id") for p in participants}
         real_participants = (len(participants) == 2
-                             and participant_ids == {row[4], row[5]}
+                             and participant_ids == {row[5], row[6]}
                              and all(p.get("placeholder") is False for p in participants))
         home_ht_score, away_ht_score = extract_half_time_scores(extra)
         result[int(row[0])] = dict(zip(
-            ("fixture_id", "starting_at", "status", "status_code", "home_team_id",
-             "away_team_id", "home_score", "away_score"), row[:8]
+            ("fixture_id", "league_id", "starting_at", "status", "status_code", "home_team_id",
+             "away_team_id", "home_score", "away_score"), row[:9]
         )) | {
             "provider_placeholder": extra.get("placeholder"),
             "provider_participant_placeholder": False if real_participants else None,
             "provider_observed_at": extra.get("_provider_observed_at"),
+            "raw_provider_fixture_id": extra.get("id"),
             "home_ht_score": home_ht_score,
             "away_ht_score": away_ht_score,
             "has_provider_scores": bool(extra.get("scores")),
@@ -238,7 +240,7 @@ def main() -> int:
         conn.set_session(readonly=True, isolation_level="REPEATABLE READ")
         source_ids, p3_ids, source_kickoffs = canonical_ids(conn, league_ids, args.days_forward, now)
         source_evidence = canonical_placeholder_evidence(conn, p3_ids)
-        source_placeholder_rows = canonical_placeholder_rows(conn, p3_ids)
+        source_placeholder_rows = canonical_placeholder_rows(conn, source_ids)
     missing = sorted(set(source_ids) - local_ids(_db_path(), source_ids))
     refresh = evidence_refresh_ids(source_evidence,
                                    local_placeholder_evidence(_db_path(), p3_ids), now)
@@ -270,7 +272,8 @@ def main() -> int:
         finally:
             session.close()
             engine.dispose()
-    unresolved = sorted(set(source_ids) - local_ids(_db_path(), source_ids))
+    final_local_ids = local_ids(_db_path(), source_ids)
+    unresolved = sorted(set(source_ids) - final_local_ids)
     provider_refresh_incomplete = over_budget or reconciled != len(requested)
     local_after = local_kickoffs(_db_path(), source_ids)
     unresolved_kickoffs = sorted(set(kickoff_drift_ids(source_kickoffs, local_after, now)) | {
@@ -284,17 +287,51 @@ def main() -> int:
         source_placeholder_rows, resolved_rows, refresh, requested, reconciled,
         fetch_started_at, fetch_completed_at, now
     )
+    report_at = datetime.now(timezone.utc)
+    recovered_rows = local_identity_rows(_db_path(), missing) if missing and not provider_refresh_incomplete else {}
+    recovered_missing = []
+    unverified_recovered = []
+    for fixture_id in missing:
+        source_row = source_placeholder_rows.get(fixture_id)
+        local_row = recovered_rows.get(fixture_id)
+        if source_row is None or local_row is None or fetch_started_at is None or fetch_completed_at is None:
+            unverified_recovered.append(fixture_id)
+            continue
+        normalized_provider = dict(local_row)
+        local_start = _observed(normalized_provider.get("starting_at"))
+        normalized_provider["starting_at"] = local_start.isoformat() if local_start else None
+        evidence = {
+            "fixture_id": fixture_id,
+            "source": {key: value.isoformat() if isinstance(value, datetime) else value
+                       for key, value in source_row.items()},
+            "provider": normalized_provider,
+            "fetch_started_at": fetch_started_at.isoformat(),
+            "fetch_completed_at": fetch_completed_at.isoformat(),
+        }
+        if verified_missing_recovery(evidence, report_at):
+            recovered_missing.append(evidence)
+        else:
+            unverified_recovered.append(fixture_id)
     unresolved_evidence = sorted(fixture_id for fixture_id in refresh if (
         fixture_id not in after or
         (after[fixture_id][0] and (after[fixture_id][1] is None
                                   or datetime.now(timezone.utc) - after[fixture_id][1] > MAX_EVIDENCE_AGE))
     ))
     report = {
-        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "observed_at": report_at.isoformat(),
         "source": "public.fixtures",
+        "source_recovery_contract_version": RECOVERY_CONTRACT_VERSION,
         "source_fixture_count": len(source_ids),
+        "final_source_fixture_count": len(set(source_ids) & final_local_ids),
         "p3_fixture_ids": p3_ids,
-        "missing_fixture_ids": missing,
+        "initial_missing_fixture_ids": missing,
+        "canonical_initial_missing_starting_at": {
+            str(fixture_id): source_kickoffs[fixture_id].isoformat() if source_kickoffs[fixture_id] else None
+            for fixture_id in missing
+        },
+        "missing_fixture_ids": unresolved,
+        "recovered_missing_fixtures": recovered_missing,
+        "unverified_recovered_fixture_ids": unverified_recovered,
         "placeholder_evidence_refresh_ids": refresh,
         "kickoff_drift_refresh_ids": drift,
         "unresolved_kickoff_drift_ids": unresolved_kickoffs,
@@ -318,7 +355,7 @@ def main() -> int:
         "provider_refresh_incomplete": provider_refresh_incomplete,
         "unresolved_fixture_ids": unresolved,
         "unresolved_placeholder_evidence_ids": unresolved_evidence,
-        "ok": not unresolved and not unresolved_evidence and not unresolved_kickoffs
+        "ok": not unresolved and not unverified_recovered and not unresolved_evidence and not unresolved_kickoffs
               and not provider_refresh_incomplete,
     }
     args.report_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
