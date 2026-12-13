@@ -55,6 +55,11 @@ def test_queue_uses_one_batch_and_preserves_partial_outcomes(
     assert result.exported_ids == (1,)
     assert result.failed_ids == (2,)
     assert result.outcomes[1].stage == "atomic_fixture_detail_publish"
+    assert len(result.command_evidence) == 1
+    assert result.command_evidence[0]["fixture_ids"] == [1, 2]
+    assert result.command_evidence[0]["mode"] == "batch"
+    assert result.command_evidence[0]["returncode"] == 1
+    assert result.command_evidence[0]["seconds"] >= 0
 
 
 def test_batch_missing_or_untrusted_report_fails_closed(
@@ -117,6 +122,8 @@ def test_retry_mode_uses_individual_exports(
     assert len(commands) == 2
     assert [command[command.index("--fixture-ids") + 1] for command in commands] == ["1", "2"]
     assert all("--provider-snapshot-ids-json" not in command for command in commands)
+    assert [item["fixture_ids"] for item in result.command_evidence] == [[1], [2]]
+    assert {item["mode"] for item in result.command_evidence} == {"individual"}
 
 
 def test_mixed_first_attempts_batch_while_retry_stays_individual(
@@ -151,6 +158,9 @@ def test_mixed_first_attempts_batch_while_retry_stays_individual(
     assert result.exported_ids == (1, 3)
     assert result.failed_ids == (2,)
     assert result.outcomes[2].stage == "atomic_fixture_detail_publish"
+    assert [(item["fixture_ids"], item["mode"]) for item in result.command_evidence] == [
+        ([1, 2], "batch"), ([3], "individual"),
+    ]
 
 
 def test_mixed_with_only_one_first_attempt_keeps_individual_exports(

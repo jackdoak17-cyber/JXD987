@@ -131,6 +131,7 @@ class ExportCommandResult:
 class ExportBatchResult:
     outcomes: tuple[ExportCommandResult, ...]
     batched_fixture_ids: tuple[int, ...] = ()
+    command_evidence: tuple[dict[str, Any], ...] = ()
 
     @property
     def returncode(self) -> int:
@@ -427,6 +428,7 @@ def export_batch(
             return ExportBatchResult(
                 tuple(by_id[int(value)] for value in fixture_ids),
                 first_result.batched_fixture_ids,
+                first_result.command_evidence + retry_result.command_evidence,
             )
         if len(first_attempt_ids) != len(fixture_ids):
             allow_batch = False
@@ -450,7 +452,13 @@ def export_batch(
                 "--provider-snapshot-ids-json", str(snapshot_path),
                 "--report-json", report_path,
             ]
+            command_started = time.perf_counter()
             completed = subprocess.run(command, text=True, capture_output=True, check=False)
+            command_evidence = ({
+                "fixture_ids": list(fixture_ids), "mode": "batch",
+                "seconds": round(time.perf_counter() - command_started, 3),
+                "returncode": completed.returncode,
+            },)
             try:
                 report = json.loads(Path(report_path).read_text(encoding="utf-8"))
                 if not isinstance(report, dict):
@@ -485,7 +493,7 @@ def export_batch(
                             returncode=completed.returncode or 1,
                         )
                         for fixture_id in fixture_ids
-                    ), tuple(fixture_ids))
+                    ), tuple(fixture_ids), command_evidence)
             except (OSError, ValueError, TypeError, KeyError):
                 pass
             # The exporter may have committed a subset before an unreported
@@ -499,9 +507,10 @@ def export_batch(
                     returncode=completed.returncode or 1,
                 )
                 for fixture_id in fixture_ids
-            ), tuple(fixture_ids))
+            ), tuple(fixture_ids), command_evidence)
 
     outcomes: list[ExportCommandResult] = []
+    command_evidence: list[dict[str, Any]] = []
     for fixture_id in fixture_ids:
         command = [
             sys.executable,
@@ -524,7 +533,13 @@ def export_batch(
         snapshot_id = snapshot_ids.get(int(fixture_id))
         if snapshot_id is not None:
             command.extend(["--provider-snapshot-id", str(snapshot_id)])
+        command_started = time.perf_counter()
         completed = subprocess.run(command, text=True, capture_output=True, check=False)
+        command_evidence.append({
+            "fixture_ids": [int(fixture_id)], "mode": "individual",
+            "seconds": round(time.perf_counter() - command_started, 3),
+            "returncode": completed.returncode,
+        })
         if completed.returncode == 0:
             outcomes.append(ExportCommandResult.success([fixture_id]))
         else:
@@ -537,7 +552,7 @@ def export_batch(
                     returncode=completed.returncode,
                 )
             )
-    return ExportBatchResult(tuple(outcomes))
+    return ExportBatchResult(tuple(outcomes), command_evidence=tuple(command_evidence))
 
 
 def refresh_seasons(
@@ -711,6 +726,9 @@ def main() -> int:
         "max_cohorts": max_cohorts,
         "candidate_pool_multiplier": candidate_pool_multiplier,
         "stage_seconds": {},
+        "fixture_stage_evidence": [],
+        "export_command_evidence": [],
+        "export_fixture_outcomes": [],
     }
     target_conn: Any | None = None
     source_schema_ready = False
@@ -983,10 +1001,17 @@ def main() -> int:
                             ensure_schema=False,
                         )
                     finally:
+                        source_store_seconds = time.perf_counter() - source_store_started
+                        report["fixture_stage_evidence"].append({
+                            "fixture_id": fixture_id,
+                            "source_store_seconds": round(source_store_seconds, 3),
+                            "assessment": assessment.status,
+                            "team_stat_count": assessment.team_stat_count,
+                            "player_stat_count": assessment.player_stat_count,
+                        })
                         report["stage_seconds"]["source_store"] = round(
                             report["stage_seconds"].get("source_store", 0.0)
-                            + time.perf_counter()
-                            - source_store_started,
+                            + source_store_seconds,
                             3,
                         )
                     if assessment.status == "provider_sparse":
@@ -1050,6 +1075,12 @@ def main() -> int:
             report["stage_seconds"]["export"] = round(time.perf_counter() - stage_started, 3)
             if isinstance(export_result.exporter_result, ExportBatchResult):
                 batch_result = export_result.exporter_result
+                report["export_command_evidence"].extend(batch_result.command_evidence)
+                report["export_fixture_outcomes"].extend({
+                    "fixture_id": fixture_id,
+                    "successful": outcome.successful,
+                    "stage": outcome.stage,
+                } for outcome in batch_result.outcomes for fixture_id in outcome.fixture_ids)
                 report["export_batch_fixture_count"] += len(batch_result.batched_fixture_ids)
                 report["export_individual_fixture_count"] += (
                     len(batch_result.outcomes) - len(batch_result.batched_fixture_ids)
