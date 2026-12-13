@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -249,6 +250,17 @@ def validate_after(
         and isinstance(run["failure_summary"], str)
         and GUARD_LOCK_TIMEOUT.fullmatch(run["failure_summary"]) is not None
     )
+    if guard_lock_failure:
+        # A failed worker uses a conservative database-wide fallback. Its
+        # persisted measurements must exist; the ordinary `or 0` compatibility
+        # path must not turn missing evidence into a recoverable run.
+        for field in ("wal_bytes", "resource_temp_bytes"):
+            measured = run[field]
+            if (isinstance(measured, bool)
+                    or not isinstance(measured, (int, Decimal))
+                    or isinstance(measured, Decimal) and not measured.is_finite()
+                    or measured < 0):
+                raise RuntimeError("guard-lock recovery lacks measured WAL or temp bytes")
     allowed_failure = (
         run["failed_count"] == 1
         and (run["failure_summary"] in allowed_failure_summaries or guard_lock_failure)

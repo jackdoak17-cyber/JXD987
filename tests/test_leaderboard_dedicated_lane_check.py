@@ -1,4 +1,5 @@
 import datetime as dt
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -821,6 +822,14 @@ def test_exact_completed_guard_lock_timeout_requires_later_green_interval():
     with pytest.raises(RuntimeError, match="recorded a failure"):
         validate_recovery(value, Connection(), RELEASE, 8353, receipt)
     run["failure_summary"] = summary
+    for field,bad in (("wal_bytes", None), ("wal_bytes", -1),
+                      ("wal_bytes", Decimal("NaN")),
+                      ("resource_temp_bytes", None), ("resource_temp_bytes", -1)):
+        original = run[field]
+        run[field] = bad
+        with pytest.raises(RuntimeError, match="lacks measured WAL or temp bytes"):
+            validate_recovery(value, Connection(), RELEASE, 8353, receipt)
+        run[field] = original
     run["wal_bytes"] = MAX_DATABASE_WINDOW_WAL_BYTES + 1
     with pytest.raises(RuntimeError, match="WAL or temp stop"):
         validate_recovery(value, Connection(), RELEASE, 8353, receipt)

@@ -6,6 +6,32 @@ source-evidence guard failure observed on 3 December 2026 when every claimed ite
 acknowledged and later database and host checks are green. It is not a general marker-deletion
 tool and must not be used for an unknown or incomplete run.
 
+## 13 December guard-lock case
+
+Run `8353` and private receipt `20261213T175906Z-2cf0d9a6bffc5ecc` are a
+separate reviewed case. The worker closed at 18:00:42 UTC after acknowledging
+all 26 claims, but its final resource-guard call timed out on
+`pipeline_state FOR UPDATE`. Its conservative `database_window_fallback`
+record has 116,107,552 WAL bytes and 124,410,412 temp bytes, below the
+unchanged recovery caps. Generation `1000995` remains processing with one
+succeeded job and six pending; recovery allows ordinary ticks to finish it.
+The historical failure and quarantine receipt remain part of the record.
+
+The exceptional path accepts only that exact resource-guard lock-timeout
+signature, a unique receipt/run/release binding, one failed check after every
+claim succeeded, a closed window, persisted nonnegative WAL and temp
+measurements below the usual recovery caps, zero open runs/windows/reservations,
+and a green database guard checked *after* the failed run. The 18:00:39 guard
+check predates the 18:00:42 failure, so it alone is insufficient. The existing
+fresh host evidence and protected locks are still required. An unknown
+failure, missing measurement, or stale guard keeps the marker in place.
+
+After the reviewed worker runtime is pinned, let the existing scheduled
+auto-recovery create its durable receipt and remove the marker last. If the
+cutover or recovery check fails, restore the exact prior worker cron line
+through the protected transition, keep the quarantine and old runtime, and
+investigate the saved reason. Do not delete the marker or repeat claims.
+
 The operator supplies the exact receipt and run IDs:
 
 ```text
@@ -30,7 +56,7 @@ uncertain commit.
 The wrapper holds the protected worker lock and shared database-heavy lock for the complete
 recovery. It refuses unless the marker is an exact private `worker_started` or
 `worker_completed` document, the release
-matches, the database run completed every claim with zero failures or one of the two explicitly
+matches, the database run completed every claim with zero failures or one of the explicitly
 reviewed guard failures, its resource window is closed,
 no worker or reservation remains open, and a later database interval and fresh host interval are
 green.
