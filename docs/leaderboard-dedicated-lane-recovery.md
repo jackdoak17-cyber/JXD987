@@ -67,6 +67,19 @@ same exact command safely replaces the same durable evidence and completes the a
 Changed identities, ambiguous work, non-green evidence, untrusted files and a replaced marker all
 fail closed.
 
+## Ordinary admission after brief pooled transactions
+
+The ordinary wrapper retains the first timestamped admission denial. Only an
+exact `idle_in_transaction` or `lock_waiters` preflight reason permits one
+four-second wait while holding the worker lock. It then starts a fresh checker
+process and database connection and repeats the complete preflight, including
+disk evidence, source release/freshness, resource guard, role, leases and
+database activity. A second rejection is logged with phase `recheck` and the
+slot ends without creating a worker receipt. Every other first reason ends
+immediately. The shared database-heavy lock is acquired only after a green
+preflight, and the existing worker run caps remain authoritative. This rule
+does not recover a quarantined run or repeat a provider request.
+
 Production use additionally requires the reviewed immutable runtime release and protected cron
 transition. Do not copy this helper into the current immutable directory or remove the marker by
 hand.
