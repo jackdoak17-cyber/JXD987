@@ -10,8 +10,9 @@ from pathlib import Path
 
 from jxd.db import get_engine, get_session
 from scripts.p3_identity_isolation import certify as certify_p3_isolation
-from scripts.sync_odds import (NEAR_KICKOFF_HOURS, filter_fixtures_by_priority,
-                               load_fixtures, p3_eligibility_snapshot)
+from scripts.sync_odds import (NEAR_KICKOFF_HOURS, load_fixtures,
+                               p3_eligibility_snapshot, p3_scope_starts,
+                               select_p3_source_fixtures)
 
 MAX_EVENT_SCHEDULE_DELTA = timedelta(hours=NEAR_KICKOFF_HOURS)
 
@@ -88,14 +89,13 @@ def main() -> int:
     engine = get_engine()
     session = get_session(engine)
     try:
-        forced = [row.get("fixture_id") for row in scope.get("canonical_pending_placeholder_resolutions", [])
-                  if isinstance(row, dict) and type(row.get("fixture_id")) is int]
+        forced = [int(fixture_id) for fixture_id in p3_scope_starts(scope, datetime.now(timezone.utc))]
         fixtures = load_fixtures(session, [int(value) for value in args.leagues.split(",") if value],
                                  args.days_back, args.days_forward, force_fixture_ids=forced)
     finally:
         session.close()
         engine.dispose()
-    fixtures = filter_fixtures_by_priority(fixtures, "p3", forced)
+    fixtures = select_p3_source_fixtures(fixtures, scope, datetime.now(timezone.utc))
     return 0 if reusable(report.get("fixture_eligibility") or {}, fixtures,
                          datetime.now(timezone.utc), args.remaining_runtime_seconds, scope) else 1
 

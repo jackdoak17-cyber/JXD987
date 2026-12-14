@@ -1479,9 +1479,8 @@ def p3_eligibility_snapshot(fixtures: List[Dict[str, object]], now: datetime,
     return eligible, report
 
 
-def attach_p3_source_kickoffs(fixtures: List[Dict[str, object]], report_path: Path, now: datetime) -> None:
-    """Use the current canonical scope for event identity, never an old SQLite kickoff."""
-    scope = json.loads(report_path.read_text(encoding="utf-8"))
+def p3_scope_starts(scope: Dict[str, object], now: datetime) -> Dict[str, object]:
+    """Validate the canonical fixture set before selecting any local P3 rows."""
     if scope.get("source") != "public.fixtures":
         raise ValueError("P3 source scope has an unexpected source")
     observed = datetime.fromisoformat(str(scope["observed_at"]).replace("Z", "+00:00"))
@@ -1494,6 +1493,32 @@ def attach_p3_source_kickoffs(fixtures: List[Dict[str, object]], report_path: Pa
             or len(ids) != len(set(ids))
             or set(starts) != {str(value) for value in ids}):
         raise ValueError("P3 source scope has incomplete fixture kickoffs")
+    return starts
+
+
+def select_p3_source_fixtures(fixtures: List[Dict[str, object]], scope: Dict[str, object],
+                              now: datetime) -> List[Dict[str, object]]:
+    """Select exactly the canonical P3 IDs from the separate local odds spool."""
+    starts = p3_scope_starts(scope, now)
+    local = {int(fixture["fixture_id"]): fixture for fixture in fixtures}
+    canonical = {int(fixture_id) for fixture_id in starts}
+    missing = sorted(canonical - set(local))
+    if missing:
+        raise ValueError(f"P3 local spool is missing canonical fixtures: {missing[:25]}")
+    now_utc = now.astimezone(timezone.utc).replace(tzinfo=None)
+    extra = sorted(fixture_id for fixture_id, fixture in local.items()
+                   if fixture_id not in canonical
+                   and fixture_priority_in_scope(fixture.get("starting_at"), now_utc, "p3"))
+    if extra:
+        log.info("P3 excluded local fixtures outside canonical scope: count=%s ids=%s",
+                 len(extra), extra[:25])
+    return [fixture for fixture in fixtures if int(fixture["fixture_id"]) in canonical]
+
+
+def attach_p3_source_kickoffs(fixtures: List[Dict[str, object]], report_path: Path, now: datetime) -> None:
+    """Use the current canonical scope for event identity, never an old SQLite kickoff."""
+    scope = json.loads(report_path.read_text(encoding="utf-8"))
+    starts = p3_scope_starts(scope, now)
     if not {str(int(fixture["fixture_id"])) for fixture in fixtures} <= set(starts):
         raise ValueError("P3 source scope is missing a local eligible fixture")
     for fixture in fixtures:
@@ -4009,8 +4034,7 @@ def main() -> None:
 
     source_scope = (json.loads(args.p3_source_scope_report.read_text(encoding="utf-8"))
                     if args.priority == "p3" and args.p3_source_scope_report else None)
-    forced_p3_ids = ([row.get("fixture_id") for row in source_scope.get("canonical_pending_placeholder_resolutions", [])
-                      if isinstance(row, dict) and type(row.get("fixture_id")) is int]
+    forced_p3_ids = ([int(fixture_id) for fixture_id in p3_scope_starts(source_scope, datetime.now(timezone.utc))]
                      if isinstance(source_scope, dict) else [])
     fixtures = load_fixtures(
         session,
@@ -4022,7 +4046,10 @@ def main() -> None:
     )
     if args.priority:
         before = len(fixtures)
-        fixtures = filter_fixtures_by_priority(fixtures, args.priority, forced_p3_ids)
+        if args.priority == "p3" and source_scope is not None:
+            fixtures = select_p3_source_fixtures(fixtures, source_scope, datetime.now(timezone.utc))
+        else:
+            fixtures = filter_fixtures_by_priority(fixtures, args.priority, forced_p3_ids)
         log.info("Priority filter=%s fixtures_in_scope=%s/%s", args.priority, len(fixtures), before)
     p3_eligibility = None
     if args.priority == "p3":

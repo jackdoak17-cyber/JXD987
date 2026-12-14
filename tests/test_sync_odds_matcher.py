@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 from scripts.sync_odds import (
     DEFAULT_BOOKMAKERS,
     attach_p3_source_kickoffs,
+    select_p3_source_fixtures,
     ambiguous_shortened_player_names,
     canonicalize_bookmakers,
     fixture_window_bounds,
@@ -63,6 +64,23 @@ def build_event(home_name: str, away_name: str, date_iso: str) -> dict[str, obje
 
 
 class MatchEventToFixtureRegressionTests(unittest.TestCase):
+    def test_p3_uses_canonical_scope_when_local_spool_has_extra_fixture(self) -> None:
+        now = datetime(2026, 12, 14, 9, 24, tzinfo=timezone.utc)
+        scope = {"source": "public.fixtures", "observed_at": now.isoformat(),
+                 "p3_fixture_ids": [42],
+                 "canonical_p3_starting_at": {"42": "2026-12-20T15:30:00+00:00"}}
+        canonical = build_fixture(42, "FC Thun", "FC Sion", datetime(2026, 12, 20, 13))
+        local_only = build_fixture(43, "Other", "Fixture", datetime(2026, 12, 20, 13))
+        selected = select_p3_source_fixtures([canonical, local_only], scope, now)
+        self.assertEqual([fixture["fixture_id"] for fixture in selected], [42])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scope.json"
+            path.write_text(json.dumps(scope))
+            attach_p3_source_kickoffs(selected, path, now)
+        self.assertEqual(canonical["source_match_starting_at"], datetime(2026, 12, 20, 15, 30))
+        with self.assertRaisesRegex(ValueError, "missing canonical fixtures: \\[42\\]"):
+            select_p3_source_fixtures([local_only], scope, now)
+
     def test_p3_source_scope_requires_fresh_complete_tz_aware_kickoffs(self) -> None:
         fixture = build_fixture(42, "FC Thun", "FC Sion", datetime(2026, 12, 20, 13))
         now = datetime(2026, 12, 12, 13, 24, tzinfo=timezone.utc)
