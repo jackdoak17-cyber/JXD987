@@ -91,6 +91,19 @@ def test_early_publish_retry_keeps_quality_and_exact_failure_guards() -> None:
         assessment=SimpleNamespace(status="provider_sparse"),
         stable_count=2, snapshot_id=310065, prior_retry_used=False,
     )
+    for attempt, expected_due, expected_used in (
+        (1, "2026-12-13T17:56:05Z", False),
+        (2, "2026-12-13T17:56:05Z", True),
+        (4, "2026-12-13T17:56:05Z", True),
+    ):
+        assert postmatch.export_lock_retry_decision(**(base | {"attempt": attempt})) == (
+            expected_due, expected_used,
+        )
+    # The same normalized payload's second lock failure cannot earn a second
+    # early slot, including when the first one occurred at attempt two.
+    assert postmatch.export_lock_retry_decision(**(base | {
+        "attempt": 3, "prior_retry_used": True,
+    })) == (postmatch.backoff_time(3, now), True)
     for changed in (
         {"stable_count": 1}, {"snapshot_id": None},
         {"assessment": SimpleNamespace(status="provider_pending")},

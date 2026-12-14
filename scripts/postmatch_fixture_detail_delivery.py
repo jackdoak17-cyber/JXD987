@@ -1441,15 +1441,15 @@ def export_lock_retry_decision(
         and f"Atomic fixture-detail publish failed for fixture {fixture_id}: "
             "canceling statement due to lock timeout" in message
     )
+    normal_due = backoff_time(attempt, now)
+    early_due = stable_confirmation_time(now)
     eligible = (
-        exact_lock_failure and not prior_retry_used and attempt >= 3
+        exact_lock_failure and not prior_retry_used and normal_due > early_due
         and type(snapshot_id) is int and snapshot_id > 0
         and assessment is not None and assessment.status == "provider_sparse"
         and stable_count >= 2
     )
-    return (stable_confirmation_time(now), True) if eligible else (
-        backoff_time(attempt, now), prior_retry_used
-    )
+    return (early_due, True) if eligible else (normal_due, prior_retry_used)
 
 
 def delivery_reason_code(
