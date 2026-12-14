@@ -95,6 +95,7 @@ TRACKED_PLAYER_STAT_TYPES = {
 DERIVED_STAT_TYPE_IDS = frozenset({200001, 200010, 200011, 200012, 200013})
 
 LEDGER_TABLE = "fixture_detail_deliveries"
+EXPORT_LOCK_EARLY_RETRY_MARKER = "export_lock_early_retry_used;"
 TARGET_STATUS_TABLE = "fixture_detail_delivery_status"
 DELIVERY_CONTRACT_VERSION = 2
 DELIVERY_REASON_CODES = frozenset(
@@ -720,6 +721,20 @@ def candidate_target_fixture_ids(
                            <= now() - interval '15 minutes'
                      )
                      or (
+                       d.status = 'export_failed'
+                       and f.league_id in (8,9,82,301,384,564)
+                       and d.accepted_snapshot_id is null
+                       and d.provider_finished is true
+                       and d.stable_fetch_count >= 2
+                       and left(d.last_error, length('{EXPORT_LOCK_EARLY_RETRY_MARKER}'))
+                           = '{EXPORT_LOCK_EARLY_RETRY_MARKER}'
+                       and d.next_attempt_at <= now()
+                       and d.next_attempt_at <= d.last_attempted_at + interval '20 minutes'
+                       and coalesce(d.last_attempted_at,d.updated_at)
+                           <= now() - interval '15 minutes'
+                       and finish.finished_at is not null
+                     )
+                     or (
                        d.status = 'running'
                        and d.accepted_snapshot_id is null
                        and coalesce(d.last_attempted_at,d.updated_at)
@@ -828,6 +843,18 @@ def candidate_target_fixture_ids(
                        in ('FT','AET','FT_PEN','FT-PEN','FTP','AFTER_PENALTIES','FINISHED','ENDED')
                    and (
                      d.status is null
+                     or (
+                       d.status = 'export_failed'
+                       and f.league_id in (8,9,82,301,384,564)
+                       and d.accepted_snapshot_id is null
+                       and d.provider_finished is true
+                       and d.stable_fetch_count >= 2
+                       and left(d.last_error, length('{EXPORT_LOCK_EARLY_RETRY_MARKER}'))
+                           = '{EXPORT_LOCK_EARLY_RETRY_MARKER}'
+                       and d.next_attempt_at <= now()
+                       and d.next_attempt_at <= d.last_attempted_at + interval '20 minutes'
+                       and finish.finished_at is not null
+                     )
                      or (d.status = 'provider_pending' and (
                        d.next_attempt_at is null
                        or d.next_attempt_at <= now()
@@ -1359,7 +1386,14 @@ def ledger_attempt_start(
           attempts={LEDGER_TABLE}.attempts + 1,
           last_attempted_at=excluded.last_attempted_at,
           next_attempt_at=null,
-          last_error=null,
+          -- Keep the one-time publish-lock marker across a worker crash.
+          -- A completed/pending outcome still replaces this error normally.
+          last_error=case
+            when substr({LEDGER_TABLE}.last_error,1,length('{EXPORT_LOCK_EARLY_RETRY_MARKER}'))
+                 = '{EXPORT_LOCK_EARLY_RETRY_MARKER}'
+            then {LEDGER_TABLE}.last_error
+            else null
+          end,
           reason_code='running',
           release_id=excluded.release_id,
           updated_at=excluded.updated_at
@@ -1381,6 +1415,41 @@ def backoff_time(attempt: int, now: datetime) -> str:
 def stable_confirmation_time(now: datetime) -> str:
     """Schedule the second identical-payload observation without backoff."""
     return iso(now + timedelta(minutes=DEFAULT_STABLE_CONFIRMATION_MINUTES))
+
+
+def export_lock_retry_decision(
+    fixture_id: int,
+    attempt: int,
+    now: datetime,
+    *,
+    message: str,
+    failure_class: str,
+    stage: str,
+    assessment: ProviderAssessment | None,
+    stable_count: int,
+    snapshot_id: int | None,
+    prior_retry_used: bool,
+) -> tuple[str, bool]:
+    """Give one confirmed sparse payload an ordinary early retry after a publish lock timeout.
+
+    This changes only the due time. The next worker still refetches, confirms
+    quality, exports atomically, and checks source/serving parity under its
+    existing provider, cohort, lease and writer budgets.
+    """
+    exact_lock_failure = (
+        failure_class == "exporter" and stage == "fixture_detail_publish"
+        and f"Atomic fixture-detail publish failed for fixture {fixture_id}: "
+            "canceling statement due to lock timeout" in message
+    )
+    normal_due = backoff_time(attempt, now)
+    early_due = stable_confirmation_time(now)
+    eligible = (
+        exact_lock_failure and not prior_retry_used and normal_due > early_due
+        and type(snapshot_id) is int and snapshot_id > 0
+        and assessment is not None and assessment.status == "provider_sparse"
+        and stable_count >= 2
+    )
+    return (early_due, True) if eligible else (normal_due, prior_retry_used)
 
 
 def delivery_reason_code(
@@ -3028,7 +3097,7 @@ def main() -> int:
         season_id = _int(source_meta_row[1]) if source_meta_row else (target_meta[1] if target_meta else None)
         starting_at = source_meta_row[2] if source_meta_row else (target_meta[2] if target_meta else None)
         prior = conn.execute(
-            f"select provider_team_stat_count, provider_player_stat_count, last_normalized_hash, stable_fetch_count, provider_status "
+            f"select provider_team_stat_count, provider_player_stat_count, last_normalized_hash, stable_fetch_count, provider_status, last_error "
             f"from {LEDGER_TABLE} where fixture_id = ?",
             (fixture_id,),
         ).fetchone()
@@ -3199,9 +3268,15 @@ def main() -> int:
 
             source = store_provider_detail(engine, client, fixture_id, data, assessment)
             if assessment.status == "provider_sparse":
+                retained_lock_marker = (
+                    str(prior[5]) if prior and prior[5]
+                    and prior_normalized_hash == normalized_hash
+                    and str(prior[5]).startswith(EXPORT_LOCK_EARLY_RETRY_MARKER)
+                    else None
+                )
                 update_ledger(conn, fixture_id, "running", attempt, assessment, source=source,
                               payload_hash=payload_hash, normalized_hash=normalized_hash,
-                              stable_fetch_count=stable_fetch_count)
+                              stable_fetch_count=stable_fetch_count, error=retained_lock_marker)
                 publish_delivery_status(target_url, conn, fixture_id)
             export_result = export_fixture(
                 fixture_id,
@@ -3211,8 +3286,21 @@ def main() -> int:
             )
             if export_result.returncode != 0:
                 message = (export_result.stderr or export_result.stdout or "export failed")[-4000:]
-                update_ledger(conn, fixture_id, "export_failed", attempt, assessment, source=source, error=message, next_attempt_at=backoff_time(attempt, utc_now()))
-                report["failed"].append({"fixture_id": fixture_id, "stage": "export", "error": message})
+                prior_retry_used = (
+                    prior_normalized_hash == normalized_hash
+                    and bool(prior and str(prior[5] or "").startswith(EXPORT_LOCK_EARLY_RETRY_MARKER))
+                )
+                next_at, retry_used = export_lock_retry_decision(
+                    fixture_id, attempt, utc_now(), message=message,
+                    failure_class="exporter", stage="fixture_detail_publish",
+                    assessment=assessment, stable_count=stable_fetch_count,
+                    snapshot_id=snapshot_id, prior_retry_used=prior_retry_used,
+                )
+                error = (EXPORT_LOCK_EARLY_RETRY_MARKER + " " if retry_used else "") + message[-3500:]
+                update_ledger(conn, fixture_id, "export_failed", attempt, assessment,
+                              source=source, error=error, next_attempt_at=next_at)
+                report["failed"].append({"fixture_id": fixture_id, "stage": "export", "error": message,
+                                         "next_attempt_at": next_at, "early_retry_used": retry_used})
                 continue
 
             target_conn = psycopg2.connect(target_url, connect_timeout=20)
