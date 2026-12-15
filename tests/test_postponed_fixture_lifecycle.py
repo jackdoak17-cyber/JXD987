@@ -882,6 +882,20 @@ def test_old_postponement_quarantine_incomplete_then_complete(replay):
     assert replay.sql("select quality_status from fixture_detail_snapshots order by id") == [("provider_pending",), ("accepted",)]
 
 
+@pytest.mark.parametrize("short_window", [False, True])
+def test_recent_rediscovered_postponement_gets_ordinary_detail_without_releasing_gate(replay, short_window):
+    replay.discover(payload("POST"))
+    replay.quarantine()
+    assert delivery.candidate_target_fixture_ids(replay.url, [8], 2, short_window_due_only=short_window) == []
+    replay.discover(payload())
+    replay.sql("update fixtures set starting_at=now()-interval '2 hours' where id=%s", (FIXTURE,))
+    assert replay.sql("select home_score,away_score from fixtures") == [(None, None)]
+    assert delivery.candidate_target_fixture_ids(replay.url, [8], 2, short_window_due_only=short_window) == [FIXTURE]
+    assert replay.sql("select count(*) from fixture_stats_quality_exclusions") == [(1,)]
+    replay.sql("update fixture_stats_quality_exclusions set exclusion_type='duplicate'")
+    assert delivery.candidate_target_fixture_ids(replay.url, [8], 2, short_window_due_only=short_window) == []
+
+
 def test_revisions_duplicates_and_accepted_snapshot_preservation(replay):
     replay.discover(payload())
     assert replay.publish(payload())

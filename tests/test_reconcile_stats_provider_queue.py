@@ -638,6 +638,7 @@ def test_recent_launch_final_gets_one_probe_per_trusted_core_revision(monkeypatc
     assert postmatch.backoff_time(
         3, datetime(2026, 12, 11, 21, 53, 41, tzinfo=timezone.utc),
     ) == "2026-12-11T22:53:41Z"
+    monkeypatch.setattr(postmatch, "utc_now", lambda: datetime.fromtimestamp(900 * 1000, tz=timezone.utc))
     queries: list[str] = []
 
     class Cursor:
