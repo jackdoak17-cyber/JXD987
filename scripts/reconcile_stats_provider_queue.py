@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import suppress
 import fcntl
 import json
 import logging
@@ -32,6 +33,7 @@ import psycopg2
 from jxd import SportMonksClient
 from jxd.db import get_session
 from jxd.sync import SyncService
+from scripts.leaderboard_shadow_capture import capture_enabled
 from scripts.postmatch_fixture_detail_delivery import (
     EXPORT_LOCK_EARLY_RETRY_MARKER,
     FINISHED_STATUSES,
@@ -651,6 +653,61 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def accepted_revision_receipts(
+    target: Any,
+    accepted: list[tuple[int, int]],
+    release_id: str,
+    started_at: str,
+) -> list[dict[str, Any]]:
+    """Read exact accepted snapshot and source revision pairs under the writer lease."""
+    if not accepted or len(accepted) > 20 or not started_at or not capture_enabled():
+        return []
+    fixture_ids, snapshot_ids = zip(*accepted)
+    try:
+        with target.cursor() as cur:
+            cur.execute("set local statement_timeout = '1500ms'")
+            cur.execute(
+                """
+                select coalesce(jsonb_agg(jsonb_build_object(
+                    'fixture_id', snapshot.fixture_id,
+                    'snapshot_id', snapshot.id,
+                    'league_id', event.league_id,
+                    'season_id', event.season_id,
+                    'cohort_version', event.cohort_version,
+                    'source_version', event.source_version,
+                    'source_hash', event.source_hash
+                ) order by snapshot.fixture_id, event.cohort_version), '[]'::jsonb)
+                from unnest(%s::bigint[], %s::bigint[]) input(fixture_id, snapshot_id)
+                join public.fixture_detail_snapshots snapshot
+                  on (snapshot.fixture_id, snapshot.id) = (input.fixture_id, input.snapshot_id)
+                join public.fixture_detail_delivery_status delivery
+                  on delivery.fixture_id = snapshot.fixture_id
+                 and delivery.accepted_snapshot_id = snapshot.id
+                 and delivery.release_id = snapshot.release_id
+                join leaderboard_shadow_v1.fixture_source_versions version
+                  on (version.fixture_id, version.league_id, version.season_id) =
+                     (delivery.fixture_id, delivery.league_id, delivery.season_id)
+                join leaderboard_shadow_v1.fixture_change_events event
+                  on (event.fixture_id, event.league_id, event.season_id,
+                      event.source_version, event.source_hash, event.change_kind) =
+                     (version.fixture_id, version.league_id, version.season_id,
+                      version.source_version, version.source_hash, version.change_kind)
+                where snapshot.release_id = %s
+                  and snapshot.quality_status = 'accepted'
+                  and snapshot.accepted_at >= %s::timestamptz
+                  and event.created_at >= %s::timestamptz
+                """,
+                (list(fixture_ids), list(snapshot_ids), release_id, started_at, started_at),
+            )
+            return cur.fetchone()[0]
+    except psycopg2.Error as error:
+        LOG.warning("Leaderboard accepted source revisions unavailable (SQLSTATE %s)", error.pgcode)
+        return []
+    finally:
+        with suppress(psycopg2.Error):
+            target.rollback()
+
+
 def main() -> int:
     args = build_parser().parse_args()
     if args.short_window_due_only:
@@ -740,6 +797,7 @@ def main() -> int:
         "batches": 0,
         "fixtures_selected": 0,
         "fixtures_accepted": 0,
+        "accepted_revisions": [],
         "provider_pending": [],
         "provider_unavailable": [],
         "excluded": [],
@@ -761,6 +819,7 @@ def main() -> int:
         "export_fixture_outcomes": [],
     }
     target_conn: Any | None = None
+    accepted_snapshots: list[tuple[int, int]] = []
     source_schema_ready = False
     source_schema_error: Exception | None = None
 
@@ -1269,9 +1328,15 @@ def main() -> int:
                 update_ledger(conn, fixture_id, status, 0, assessment=item["assessment"], source=item["source"], target=item["target"], successful=True, payload_hash=item["payload_hash"], normalized_hash=item["normalized_hash"], accepted_snapshot_id=item["snapshot_id"], stable_fetch_count=item["stable_count"], next_revalidation_at=next_reval)
                 publish_delivery_status(target_url, conn, fixture_id, target_conn=shared_target_connection())
                 report["fixtures_accepted"] += 1
+                accepted_snapshots.append((fixture_id, item["snapshot_id"]))
                 if status == "provider_sparse":
                     report["provider_sparse"].append({"fixture_id": fixture_id})
             report["stage_seconds"]["activation"] = round(time.perf_counter() - stage_started, 3)
+        if target_conn is not None and not target_conn.closed:
+            report["accepted_revisions"] = accepted_revision_receipts(
+                target_conn, accepted_snapshots, report["release_id"],
+                os.environ.get("STATS_RECONCILE_RUN_STARTED_AT", ""),
+            )
     finally:
         if target_conn is not None and not target_conn.closed:
             target_conn.close()

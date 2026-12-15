@@ -206,6 +206,7 @@ while true; do
   export RUNTIME_RELEASE_ID="$(runtime_release_id)"
   rm -f "${STATS_RECONCILE_REPORT}" "${STATS_RECONCILE_RUN_LOG}" "${STATS_RECONCILE_TIMING_FILE}"
   RUN_STARTED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  export STATS_RECONCILE_RUN_STARTED_AT="${RUN_STARTED_AT}"
   RUN_STARTED_EPOCH_MS="$(epoch_milliseconds)"
   set +e
   run_with_database_heavy_lock_timed "${STATS_RECONCILE_DB_HEAVY_LOCK_WAIT_SECONDS}" \

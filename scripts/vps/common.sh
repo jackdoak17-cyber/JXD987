@@ -318,6 +318,7 @@ PY
       # human summary is intentionally truncated and cannot prove acceptance.
       evidence_json="$(python3 - "${evidence_file}" "${release_id}" <<'PY'
 import json
+import re
 import sys
 
 try:
@@ -340,6 +341,23 @@ try:
         "fixtures_accepted": accepted,
         "cohorts": sorted(cohorts),
     }}
+    revisions = report.get("accepted_revisions")
+    id_fields = ("fixture_id", "snapshot_id", "league_id", "season_id",
+                 "cohort_version", "source_version")
+    if "accepted_revisions" in report:
+        value["source_reconciliation"]["accepted_revisions"] = []
+    if isinstance(revisions, list) and len(revisions) <= min(accepted, 20):
+        validated = []
+        for revision in revisions:
+            if (not isinstance(revision, dict)
+                    or any(type(revision.get(field)) is not int or revision[field] <= 0
+                           for field in id_fields)
+                    or not re.fullmatch(r"[0-9a-f]{32}", str(revision.get("source_hash", "")))):
+                break
+            validated.append({key: revision[key] for key in (*id_fields, "source_hash")})
+        else:
+            if len({row["fixture_id"] for row in validated}) == len(validated):
+                value["source_reconciliation"]["accepted_revisions"] = validated
     print(json.dumps(value, separators=(",", ":")))
 except (OSError, ValueError, TypeError, json.JSONDecodeError):
     print("{}")
