@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -14,6 +15,7 @@ import psycopg2
 LAUNCH_LEAGUES = (8, 9, 82, 301, 384, 564)
 P3_HOURS = (1, 5, 9, 13, 17, 21)
 MAX_RUNTIME = 205
+SLOT_RUNTIME = timedelta(seconds=225)
 VPS_RESERVE = 2_500_000_000
 STATE = Path("/var/lib/oddssearch-leaderboard-background/attempts.json")
 DATABASE_URL_FILE = Path("/etc/oddssearch/stats-export-transaction.url")
@@ -52,10 +54,23 @@ order by league_id
 """
 
 
-def protected_window(now):
+def protected_window(now, duration=timedelta()):
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    return any(tick - timedelta(minutes=10) <= now < tick + timedelta(minutes=40)
+    return any(tick - timedelta(minutes=10) <= now + duration
+               and now < tick + timedelta(minutes=40)
                for tick in (midnight.replace(hour=hour, minute=24) for hour in P3_HOURS))
+
+
+def certification_scheduler_window(now, duration=timedelta()):
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    return any(start <= now + duration and now < start + timedelta(minutes=5)
+               for start in (hour + timedelta(minutes=5), hour + timedelta(minutes=65)))
+
+
+def completed_receipt(output):
+    match = re.search(r"^dedicated leaderboard lane PASS receipt=\S+ run_id=([1-9][0-9]*)$",
+                      output, re.MULTILINE)
+    return int(match[1]) if match else None
 
 
 def select_cohort(records, attempts):
@@ -111,10 +126,10 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     now = datetime.now(timezone.utc)
-    if not args.dry_run and protected_window(now):
+    if not args.dry_run and protected_window(now, SLOT_RUNTIME):
         print("Background leaderboard held: P3 reserve", flush=True)
         return
-    if not args.dry_run and 5 <= now.minute < 10:
+    if not args.dry_run and certification_scheduler_window(now, SLOT_RUNTIME):
         print("Background leaderboard held: hourly certification scheduler", flush=True)
         return
     disk = os.statvfs("/opt/odds-sync")
@@ -139,15 +154,28 @@ def main():
         raise RuntimeError("background worker pin is invalid")
     attempts = {f"{row[0]}/{row[1]}": attempts[f"{row[0]}/{row[1]}"] for row in records
                 if f"{row[0]}/{row[1]}" in attempts}
-    attempts[cohort] = now.isoformat()
-    save_attempts(attempts)
+    # Recheck after the hosted read so a late start cannot enter a protected window.
+    admitted_at = datetime.now(timezone.utc)
+    if (protected_window(admitted_at, SLOT_RUNTIME)
+            or certification_scheduler_window(admitted_at, SLOT_RUNTIME)):
+        print("Background leaderboard held: protected window after preflight", flush=True)
+        return
     result = subprocess.run([str(worker)], cwd=worker.parents[2], timeout=MAX_RUNTIME,
         env={**os.environ, "LEADERBOARD_DEDICATED_LANE_COHORT": cohort,
-             "LEADERBOARD_SHADOW_ENV_FILE": ENV_FILE}, check=False)
+             "LEADERBOARD_SHADOW_ENV_FILE": ENV_FILE}, check=False, capture_output=True, text=True)
     if result.returncode == 75:
-        print("Background leaderboard deferred by the installed dedicated-lane guard", flush=True)
+        reason = re.findall(r"reason_code=([a-z_]+)", result.stderr)
+        suffix = f" reason_code={reason[-1]}" if reason else ""
+        print(f"Background leaderboard deferred by the installed dedicated-lane guard{suffix}", flush=True)
         return
     result.check_returncode()
+    run_id = completed_receipt(result.stdout)
+    if run_id is None:
+        print("Background leaderboard returned without a committed slice", flush=True)
+        return
+    print(f"Background leaderboard committed cohort={cohort} run_id={run_id}", flush=True)
+    attempts[cohort] = admitted_at.isoformat()
+    save_attempts(attempts)
 
 
 if __name__ == "__main__":
