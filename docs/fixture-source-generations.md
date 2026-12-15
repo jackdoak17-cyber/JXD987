@@ -106,6 +106,24 @@ quarter-hour to leave the fixture-core minimum writer lease. The VPS cutover
 uses minute :07 and retains the existing settlement reservation and minimum
 lease. A busy certification lane or a short writer lease defers recovery.
 
+Run the same guarded publisher between hourly passes with
+`--on-source-revision`. This mode uses the durable revision receipt and the
+published source watermark to look for pending status changes. It has no local
+queue to lose at restart. The writer stores the old and new status fields in
+the same transaction as the revision. Receipts from earlier writers without
+those fields are treated conservatively as potentially material. A verified
+complete generation that publishes its own changes also advances the
+watermark. Score-only receipts with explicit classification stay on the
+existing cadence.
+
+When a material revision is waiting, skip only the recent-release throttle.
+All source lineage, schedule continuity and atomic release checks still apply.
+The next pass retries after contention or a failed publication. Only the
+hourly entry point performs the pinned full source-drift recovery. Both
+entry points share a host lock for evidence files and the existing PostgreSQL
+publication lock. The existing expected-revision check prevents a concurrent
+dirty mark being cleared by an older publication.
+
 The release's existing `last_source_freshness_evidence` holds the selected
 generation reference, bounds, original hash, job ID and verification time. It
 also has `identity_sha256`, `current_content_sha256` and `source_revision`.

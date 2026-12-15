@@ -372,6 +372,7 @@ def finish_core_revision(cur, contexts: list[dict[str, Any]], expected_writes: l
             continue
         before = {row["id"]: row for row in context["before"]}
         changed = [row for row in after if row != before[row["id"]]]
+        status_changes = []
         for row in changed:
             write = expected.get(row["id"])
             if write is None:
@@ -379,6 +380,14 @@ def finish_core_revision(cur, contexts: list[dict[str, Any]], expected_writes: l
             wanted, _ = core_snapshot([{**before[row["id"]], **write}])
             if row != wanted[0]:
                 raise ValueError("source revision differs from the explicitly expected core write")
+            old = before[row["id"]]
+            fields = ("status", "status_code")
+            if any(old[field] != row[field] for field in fields):
+                status_changes.append({
+                    "id": row["id"],
+                    "before": {field: old[field] for field in fields},
+                    "after": {field: row[field] for field in fields},
+                })
         recorded = instant(now or datetime.now(UTC))
         revision = {
             "version": VERSION, "revision_id": str(uuid4()),
@@ -390,6 +399,7 @@ def finish_core_revision(cur, contexts: list[dict[str, Any]], expected_writes: l
             "parent_content_sha256": context["before_hash"], "content_sha256": digest,
             "identity_sha256": candidate["identity_sha256"], "writer": writer,
             "recorded_at": recorded.isoformat(), "changed_rows": changed,
+            "status_changes": status_changes,
         }
         cur.execute("""insert into operations.pipeline_job_runs
             (job_id,job_name,status,started_at,finished_at,duration_ms,evidence_summary,evidence)
@@ -420,7 +430,7 @@ def select_generation(cur, requested_start: datetime, requested_end: datetime, l
                 "verified_at": observed.isoformat(), "age_seconds": max(0, int((current - observed).total_seconds())),
                 "max_age_minutes": max_age_minutes,
                 "current_content_sha256": digest,
-                "source_revision": {key: revision[key] for key in ("revision_id", "recorded_at", "content_sha256")} if revision else None,
+                "source_revision": {key: revision[key] for key in ("revision_id", "recorded_at", "content_sha256", "sequence")} if revision else None,
                 **{key: candidate[key] for key in ("generation_id", "content_sha256", "identity_sha256", "requested_start", "requested_end", "time_basis", "leagues")},
             }
         except (ValueError, KeyError, TypeError) as error:
