@@ -1,20 +1,28 @@
 # Wider leaderboard publication
 
-The dedicated six-league worker remains the primary publisher. The additional
-timer gets one five-minute gap in that worker's cron schedule. It reuses the
+The dedicated six-league worker remains the primary publisher. The wider
+timer offers two staggered opportunities in each five-minute period. It reuses the
 installed immutable dedicated-lane wrapper and its existing exact-cohort
 option. The database role, publication transaction, resource accounting, job
 cap, source-heavy lock and worker release pin remain governed by that wrapper.
 The timer skips the hourly certification admission slot, an active certification,
 the P3 reserve, an inactive or paused worker, an incomplete launch cohort
-and low VPS storage. Read-only selection
+and low VPS storage. A slot needs the full service budget before a protected
+window begins. An already-running slice consumes the opportunity without
+starting another worker. Read-only selection
 uses the same operational or rolling cohort identity as the website.
 
 The timer checks the supported scope for committed changes, capture work and
 unfinished generations. It admits one cohort per invocation. Older attempts
-get priority so a busy cohort cannot monopolize the additional slots.
+get priority so a busy cohort cannot monopolize the additional slots. Record a
+cohort's rotation only after the dedicated wrapper reports its committed
+receipt. A guarded deferral retains the cohort's place in line.
 Automatic freshness still needs live evidence across complete cohort
 generations and fresh authenticated wider rankings.
+
+Estimate capacity from committed host receipts. Measure captures and
+generation jobs independently alongside source arrivals and actual published
+cursor movement. Timer launches and failed admissions do not count as service.
 
 ## Install and verify
 
