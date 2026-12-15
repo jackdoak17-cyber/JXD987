@@ -23,6 +23,8 @@ class DeliveryRunnerTest(unittest.TestCase):
             shutil.copy2(RUNNER, root / "scripts/vps/run_odds_delivery.sh")
             for name in (
                 "export_odds_to_supabase_psql.py",
+                "fixture_odds_receipts.py",
+                "fixture_placeholder_policy.py",
                 "odds_quote_verification.py",
                 "reconcile_fixture_delivery_odds.py",
                 "refresh_fixture_delivery.py",
@@ -77,8 +79,9 @@ exit 0
             if verify_only:
                 self.assertFalse((root / "job").exists())
                 calls = (root / "calls").read_text().splitlines()
-                self.assertEqual(len(calls), 1)
-                self.assertTrue(calls[0].startswith("scripts/validate_odds_delivery_source.py "))
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0].strip(), "scripts/reconcile_fixture_delivery_odds.py --help")
+                self.assertTrue(calls[1].startswith("scripts/validate_odds_delivery_source.py "))
                 self.assertIn(f"runtime={root}", result.stdout.decode())
                 return
 
