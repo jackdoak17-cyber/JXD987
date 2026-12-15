@@ -373,6 +373,7 @@ def finish_core_revision(cur, contexts: list[dict[str, Any]], expected_writes: l
         before = {row["id"]: row for row in context["before"]}
         changed = [row for row in after if row != before[row["id"]]]
         status_changes = []
+        displayed_score_changed = False
         for row in changed:
             write = expected.get(row["id"])
             if write is None:
@@ -381,6 +382,7 @@ def finish_core_revision(cur, contexts: list[dict[str, Any]], expected_writes: l
             if row != wanted[0]:
                 raise ValueError("source revision differs from the explicitly expected core write")
             old = before[row["id"]]
+            displayed_score_changed |= any(old[field] != row[field] for field in ("home_score", "away_score"))
             fields = ("status", "status_code")
             if any(old[field] != row[field] for field in fields):
                 status_changes.append({
@@ -400,6 +402,7 @@ def finish_core_revision(cur, contexts: list[dict[str, Any]], expected_writes: l
             "identity_sha256": candidate["identity_sha256"], "writer": writer,
             "recorded_at": recorded.isoformat(), "changed_rows": changed,
             "status_changes": status_changes,
+            "displayed_score_changed": displayed_score_changed,
         }
         cur.execute("""insert into operations.pipeline_job_runs
             (job_id,job_name,status,started_at,finished_at,duration_ms,evidence_summary,evidence)
