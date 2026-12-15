@@ -108,6 +108,26 @@ def db():
                 source_last_updated_at timestamptz, observed_at timestamptz,
                 primary key(release_id,fixture_id,bookmaker_id,market_key,selection_key,participant_type,participant_id,line_key)
             );
+            -- A disposable receipt ledger for the fixture publisher tests.
+            -- Exact production digest semantics have their own migration tests.
+            create function operations.fixture_odds_fingerprint(target uuid)
+            returns table(row_count bigint, content_sha256 text, source_sha256 text)
+            language sql stable as $$
+                select count(*), encode(sha256(convert_to(coalesce(jsonb_agg(
+                    to_jsonb(o) order by fixture_id,bookmaker_id,market_key,selection_key,
+                    participant_type,participant_id,line_key)::text, '[]'),'UTF8')), 'hex'),
+                    encode(sha256(convert_to(coalesce(jsonb_agg(
+                    source_last_updated_at order by fixture_id,bookmaker_id,market_key,selection_key,
+                    participant_type,participant_id,line_key)::text, '[]'),'UTF8')), 'hex')
+                from public.fixture_delivery_odds o where release_id=target
+            $$;
+            create table public.fixture_delivery_odds_receipts(
+                id bigint generated always as identity primary key,
+                release_id uuid not null references fixture_delivery_releases on delete cascade,
+                version integer not null, kind text not null, row_count bigint not null,
+                content_sha256 text not null, source_sha256 text not null, source_ref text not null,
+                source_watermark timestamptz, rows_written bigint not null, write_txid bigint not null
+            );
             create table odds_outcomes(
                 fixture_id bigint, bookmaker_id bigint, market_key text, selection_key text,
                 participant_type text, participant_id bigint, line numeric,
@@ -260,9 +280,21 @@ def test_concurrent_raw_change_cannot_borrow_generation_freshness(db):
     previous = run()
     with db.cursor() as cur:
         cur.execute("update fixtures set starting_at=starting_at+interval '1 hour' where id=101")
-    with pytest.raises(RuntimeError, match="source changed after generation"):
+    with pytest.raises(RuntimeError, match="source changed after generation") as failure:
         run()
+    assert generation.is_recoverable_source_drift_report(failure.value.fixture_delivery_report)
     assert query(db, "select release_id::text from fixture_delivery_current_publication") == [(previous["release_id"],)]
+    exact = certify(db, at=NOW + timedelta(seconds=1))
+    recovered = run()
+    assert recovered["release_id"] != previous["release_id"]
+    assert recovered["source_freshness"]["generation_id"] == exact["generation_id"]
+    assert query(db, """
+        select s.starting_at = f.starting_at
+        from fixture_delivery_current_publication p
+        join fixture_delivery_schedule s on s.release_id = p.release_id
+        join fixtures f on f.id = s.fixture_id
+        where s.fixture_id = 101
+    """) == [(True,)]
 
 
 def test_compatible_fallback_wins_despite_primary_wrapper_failure(db):
