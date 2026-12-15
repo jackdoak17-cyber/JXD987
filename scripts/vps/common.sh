@@ -344,6 +344,8 @@ try:
     revisions = report.get("accepted_revisions")
     id_fields = ("fixture_id", "snapshot_id", "league_id", "season_id",
                  "cohort_version", "source_version")
+    if "accepted_revisions" in report:
+        value["source_reconciliation"]["accepted_revisions"] = []
     if isinstance(revisions, list) and len(revisions) <= min(accepted, 20):
         validated = []
         for revision in revisions:

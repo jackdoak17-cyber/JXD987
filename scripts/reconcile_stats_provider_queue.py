@@ -797,6 +797,7 @@ def main() -> int:
         "batches": 0,
         "fixtures_selected": 0,
         "fixtures_accepted": 0,
+        "accepted_revisions": [],
         "provider_pending": [],
         "provider_unavailable": [],
         "excluded": [],
