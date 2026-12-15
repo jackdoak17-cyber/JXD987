@@ -94,6 +94,18 @@ inspector rather than triggering unnecessary provider work. Complete fallback
 source evidence can be used even when the primary wrapper failed publication.
 An incompatible newer fallback cannot hide a compatible primary generation.
 
+The hourly publisher can recover an exact source hash mismatch with one
+invocation of the installed fixture-core wrapper configured by
+`FIXTURE_DELIVERY_RECOVERY_CORE_WRAPPER`. It preserves the original failed
+publisher receipt and the recovery job records its own source generation and
+publication. Existing certification admission and core writer locks govern
+the attempt. Other publisher failures stay visible and do not trigger a
+provider refresh. The recovery uses the ordinary fixture/metadata scope and
+never calls the paid odds feed. Run the hourly publisher early enough in the
+quarter-hour to leave the fixture-core minimum writer lease. The VPS cutover
+uses minute :07 and retains the existing settlement reservation and minimum
+lease. A busy certification lane or a short writer lease defers recovery.
+
 The release's existing `last_source_freshness_evidence` holds the selected
 generation reference, bounds, original hash, job ID and verification time. It
 also has `identity_sha256`, `current_content_sha256` and `source_revision`.

@@ -923,7 +923,7 @@ def publication_skip_reason(
     # intact; a verified no-op also retains the longer pin via greatest().
     # Compare source provenance above, not independent retention deadlines.
 
-    # The VPS publisher runs hourly at :11. A throttle skip must leave enough
+    # The VPS publisher runs hourly. A throttle skip must leave enough
     # evidence runway until that next scheduled attempt; the throttle setting
     # itself is not the cron interval. Operations fails delivery evidence after
     # 90 minutes, so use a full hour as the conservative wait to the next run.

@@ -14,6 +14,26 @@ from tests.test_fixture_schedule_quality import fixture, incident, NOW, START, E
 from tests.test_sportmonks_client import StubSportMonksClient
 
 
+@pytest.mark.parametrize(("changes", "expected"), [
+    ({}, True),
+    ({"error": source.SOURCE_UNVERIFIED_PREFIX + "source generation does not cover the requested publication; "
+      + source.SOURCE_HASH_DRIFT}, True),
+    ({"published": True}, False),
+    ({"stage": "schedule_validation"}, False),
+    ({"error_class": "QueryCanceled"}, False),
+    ({"error": source.SOURCE_UNVERIFIED_PREFIX + "no compatible complete source generation"}, False),
+    ({"error": source.SOURCE_UNVERIFIED_PREFIX + source.SOURCE_HASH_DRIFT + " unexpectedly"}, False),
+])
+def test_recovery_is_limited_to_a_confirmed_source_hash_mismatch(changes, expected):
+    report = {
+        "published": False,
+        "stage": "source_freshness",
+        "error_class": "RuntimeError",
+        "error": source.SOURCE_UNVERIFIED_PREFIX + source.SOURCE_HASH_DRIFT,
+    }
+    assert source.is_recoverable_source_drift_report({**report, **changes}) is expected
+
+
 def proof(ids=None):
     ids = [101, 19914176] if ids is None else ids
     return {
