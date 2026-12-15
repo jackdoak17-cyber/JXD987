@@ -680,7 +680,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--on-source-revision",
         action="store_true",
-        help="Only start a guarded build when the published source has a pending status revision.",
+        help="Only start a guarded build when the published source has a pending status or score revision.",
     )
     return parser
 
@@ -909,7 +909,10 @@ def pending_source_revision(cur, current: dict[str, Any] | None) -> bool:
              where job_id = %s and status = 'success'
                and finished_at >= %s
                and evidence ? 'fixture_source_revision'
-               and (evidence->'fixture_source_revision'->'status_changes') is distinct from '[]'::jsonb
+               and (
+                    (evidence->'fixture_source_revision'->'status_changes') is distinct from '[]'::jsonb
+                    or (evidence->'fixture_source_revision'->'displayed_score_changed') is distinct from 'false'::jsonb
+               )
                and (finished_at > %s or (
                     evidence->'fixture_source_revision'->>'generation_id' = %s
                     and (evidence->'fixture_source_revision'->>'sequence')::bigint > %s

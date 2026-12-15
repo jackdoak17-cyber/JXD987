@@ -108,13 +108,14 @@ lease. A busy certification lane or a short writer lease defers recovery.
 
 Run the same guarded publisher between hourly passes with
 `--on-source-revision`. This mode uses the durable revision receipt and the
-published source watermark to look for pending status changes. It has no local
+published source watermark to look for pending status or displayed score changes. It has no local
 queue to lose at restart. The writer stores the old and new status fields in
 the same transaction as the revision. Receipts from earlier writers without
 those fields are treated conservatively as potentially material. A verified
 complete generation that publishes its own changes also advances the
-watermark. Score-only receipts with explicit classification stay on the
-existing cadence.
+watermark. Half-time-only corrections with explicit classification stay on the
+existing cadence. Live score changes on fixture cards use the same guarded path
+as status changes.
 
 When a material revision is waiting, skip only the recent-release throttle.
 All source lineage, schedule continuity and atomic release checks still apply.

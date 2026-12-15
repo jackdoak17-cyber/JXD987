@@ -438,8 +438,8 @@ def test_revision_publisher_retries_contention_and_postponed_reversal(db, monkey
     assert run(*args)["skip_reason"] == "no_pending_source_revision"
 
 
-    def write_status(status, code):
-        row = core_write(db, status=status, status_code=code)
+    def write_status(status, code, fixture_id=101):
+        row = core_write(db, fixture_id=fixture_id, status=status, status_code=code)
         with psycopg2.connect(DATABASE_URL) as conn:
             upsert_fixture_core(conn, [row])
 
@@ -462,15 +462,24 @@ def test_revision_publisher_retries_contention_and_postponed_reversal(db, monkey
     assert run(*args)["skip_reason"] == "no_pending_source_revision"
 
     write_status("1ST", "INPLAY_1ST_HALF")
+    write_status("1ST", "INPLAY_1ST_HALF", fixture_id=102)
     resumed = run(*args)
     assert resumed["published"] and resumed["release_id"] != postponed["release_id"]
     assert query(db, "select status from fixture_delivery_schedule where release_id=%s and fixture_id=101",
                  (resumed["release_id"],)) == [("1ST",)]
     assert run(*args)["skip_reason"] == "no_pending_source_revision"
 
-    score_only = core_write(db, home_score=1, away_score=0)
+    score_only = core_write(db, fixture_id=102, home_score=1, away_score=0)
     with psycopg2.connect(DATABASE_URL) as conn:
         upsert_fixture_core(conn, [score_only])
+    scoreboard = run(*args)
+    assert scoreboard["published"], scoreboard
+    assert query(db, "select home_score,away_score from fixture_delivery_schedule where release_id=%s and fixture_id=102",
+                 (scoreboard["release_id"],)) == [(1, 0)]
+
+    halftime_only = core_write(db, fixture_id=102, home_ht_score=1, away_ht_score=0)
+    with psycopg2.connect(DATABASE_URL) as conn:
+        upsert_fixture_core(conn, [halftime_only])
     assert run(*args)["skip_reason"] == "no_pending_source_revision"
 
 
