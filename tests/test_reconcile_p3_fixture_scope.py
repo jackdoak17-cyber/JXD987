@@ -1,6 +1,8 @@
 import json
 import sys
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
 import pytest
 
 from scripts import reconcile_p3_fixture_scope as scope
@@ -357,6 +359,58 @@ def test_reconcile_cap_blocks_provider_calls_for_mass_drift(monkeypatch, tmp_pat
     report = json.loads(report_path.read_text())
     assert report["reconcile_request_limit_exceeded"] is True
     assert report["provider_reconciled_count"] == 0
+
+
+@pytest.mark.parametrize("complete,populated,matching", [
+    (True, True, True),
+    (False, True, True),
+    (True, False, True),
+    (True, True, False),
+])
+def test_p3_frontier_recovery_requires_complete_and_exact_identity(monkeypatch, complete, populated, matching):
+    now = datetime.now(timezone.utc)
+    kickoff = now + timedelta(days=14)
+    ids = list(range(19727522, 19727563))
+    canonical = {
+        fixture_id: {
+            "fixture_id": fixture_id, "league_id": 12, "starting_at": kickoff,
+            "status": "NS", "status_code": "NS", "home_team_id": 31, "away_team_id": 32,
+            "home_score": None, "away_score": None, "home_ht_score": None, "away_ht_score": None,
+            "provider_placeholder": False, "provider_participant_placeholder": False,
+            "has_provider_scores": False,
+        } for fixture_id in ids
+    }
+    stored = {}
+    def collection(endpoint, *, params, includes, per_page, completion):
+        assert endpoint == f"fixtures/between/{kickoff.date()}/{kickoff.date()}"
+        assert params == {"filters": "fixtureLeagues:12"}
+        assert includes == ["participants", "scores", "state"]
+        assert per_page == 50
+        count = len(ids) if populated else len(ids) - 1
+        completion.update(page_count=1, rows=count, complete=False)
+        for fixture_id in ids[:count]:
+            yield {"id": fixture_id, "league_id": 12, "starting_at": kickoff.isoformat()}
+        completion["complete"] = complete
+
+    def store(raw):
+        fixture_id = raw["id"]
+        stored[fixture_id] = {**canonical[fixture_id], "raw_provider_fixture_id": fixture_id,
+                              "provider_observed_at": raw["_provider_observed_at"]}
+        if not matching:
+            stored[fixture_id]["home_team_id"] = 99
+
+    monkeypatch.setattr(scope, "read_local_identity_rows", lambda *_: stored)
+    session = Mock()
+    service = SimpleNamespace(client=SimpleNamespace(fetch_collection=collection), session=session,
+                              _store_fixture_raw=store)
+    if complete and populated and matching:
+        count, receipt = scope.recover_frontier(service, [12], ids, kickoff.date(), canonical, now)
+        assert count == 41 and receipt == {"page_count": 1, "rows": 41, "complete": True}
+        session.commit.assert_called_once_with()
+    else:
+        with pytest.raises(ValueError):
+            scope.recover_frontier(service, [12], ids, kickoff.date(), canonical, now)
+        session.commit.assert_not_called()
 
 
 def test_six_kickoff_conflicts_are_selected_without_unrelated_rows():
