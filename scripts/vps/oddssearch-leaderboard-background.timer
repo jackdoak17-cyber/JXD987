@@ -1,0 +1,9 @@
+[Unit]
+Description=Give wider OddsSearch cohorts a bounded slot between launch ticks
+
+[Timer]
+OnCalendar=*-*-* *:00/5:20 UTC
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
