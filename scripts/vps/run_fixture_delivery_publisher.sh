@@ -103,4 +103,34 @@ record_pipeline_job_run \
 if [[ "${publisher_status}" -eq 2 ]]; then
   exit 0
 fi
+
+recovery_core="${FIXTURE_DELIVERY_RECOVERY_CORE_WRAPPER:-}"
+if [[ "${publisher_status}" -eq 1 && "${recovery_core}" = /*/scripts/vps/run_p3_fixture_core.sh && -x "${recovery_core}" ]] &&
+  python - "${PIPELINE_EVIDENCE_FILE}" <<'PY'
+import json
+import sys
+from scripts.fixture_source_generation import is_recoverable_source_drift_report
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as report:
+        required = is_recoverable_source_drift_report(json.load(report))
+except (OSError, ValueError):
+    required = False
+raise SystemExit(0 if required else 1)
+PY
+then
+  # Keep the initial failure receipt. The pinned core job records its own
+  # independent source read-back and publication, using its own global lock.
+  if flock -n /var/lock/operations-certification-scheduler.lock \
+    flock -n /var/lock/operations-certification.lock \
+    env -u PIPELINE_EVIDENCE_FILE FIXTURE_CORE_LOCK_RETRY_ATTEMPTS=1 "${recovery_core}"; then
+    if [[ -n "${dirty_revision}" ]]; then
+      python scripts/fixture_delivery_dirty_state.py clear --expected-revision "${dirty_revision}" \
+        >/tmp/fixture_delivery_dirty_clear.json
+    fi
+    echo "Fixture delivery recovered from source drift through the pinned core job"
+    exit 0
+  fi
+  echo "Fixture source recovery did not finish; read the publisher and core job receipts" >&2
+fi
 exit "${publisher_status}"

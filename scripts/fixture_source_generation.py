@@ -31,6 +31,8 @@ SOURCE_JOB_IDS = {
 }
 REVISION_JOB_ID = "run_fixture_core_source_revision"
 REVISION_WRITERS = {"fixture_core_export", "fixture_quarantine_recovery", "fixture_provider_postponement"}
+SOURCE_UNVERIFIED_PREFIX = "fixture source generation is unverified: "
+SOURCE_HASH_DRIFT = "source changed after generation verification"
 IDENTITY_FIELDS = ("id", "league_id", "season_id", "starting_at", "home_team_id", "away_team_id")
 CORE_FIELDS = (
     "id", "league_id", "season_id", "starting_at", "status", "status_code",
@@ -41,6 +43,19 @@ HIDDEN_STATUSES = {
     "POST", "POSTP", "POSTPONED", "CANCL", "CANCELLED", "CANCELED",
     "ABANDONED", "SUSPENDED", "INTERRUPTED",
 }
+
+
+def is_recoverable_source_drift_report(report: Any) -> bool:
+    """Re-fetch complete source only for a publisher's verified hash mismatch."""
+    if not isinstance(report, dict) or (
+        report.get("published") is not False
+        or report.get("stage") != "source_freshness"
+        or report.get("error_class") != "RuntimeError"
+    ):
+        return False
+    error = report.get("error")
+    return (isinstance(error, str) and error.startswith(SOURCE_UNVERIFIED_PREFIX)
+            and SOURCE_HASH_DRIFT in error.removeprefix(SOURCE_UNVERIFIED_PREFIX).split("; "))
 
 
 def instant(value: Any) -> datetime:
@@ -297,7 +312,7 @@ def verified_snapshot(cur, candidate, rows):
     if (digest != expected_digest or identity_digest(normalized) != candidate["identity_sha256"]
             or len(rows) != candidate.get("source_rows")
             or dense_scopes(rows, candidate["requested_start"], candidate["requested_end"], candidate["leagues"]) != candidate.get("scopes")):
-        raise ValueError("source changed after generation verification")
+        raise ValueError(SOURCE_HASH_DRIFT)
     return normalized, digest, revision
 
 
@@ -410,7 +425,7 @@ def select_generation(cur, requested_start: datetime, requested_end: datetime, l
             }
         except (ValueError, KeyError, TypeError) as error:
             failures.append(str(error))
-    raise RuntimeError("fixture source generation is unverified: " + ("; ".join(dict.fromkeys(failures)) or "no compatible complete source generation"))
+    raise RuntimeError(SOURCE_UNVERIFIED_PREFIX + ("; ".join(dict.fromkeys(failures)) or "no compatible complete source generation"))
 
 
 def main() -> int:
