@@ -26,6 +26,7 @@ from psycopg2.extensions import parse_dsn
 from psycopg2.extras import Json, execute_values
 from scripts.fixture_placeholder_policy import expected_unresolved_placeholder
 from scripts.fixture_odds_receipts import record_receipt, require_matching_receipt
+from scripts.fixture_source_generation import REVISION_JOB_ID, instant
 
 
 LOG = logging.getLogger("refresh_fixture_delivery")
@@ -676,6 +677,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Guarded publisher only: skip when the latest complete publication is newer than this many seconds.",
     )
+    parser.add_argument(
+        "--on-source-revision",
+        action="store_true",
+        help="Only start a guarded build when the published source has a pending status revision.",
+    )
     return parser
 
 
@@ -889,6 +895,33 @@ def current_resolved_publication_state(cur) -> dict[str, Any] | None:
     }
 
 
+def pending_source_revision(cur, current: dict[str, Any] | None) -> bool:
+    evidence = (current or {}).get("metadata", {}).get("last_source_freshness_evidence") or {}
+    revision = evidence.get("source_revision") or {}
+    observed_at = revision.get("recorded_at") or evidence.get("verified_at")
+    if not observed_at:
+        return False
+    cutoff = instant(observed_at)
+    cur.execute(
+        """
+        select exists (
+            select 1 from operations.pipeline_job_runs
+             where job_id = %s and status = 'success'
+               and finished_at >= %s
+               and evidence ? 'fixture_source_revision'
+               and (evidence->'fixture_source_revision'->'status_changes') is distinct from '[]'::jsonb
+               and (finished_at > %s or (
+                    evidence->'fixture_source_revision'->>'generation_id' = %s
+                    and (evidence->'fixture_source_revision'->>'sequence')::bigint > %s
+               ))
+        )
+        """,
+        (REVISION_JOB_ID, cutoff, cutoff, evidence.get("generation_id"),
+         revision.get("sequence", 0 if not revision else None)),
+    )
+    return bool(cur.fetchone()[0])
+
+
 def publication_skip_reason(
     current: dict[str, Any] | None,
     candidate_evidence: dict[str, Any],
@@ -896,6 +929,7 @@ def publication_skip_reason(
     *,
     guarded: bool,
     min_interval_seconds: int,
+    material_source_revision_pending: bool = False,
     now: datetime | None = None,
 ) -> str | None:
     """Decide only from the committed current release while owning the lock."""
@@ -933,6 +967,7 @@ def publication_skip_reason(
     )
     if (
         guarded
+        and not material_source_revision_pending
         and min_interval_seconds > 0
         and isinstance(existing_evidence, dict)
         and existing_evidence.get("verified_at")
@@ -1977,12 +2012,21 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         return report
 
     assess_only = bool(getattr(args, "assess_only", False))
+    revision_only = bool(getattr(args, "on_source_revision", False))
+    if revision_only and (assess_only or not args.skip_if_publication_active):
+        raise ValueError("source-revision mode requires guarded publication")
     allow_degraded = bool(getattr(args, "allow_degraded_components", False))
     unavailable_components: dict[str, dict[str, Any]] = {}
     conn = connection()
     conn.set_session(isolation_level="REPEATABLE READ", readonly=assess_only, autocommit=False)
     release_id: str | None = None
     try:
+        if revision_only:
+            with conn.cursor() as cur:
+                cur.execute("set local statement_timeout = '3s'")
+                if not pending_source_revision(cur, current_publication_guard_state(cur)):
+                    return guarded_skip_report(report, "no_pending_source_revision")
+            conn.rollback()
         if not assess_only:
             with conn.cursor() as cur:
                 if args.skip_if_publication_active:
@@ -2021,12 +2065,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             pin_expires_at = bounded_release_pin_expires_at(source_freshness)
             report["pin_expires_at"] = pin_expires_at.isoformat()
             current_publication = current_publication_guard_state(cur)
+            # Recheck after obtaining publication ownership. The early signal
+            # schedules work only. Exact source proof still governs the build.
+            pending_revision = bool(args.skip_if_publication_active) and pending_source_revision(cur, current_publication)
+            if revision_only and not pending_revision:
+                return guarded_skip_report(report, "no_pending_source_revision")
+            if pending_revision:
+                report["material_source_revision_pending"] = True
             skip_reason = publication_skip_reason(
                 current_publication,
                 source_freshness,
                 pin_expires_at,
                 guarded=bool(args.skip_if_publication_active) and not assess_only,
                 min_interval_seconds=max(int(args.min_publish_interval_seconds or 0), 0),
+                material_source_revision_pending=pending_revision,
             )
             if skip_reason and not assess_only:
                 return guarded_skip_report(
@@ -2243,6 +2295,8 @@ def main() -> int:
             except Exception:
                 LOG.exception("could not persist fixture delivery report")
     if report.get("skipped"):
+        if report.get("skip_reason") == "no_pending_source_revision":
+            return 3
         LOG.info("fixtures delivery refresh skipped: %s", json.dumps(report, default=str))
         return 2
     LOG.info("fixtures delivery refresh complete: %s", json.dumps(report, default=str))

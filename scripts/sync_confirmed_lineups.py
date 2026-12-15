@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import argparse
 import logging
+from contextlib import closing
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Sequence, Set
 
+from psycopg2 import connect
+from psycopg2.extras import execute_values
 from sqlalchemy import text
 
 from export_to_supabase import (
     FIXTURE_CORE_TABLES,
+    SUPABASE_DB_URL,
     delete_fixture_rows,
     ensure_tables_exist,
     fetch_players,
@@ -136,7 +140,8 @@ def sync_confirmed_lineups(fixture_ids: Sequence[int]) -> tuple[List[int], List[
             log.warning("Confirmed lineup fetch failed for fixture %s: %s", fixture_id, exc)
             continue
         data = payload.get("data") or {}
-        if not data:
+        if not isinstance(data, dict) or type(data.get("id")) is not int or data["id"] != fixture_id:
+            log.warning("Confirmed lineup fetch returned missing or mismatched fixture %s", fixture_id)
             continue
         checked_ids.append(fixture_id)
         if not _extract_lineup_confirmed(data):
@@ -235,6 +240,26 @@ def fetch_fixture_players_by_ids(conn, fixture_ids: Sequence[int]) -> List[Dict]
     ]
 
 
+def clear_unconfirmed_lineups(fixtures: Sequence[Dict], dry_run: bool) -> None:
+    if not fixtures or dry_run:
+        return
+    if not SUPABASE_DB_URL:
+        raise RuntimeError("Lineup confirmation updates require PostgreSQL")
+    rows = [(row["id"], row["league_id"], row["season_id"], row["starting_at"],
+             row["home_team_id"], row["away_team_id"]) for row in fixtures]
+    with closing(connect(SUPABASE_DB_URL, connect_timeout=20)) as target, target, target.cursor() as cur:
+        execute_values(cur, """
+            update public.fixtures f
+               set lineup_confirmed = false
+              from (values %s) as checked(id, league_id, season_id, starting_at, home_team_id, away_team_id)
+             where f.id = checked.id
+               and (f.league_id, f.season_id, f.starting_at, f.home_team_id, f.away_team_id)
+                   = (checked.league_id, checked.season_id, checked.starting_at::timestamp at time zone 'UTC',
+                      checked.home_team_id, checked.away_team_id)
+               and f.lineup_confirmed is distinct from false
+        """, rows)
+
+
 def export_confirmed_lineups(
     checked_fixture_ids: Sequence[int],
     confirmed_fixture_ids: Sequence[int],
@@ -250,10 +275,13 @@ def export_confirmed_lineups(
     fixtures = fetch_fixtures_by_ids(conn, checked_fixture_ids)
     if not fixtures:
         return
+    confirmed_ids = set(confirmed_fixture_ids)
+    confirmed_fixtures = [row for row in fixtures if row["id"] in confirmed_ids]
+    unconfirmed_fixtures = [row for row in fixtures if row["id"] not in confirmed_ids]
     team_ids = sorted(
         {
             int(team_id)
-            for fixture in fixtures
+            for fixture in confirmed_fixtures
             for team_id in (fixture.get("home_team_id"), fixture.get("away_team_id"))
             if isinstance(team_id, int) and team_id > 0
         }
@@ -280,7 +308,10 @@ def export_confirmed_lineups(
     if confirmed_fixture_ids:
         delete_fixture_rows("fixture_players", confirmed_fixture_ids, dry_run)
     upsert_table("teams", teams, "id", dry_run)
-    upsert_table("fixtures", fixtures, "id", dry_run)
+    # An unconfirmed response updated only the local confirmation flag.
+    # Its SQLite core fields can predate a newer canonical provider reading.
+    upsert_table("fixtures", confirmed_fixtures, "id", dry_run)
+    clear_unconfirmed_lineups(unconfirmed_fixtures, dry_run)
     if players:
         upsert_table("players", players, "id", dry_run)
     if fixture_players:

@@ -32,6 +32,10 @@ class FixedDatetime(datetime, metaclass=FixedDatetimeMeta):
     def now(cls, tz=None):
         return NOW if tz is not None else NOW.replace(tzinfo=None)
 
+    @classmethod
+    def utcnow(cls):
+        return NOW.replace(tzinfo=None)
+
 
 @pytest.fixture(scope="module")
 def db():
@@ -49,7 +53,11 @@ def db():
                 finished_at timestamptz, duration_ms integer, release_id text, evidence_summary text,
                 evidence jsonb not null default '{}'::jsonb check(jsonb_typeof(evidence)='object')
             );
-            create table fixture_stats_quality_exclusions(fixture_id bigint primary key, exclusion_type text, evidence jsonb);
+            create table fixture_stats_quality_exclusions(
+                fixture_id bigint primary key, league_id bigint, season_id bigint,
+                exclusion_type text, reason text, source text, evidence jsonb,
+                next_review_at timestamptz, last_checked_at timestamptz, updated_at timestamptz
+            );
             create table leagues(id bigint primary key, name text, image_path text);
             create table teams(id bigint primary key, name text, short_code text, image_path text);
             create table fixtures(
@@ -57,6 +65,7 @@ def db():
                 league_id bigint, season_id bigint, home_team_id bigint, away_team_id bigint,
                 home_score integer, away_score integer, home_ht_score integer, away_ht_score integer,
                 provider_placeholder boolean, provider_participant_placeholder boolean, provider_observed_at timestamptz,
+                lineup_confirmed boolean,
                 updated_at timestamptz default now()
             );
             create table fixture_delivery_releases(
@@ -417,6 +426,83 @@ def core_write(db, fixture_id=101, **changes):
     with db.cursor() as cur:
         rows = generation.read_source(cur,str(START),str(END),[8,82,779])
     return {**next(row for row in rows if row["id"]==fixture_id), **changes}
+
+
+def test_revision_publisher_retries_contention_and_postponed_reversal(db, monkeypatch):
+    from scripts.export_to_supabase import upsert_fixture_core
+
+    monkeypatch.setattr(generation, "datetime", FixedDatetime)
+    args = ("--on-source-revision", "--skip-if-publication-active",
+            "--min-publish-interval-seconds", "3600")
+    baseline = run()
+    assert run(*args)["skip_reason"] == "no_pending_source_revision"
+
+
+    def write_status(status, code):
+        row = core_write(db, status=status, status_code=code)
+        with psycopg2.connect(DATABASE_URL) as conn:
+            upsert_fixture_core(conn, [row])
+
+    write_status("POST", "POSTPONED")
+    with psycopg2.connect(DATABASE_URL) as active, active.cursor() as cur:
+        publisher.lock_refresh_publication_session(cur)
+        assert run(*args)["skip_reason"] == "publication_active"
+        cur.execute("select pg_advisory_unlock_all()")
+
+    with patch.object(publisher, "write_metrics", side_effect=RuntimeError("injected failure")):
+        with pytest.raises(RuntimeError, match="injected failure"):
+            run(*args)
+    assert query(db, "select release_id::text from fixture_delivery_current_publication") == [(baseline["release_id"],)]
+
+    postponed = run(*args)
+    assert postponed["published"]
+    assert postponed["material_source_revision_pending"]
+    assert query(db, "select status from fixture_delivery_schedule where release_id=%s and fixture_id=101",
+                 (postponed["release_id"],)) == []
+    assert run(*args)["skip_reason"] == "no_pending_source_revision"
+
+    write_status("1ST", "INPLAY_1ST_HALF")
+    resumed = run(*args)
+    assert resumed["published"] and resumed["release_id"] != postponed["release_id"]
+    assert query(db, "select status from fixture_delivery_schedule where release_id=%s and fixture_id=101",
+                 (resumed["release_id"],)) == [("1ST",)]
+    assert run(*args)["skip_reason"] == "no_pending_source_revision"
+
+    score_only = core_write(db, home_score=1, away_score=0)
+    with psycopg2.connect(DATABASE_URL) as conn:
+        upsert_fixture_core(conn, [score_only])
+    assert run(*args)["skip_reason"] == "no_pending_source_revision"
+
+
+def test_unconfirmed_lineup_export_cannot_replay_stale_core_status(db, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from scripts import sync_confirmed_lineups as lineups
+
+    query(db, "update fixtures set lineup_confirmed=true where id in (101,102) returning id")
+    current = core_write(db)
+    stale_postponement = {**current, "status": "POST", "status_code": "POSTPONED", "lineup_confirmed": False}
+    rescheduled = core_write(db, fixture_id=102)
+    rescheduled["starting_at"] -= timedelta(hours=1)
+    rows = [stale_postponement, rescheduled]
+    for row in rows:
+        row["starting_at"] = row["starting_at"].replace(tzinfo=None).isoformat()
+
+    monkeypatch.setattr(lineups, "SUPABASE_DB_URL", DATABASE_URL)
+    monkeypatch.setattr(lineups, "require_env", lambda _: None)
+    monkeypatch.setattr(lineups, "get_conn", lambda: None)
+    monkeypatch.setattr(lineups, "ensure_tables_exist", lambda *_: None)
+    monkeypatch.setattr(lineups, "fetch_fixtures_by_ids", lambda *_: rows)
+    monkeypatch.setattr(lineups, "fetch_teams", lambda *_: [])
+    monkeypatch.setattr(lineups, "fetch_fixture_players_by_ids", lambda *_: [])
+    monkeypatch.setattr(lineups, "fetch_players", lambda *_: [])
+    with patch.object(lineups, "upsert_table") as upsert:
+        lineups.export_confirmed_lineups([101, 102], [], dry_run=False)
+        upsert.assert_any_call("fixtures", [], "id", False)
+    assert query(db, "select id,status,lineup_confirmed from fixtures where id in (101,102) order by id") == [
+        (101, "NS", False), (102, "NS", True),
+    ]
 
 
 def test_unproven_score_drift_cannot_be_laundered_by_a_later_legitimate_export(db,monkeypatch):

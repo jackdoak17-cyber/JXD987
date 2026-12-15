@@ -38,7 +38,19 @@ export FIXTURE_DELIVERY_SOURCE_MAX_AGE_MINUTES="${FIXTURE_DELIVERY_SOURCE_MAX_AG
 export FIXTURE_DELIVERY_DIRTY_STATE_PATH="${FIXTURE_DELIVERY_DIRTY_STATE_PATH:-/var/lib/oddssearch/fixture-delivery/dirty-state.json}"
 export FIXTURE_DELIVERY_PUBLISH_MIN_INTERVAL_SECONDS="${FIXTURE_DELIVERY_PUBLISH_MIN_INTERVAL_SECONDS:-3600}"
 export FIXTURE_DELIVERY_PUBLISHER_MAX_RUNTIME_SECONDS="${FIXTURE_DELIVERY_PUBLISHER_MAX_RUNTIME_SECONDS:-1800}"
-export PIPELINE_EVIDENCE_FILE="${PIPELINE_EVIDENCE_FILE:-/tmp/fixture_delivery_publisher_report.json}"
+report_name=fixture_delivery_publisher_report
+if [[ "$#" -eq 1 && "$1" == "--on-source-revision" ]]; then
+  report_name=fixture_delivery_revision_publisher_report
+elif [[ "$#" -ne 0 ]]; then
+  echo "Usage: $0 [--on-source-revision]" >&2
+  exit 1
+fi
+export PIPELINE_EVIDENCE_FILE="${PIPELINE_EVIDENCE_FILE:-/tmp/${report_name}.json}"
+
+# The PostgreSQL lock protects publication, including callers on other hosts.
+# This host lock also protects shared wrapper evidence and dirty-state receipts.
+exec 9>"${FIXTURE_DELIVERY_PUBLISHER_LOCK_FILE:-/var/lock/oddssearch-fixture-delivery-publisher.lock}"
+flock --nonblock 9 || exit 0
 
 cd "${REPO_ROOT}"
 source .venv/bin/activate
@@ -51,10 +63,12 @@ RUN_STARTED_EPOCH="$(date -u +%s)"
 rm -f "${PIPELINE_EVIDENCE_FILE}"
 
 if python scripts/fixture_delivery_dirty_state.py status > /tmp/fixture_delivery_dirty_status.json; then
-  python scripts/fixture_delivery_dirty_state.py attempt >/tmp/fixture_delivery_dirty_attempt.json
+  if [[ "$#" -eq 0 ]]; then
+    python scripts/fixture_delivery_dirty_state.py attempt >/tmp/fixture_delivery_dirty_attempt.json
+  fi
   dirty_revision="$(python3 - <<'PY'
 import json
-with open('/tmp/fixture_delivery_dirty_attempt.json', encoding='utf-8') as handle:
+with open('/tmp/fixture_delivery_dirty_status.json', encoding='utf-8') as handle:
     payload = json.load(handle)
 print(int(payload['state']['revision']))
 PY
@@ -71,7 +85,7 @@ if timeout --signal=TERM --kill-after=5s "${FIXTURE_DELIVERY_PUBLISHER_MAX_RUNTI
     --leagues "${STATS_LEAGUES}" \
     --report-out "${PIPELINE_EVIDENCE_FILE}" \
     --skip-if-publication-active \
-    --min-publish-interval-seconds "${FIXTURE_DELIVERY_PUBLISH_MIN_INTERVAL_SECONDS}"; then
+    --min-publish-interval-seconds "${FIXTURE_DELIVERY_PUBLISH_MIN_INTERVAL_SECONDS}" "$@"; then
   if [[ -n "${dirty_revision}" ]]; then
     python scripts/fixture_delivery_dirty_state.py clear \
       --expected-revision "${dirty_revision}" \
@@ -80,7 +94,10 @@ if timeout --signal=TERM --kill-after=5s "${FIXTURE_DELIVERY_PUBLISHER_MAX_RUNTI
   publisher_status=0
 else
   publisher_status=$?
-  if [[ "${publisher_status}" -eq 2 ]]; then
+  if [[ "$#" -eq 1 && "${publisher_status}" -eq 3 ]]; then
+    # Idle revision checks do not generate a full pipeline receipt.
+    exit 0
+  elif [[ "${publisher_status}" -eq 2 ]]; then
     # Guarded skip: no duplicate build, recent enough publication, or another publisher active.
     true
   else
@@ -105,7 +122,7 @@ if [[ "${publisher_status}" -eq 2 ]]; then
 fi
 
 recovery_core="${FIXTURE_DELIVERY_RECOVERY_CORE_WRAPPER:-}"
-if [[ "${publisher_status}" -eq 1 && "${recovery_core}" = /*/scripts/vps/run_p3_fixture_core.sh && -x "${recovery_core}" ]] &&
+if [[ "$#" -eq 0 && "${publisher_status}" -eq 1 && "${recovery_core}" = /*/scripts/vps/run_p3_fixture_core.sh && -x "${recovery_core}" ]] &&
   python - "${PIPELINE_EVIDENCE_FILE}" <<'PY'
 import json
 import sys

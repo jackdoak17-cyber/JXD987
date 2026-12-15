@@ -226,6 +226,7 @@ class FixtureDeliveryReleaseContractTests(unittest.TestCase):
         now = datetime.now(UTC)
         conn = MagicMock()
         cursor = Mock()
+        cursor.fetchone.return_value = (False,)
         conn.cursor.return_value.__enter__.return_value = cursor
         stale_after_lock = {
             "release_id": "just-renewed",
