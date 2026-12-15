@@ -644,6 +644,14 @@ def candidate_target_fixture_ids(
     if requested == 0:
         return []
 
+    # Discovery can prove an old postponement is now FT without granting
+    # score or detail acceptance. Let its first valid detail read use the
+    # normal bounded live queue instead of competing with historical retries.
+    reopened = f"""(d.status = 'excluded' and exists (
+        select 1 from public.fixture_stats_quality_exclusions x
+         where x.fixture_id = f.id and {rediscovered_postponement_sql()}
+    ))"""
+
     def fetch_candidates(
         target_conn: Any,
         extra_clause: str,
@@ -708,6 +716,7 @@ def candidate_target_fixture_ids(
                        in ('FT','AET','FT_PEN','FT-PEN','FTP','AFTER_PENALTIES','FINISHED','ENDED')
                    and (
                      d.fixture_id is null
+                     or {reopened}
                      or (
                        d.status = 'provider_pending'
                        and d.accepted_snapshot_id is null
@@ -744,6 +753,7 @@ def candidate_target_fixture_ids(
                  order by case
                             when finish.finished_at <= now() - interval '45 minutes' then 0
                             when d.fixture_id is null then 1
+                            when {reopened} then 1
                             else 2
                           end,
                           finish.finished_at,
@@ -843,6 +853,7 @@ def candidate_target_fixture_ids(
                        in ('FT','AET','FT_PEN','FT-PEN','FTP','AFTER_PENALTIES','FINISHED','ENDED')
                    and (
                      d.status is null
+                     or {reopened}
                      or (
                        d.status = 'export_failed'
                        and f.league_id in (8,9,82,301,384,564)
