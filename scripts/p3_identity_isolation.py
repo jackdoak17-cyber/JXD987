@@ -17,6 +17,9 @@ MAX_SOURCE_AGE = timedelta(minutes=30)
 MAX_REPORT_AGE = timedelta(hours=6)
 MAX_EVENT_DRIFT = timedelta(hours=3)  # config/odds_api_matcher_contract.json
 RECOVERY_CONTRACT_VERSION = 1
+MAX_RECONCILE_IDS = 25
+MAX_FRONTIER_ROWS = 100
+MAX_FRONTIER_PAGES = 3
 
 
 def scope_sha256(scope: dict) -> str:
@@ -31,6 +34,8 @@ def scope_sha256(scope: dict) -> str:
         "recovered_missing_fixtures": scope.get("recovered_missing_fixtures"),
         "final_source_fixture_count": scope.get("final_source_fixture_count"),
     }
+    if scope.get("frontier_collection") is not None:
+        payload["frontier_collection"] = scope["frontier_collection"]
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -42,7 +47,7 @@ def _instant(value: object) -> datetime:
 
 
 def verified_missing_recovery(evidence: dict, now: datetime) -> bool:
-    """Prove one initially absent SQLite fixture came from this exact by-ID fetch."""
+    """Prove one initially absent SQLite fixture came from this exact provider observation."""
     try:
         fixture_id = evidence["fixture_id"]
         source, provider = evidence["source"], evidence["provider"]
@@ -62,6 +67,26 @@ def verified_missing_recovery(evidence: dict, now: datetime) -> bool:
             and abs(source_start - provider_start) <= timedelta(seconds=1)
             and started <= observed <= completed <= now
             and now - observed <= MAX_PENDING_REFRESH_AGE
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def verified_frontier_collection(scope: dict, source_at: datetime) -> bool:
+    receipt = scope.get("frontier_collection")
+    if not isinstance(receipt, dict) or receipt.get("complete") is not True:
+        return False
+    ids, starts = scope["initial_missing_fixture_ids"], scope["canonical_initial_missing_starting_at"]
+    page_count, rows = receipt.get("page_count"), receipt.get("rows")
+    try:
+        frontier = (source_at + timedelta(days=14)).date()
+        return (
+            receipt.get("date") == frontier.isoformat()
+            and MAX_RECONCILE_IDS < len(ids) <= MAX_FRONTIER_ROWS
+            and type(page_count) is int and 1 <= page_count <= MAX_FRONTIER_PAGES
+            and type(rows) is int and len(ids) <= rows <= MAX_FRONTIER_ROWS
+            and len(ids) == scope["reconcile_request_count"]
+            and all(_instant(starts[str(fixture_id)]).date() == frontier for fixture_id in ids)
         )
     except (KeyError, TypeError, ValueError):
         return False
@@ -105,10 +130,12 @@ def certify(report: dict, scope: dict, now: datetime) -> list[dict]:
             or type(scope.get("reconcile_request_count")) is not int
             or type(scope.get("provider_reconciled_count")) is not int
             or scope["provider_reconciled_count"] != scope["reconcile_request_count"]
-            or scope["reconcile_request_count"] > scope.get("reconcile_request_limit", 25)
             or {row.get("fixture_id") for row in recovered if isinstance(row, dict)} != set(initial_missing)
             or len(recovered) != len(initial_missing)):
         raise ValueError("P3 recovered source scope is unverified")
+    if scope["reconcile_request_count"] > MAX_RECONCILE_IDS or scope.get("frontier_collection") is not None:
+        if not verified_frontier_collection(scope, source_at):
+            raise ValueError("P3 frontier collection proof is invalid")
     for evidence in recovered:
         if not isinstance(evidence, dict) or not verified_missing_recovery(evidence, source_at):
             raise ValueError("P3 recovered fixture lacks exact provider proof")

@@ -2,8 +2,9 @@
 """Bring P3's separate SQLite fixture copy up to canonical provider evidence.
 
 Missing identities, kickoffs that change P3 ownership, and outdated placeholder
-evidence are fetched by ID from SportMonks under the existing SQLite writer
-lock. Other kickoff differences are reported for the stage date guard.
+evidence are fetched by ID under the existing SQLite writer lock. When a full
+UTC day enters the forward edge at once, use one complete provider collection
+for that day and retain the same fixture-level recovery proof.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import psycopg2
@@ -19,12 +20,16 @@ from sqlalchemy import create_engine
 
 from jxd import SportMonksClient, SyncService
 from jxd.db import get_session, _db_path
+from jxd.sportmonks_client import SportMonksError
 from scripts.validate_moneyline_coverage import HIDDEN_FIXTURE_STATUSES, get_db_url
 from scripts.fixture_placeholder_policy import MAX_EVIDENCE_AGE, expected_unresolved_placeholder, resolved_provider_identity
 from scripts.export_to_supabase import extract_half_time_scores
-from scripts.p3_identity_isolation import RECOVERY_CONTRACT_VERSION, verified_missing_recovery
+from scripts.p3_identity_isolation import (
+    MAX_FRONTIER_PAGES, MAX_FRONTIER_ROWS, MAX_RECONCILE_IDS,
+    RECOVERY_CONTRACT_VERSION, verified_missing_recovery,
+)
 
-MAX_RECONCILE_IDS = 25
+FIXTURE_INCLUDES = ["participants", "scores", "state"]
 KICKOFF_TOLERANCE = timedelta(seconds=1)
 
 
@@ -80,6 +85,46 @@ def _p3_time(kickoff: datetime | None, now: datetime) -> bool:
     return kickoff is not None and timedelta(hours=24) < kickoff - now <= timedelta(days=14)
 
 
+def recover_frontier(service, league_ids: list[int], fixture_ids: list[int], frontier: date,
+                     canonical_rows: dict[int, dict], fetch_started_at: datetime) -> tuple[int, dict]:
+    """Read one complete collection before changing any local fixture."""
+    completion = {}
+    scope = set(fixture_ids)
+    fetched = {}
+    for raw in service.client.fetch_collection(
+        f"fixtures/between/{frontier.isoformat()}/{frontier.isoformat()}",
+        params={"filters": f"fixtureLeagues:{','.join(map(str, league_ids))}"},
+        includes=FIXTURE_INCLUDES,
+        per_page=50,
+        completion=completion,
+    ):
+        kickoff = _observed(raw.get("starting_at"))
+        fixture_id = raw.get("id")
+        if (completion["page_count"] > MAX_FRONTIER_PAGES or completion["rows"] > MAX_FRONTIER_ROWS
+                or type(fixture_id) is not int or raw.get("league_id") not in league_ids
+                or kickoff is None or kickoff.date() != frontier):
+            raise ValueError("P3 frontier collection exceeded or contradicted its bounded scope")
+        if fixture_id in scope:
+            fetched[fixture_id] = raw
+    if (completion.get("complete") is not True or completion["page_count"] > MAX_FRONTIER_PAGES
+            or completion["rows"] > MAX_FRONTIER_ROWS or set(fetched) != scope):
+        raise ValueError("P3 frontier collection did not prove all requested fixture identities")
+
+    observed_at = datetime.now(timezone.utc).isoformat()
+    for fixture_id in fixture_ids:
+        service._store_fixture_raw({**fetched[fixture_id], "_provider_observed_at": observed_at})
+    service.session.flush()
+    rows = read_local_identity_rows(service.session.connection().connection.driver_connection, fixture_ids)
+    verified_at = datetime.now(timezone.utc)
+    if not all(verified_missing_recovery(
+        recovery_evidence(fixture_id, canonical_rows.get(fixture_id), rows.get(fixture_id), fetch_started_at, verified_at),
+        verified_at,
+    ) for fixture_id in fixture_ids):
+        raise ValueError("P3 frontier fixture did not match its canonical provider identity")
+    service.session.commit()
+    return len(fetched), completion
+
+
 def kickoff_drift_ids(source: dict[int, datetime | None],
                       local: dict[int, datetime | None], now: datetime) -> list[int]:
     """Refresh only kickoff differences that change P3 ownership."""
@@ -126,10 +171,14 @@ def local_identity_rows(db_path: str, ids: list[int]) -> dict[int, dict]:
     if not ids:
         return {}
     with sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True) as conn:
-        rows = conn.execute(
-            f"select id, league_id, starting_at, status, status_code, home_team_id, away_team_id, "
-            f"home_score, away_score, extra from fixtures where id in ({','.join('?' for _ in ids)})", ids
-        ).fetchall()
+        return read_local_identity_rows(conn, ids)
+
+
+def read_local_identity_rows(conn, ids: list[int]) -> dict[int, dict]:
+    rows = conn.execute(
+        f"select id, league_id, starting_at, status, status_code, home_team_id, away_team_id, "
+        f"home_score, away_score, extra from fixtures where id in ({','.join('?' for _ in ids)})", ids
+    ).fetchall()
     result = {}
     for row in rows:
         try:
@@ -157,6 +206,19 @@ def local_identity_rows(db_path: str, ids: list[int]) -> dict[int, dict]:
             "has_provider_scores": bool(extra.get("scores")),
         }
     return result
+
+
+def recovery_evidence(fixture_id, source_row, local_row, fetch_started_at, fetch_completed_at):
+    if source_row is None or local_row is None:
+        return {}
+    local_start = _observed(local_row.get("starting_at"))
+    return {
+        "fixture_id": fixture_id,
+        "source": {key: value.isoformat() if isinstance(value, datetime) else value for key, value in source_row.items()},
+        "provider": {**local_row, "starting_at": local_start.isoformat() if local_start else None},
+        "fetch_started_at": fetch_started_at.isoformat(),
+        "fetch_completed_at": fetch_completed_at.isoformat(),
+    }
 
 
 def local_placeholder_evidence(db_path: str, ids: list[int]) -> dict[int, tuple[bool, datetime | None]]:
@@ -257,24 +319,42 @@ def main() -> int:
     fetch_started_at = None
     fetch_completed_at = None
     over_budget = len(requested) > MAX_RECONCILE_IDS
-    if requested and not over_budget:
+    frontier = (now + timedelta(days=args.days_forward)).date()
+    frontier_allowed = (
+        args.days_forward == 14 and over_budget and requested == missing and len(missing) <= MAX_FRONTIER_ROWS
+        and all(source_kickoffs[fixture_id] is not None
+                and source_kickoffs[fixture_id].date() == frontier for fixture_id in missing)
+    )
+    frontier_receipt = None
+    frontier_failed = False
+    if requested and (not over_budget or frontier_allowed):
         engine = create_engine(f"sqlite:///{Path(_db_path()).resolve()}", future=True)
         session = get_session(engine)
         try:
             service = SyncService(SportMonksClient(), session)
             service.ensure_schema()
             fetch_started_at = datetime.now(timezone.utc)
-            reconciled = service.reconcile_fixtures(
-                requested, includes=["participants", "scores", "state"],
-                require_exact_id=True, mark_provider_observed=True,
-            )
+            if frontier_allowed:
+                try:
+                    reconciled, completion = recover_frontier(
+                        service, league_ids, requested, frontier, source_placeholder_rows, fetch_started_at,
+                    )
+                    frontier_receipt = {"date": frontier.isoformat(), **completion}
+                except (ValueError, SportMonksError):
+                    session.rollback()
+                    frontier_failed = True
+            else:
+                reconciled = service.reconcile_fixtures(
+                    requested, includes=FIXTURE_INCLUDES,
+                    require_exact_id=True, mark_provider_observed=True,
+                )
             fetch_completed_at = datetime.now(timezone.utc)
         finally:
             session.close()
             engine.dispose()
     final_local_ids = local_ids(_db_path(), source_ids)
     unresolved = sorted(set(source_ids) - final_local_ids)
-    provider_refresh_incomplete = over_budget or reconciled != len(requested)
+    provider_refresh_incomplete = reconciled != len(requested)
     local_after = local_kickoffs(_db_path(), source_ids)
     unresolved_kickoffs = sorted(set(kickoff_drift_ids(source_kickoffs, local_after, now)) | {
         fixture_id for fixture_id in drift
@@ -292,22 +372,10 @@ def main() -> int:
     recovered_missing = []
     unverified_recovered = []
     for fixture_id in missing:
-        source_row = source_placeholder_rows.get(fixture_id)
-        local_row = recovered_rows.get(fixture_id)
-        if source_row is None or local_row is None or fetch_started_at is None or fetch_completed_at is None:
-            unverified_recovered.append(fixture_id)
-            continue
-        normalized_provider = dict(local_row)
-        local_start = _observed(normalized_provider.get("starting_at"))
-        normalized_provider["starting_at"] = local_start.isoformat() if local_start else None
-        evidence = {
-            "fixture_id": fixture_id,
-            "source": {key: value.isoformat() if isinstance(value, datetime) else value
-                       for key, value in source_row.items()},
-            "provider": normalized_provider,
-            "fetch_started_at": fetch_started_at.isoformat(),
-            "fetch_completed_at": fetch_completed_at.isoformat(),
-        }
+        evidence = recovery_evidence(
+            fixture_id, source_placeholder_rows.get(fixture_id), recovered_rows.get(fixture_id),
+            fetch_started_at, fetch_completed_at,
+        )
         if verified_missing_recovery(evidence, report_at):
             recovered_missing.append(evidence)
         else:
@@ -350,7 +418,9 @@ def main() -> int:
         ],
         "reconcile_request_count": len(requested),
         "reconcile_request_limit": MAX_RECONCILE_IDS,
-        "reconcile_request_limit_exceeded": over_budget,
+        "reconcile_request_limit_exceeded": over_budget and frontier_receipt is None,
+        "frontier_collection": frontier_receipt,
+        "frontier_collection_failed": frontier_failed,
         "provider_reconciled_count": reconciled,
         "provider_refresh_incomplete": provider_refresh_incomplete,
         "unresolved_fixture_ids": unresolved,

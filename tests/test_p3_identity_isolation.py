@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from scripts.p3_identity_isolation import POLICY_VERSION, certify, scope_sha256
+from scripts.p3_identity_isolation import POLICY_VERSION, certify, scope_sha256, verified_frontier_collection
 
 
 def evidence():
@@ -51,6 +51,25 @@ def evidence():
 def test_one_wrong_date_isolated_with_full_denominator():
     report, scope, now = evidence()
     assert [row["fixture_id"] for row in certify(report, scope, now)] == [1]
+
+
+def test_frontier_collection_must_prove_same_day_full_scope_within_budget():
+    _, scope, now = evidence()
+    ids = list(range(1000, 1041))
+    scope.update(
+        frontier_collection={"date": "2026-12-26", "complete": True, "page_count": 1, "rows": 41},
+        initial_missing_fixture_ids=ids,
+        canonical_initial_missing_starting_at={str(value): "2026-12-26T15:00:00Z" for value in ids},
+        reconcile_request_count=len(ids),
+    )
+    assert verified_frontier_collection(scope, now)
+    digest = scope_sha256(scope)
+    scope["frontier_collection"]["page_count"] = 4
+    assert not verified_frontier_collection(scope, now)
+    assert scope_sha256(scope) != digest
+    scope["frontier_collection"]["page_count"] = 1
+    scope["canonical_initial_missing_starting_at"]["1000"] = "2026-12-25T15:00:00Z"
+    assert not verified_frontier_collection(scope, now)
 
 
 @pytest.mark.parametrize("mutation", [
