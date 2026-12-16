@@ -1065,6 +1065,65 @@ def upsert_season_metadata(target_conn, rows: Sequence[Dict]) -> None:
         """, values, page_size=500)
 
 
+def confirmed_postponement_score(cur, fixture, quarantine_checked_at) -> bool:
+    """Corroborate the score independently of changes to optional match detail."""
+    from scripts.postmatch_fixture_detail_delivery import (
+        FINISHED_STATUSES, ProviderDetailIncompleteError, parse_iso,
+        revalidation_fixture_status, strict_status_identity,
+    )
+
+    statuses = {str(fixture.get(key) or "").upper() for key in ("status", "status_code")} - {""}
+    start = parse_iso(fixture.get("starting_at"))
+    expected = (fixture["home_score"], fixture["away_score"])
+    if (not statuses or not statuses <= FINISHED_STATUSES or not start or not quarantine_checked_at
+            or any(type(score) is not int or score < 0 for score in expected)):
+        return False
+    cutoff = max(start, quarantine_checked_at)
+    cur.execute("""select payload, fetched_at, last_seen_at
+                   from public.fixture_detail_snapshots
+                   where fixture_id = %s and last_seen_at > %s
+                   order by last_seen_at desc, id desc limit 2""", (fixture["id"], cutoff))
+    observations = {}
+    for payload, fetched_at, last_seen_at in cur.fetchall():
+        for observed_at in {fetched_at, last_seen_at}:
+            if observed_at > cutoff:
+                observations[observed_at] = payload
+    latest = sorted(observations, reverse=True)[:2]
+    if len(latest) != 2 or (latest[0] - latest[1]).total_seconds() < 60:
+        return False
+    identity = {key: fixture[key] for key in ("home_team_id", "away_team_id")}
+    identity["fixture_id"] = fixture["id"]
+    for observed_at in latest:
+        payload = observations[observed_at]
+        try:
+            strict_status_identity(payload, identity)
+            if (revalidation_fixture_status(payload) not in FINISHED_STATUSES
+                    or parse_iso(payload.get("starting_at")) != start
+                    or any(type(payload.get(key)) is not int or payload[key] != fixture.get(key)
+                           for key in ("league_id", "season_id"))):
+                return False
+        except (AttributeError, ProviderDetailIncompleteError, TypeError, ValueError):
+            return False
+        scores = {}
+        raw_scores = payload.get("scores")
+        if not isinstance(raw_scores, list):
+            return False
+        for entry in raw_scores:
+            if not isinstance(entry, dict) or entry.get("type_id") != 1525:
+                continue
+            value = entry.get("score")
+            side = value.get("participant") if isinstance(value, dict) else None
+            if (side not in ("home", "away") or side in scores
+                    or entry.get("participant_id") != identity[f"{side}_team_id"]
+                    or entry.get("fixture_id") != fixture["id"]
+                    or type(value.get("goals")) is not int or value["goals"] < 0):
+                return False
+            scores[side] = value["goals"]
+        if (scores.get("home"), scores.get("away")) != expected:
+            return False
+    return True
+
+
 def upsert_fixture_core(target_conn, rows: Sequence[Dict]) -> None:
     """Discovery updates identity/status, but cannot certify quarantined results."""
     from psycopg2 import sql
@@ -1081,9 +1140,9 @@ def upsert_fixture_core(target_conn, rows: Sequence[Dict]) -> None:
                 batch = sorted((dict(row) for row in rows[offset:offset + 500]), key=lambda row: row["id"])
                 ids = [row["id"] for row in batch]
                 cur.execute("select id from public.fixtures where id = any(%s) order by id for update", (ids,))
-                cur.execute("""select fixture_id, exclusion_type, evidence from public.fixture_stats_quality_exclusions
+                cur.execute("""select fixture_id, exclusion_type, evidence, last_checked_at from public.fixture_stats_quality_exclusions
                                where fixture_id = any(%s) order by fixture_id for update""", (ids,))
-                recovering_ids = {fixture_id for fixture_id, kind, evidence in cur.fetchall()
+                recovering = {fixture_id: checked_at for fixture_id, kind, evidence, checked_at in cur.fetchall()
                                   if kind == "provider_unavailable"
                                   and str((evidence or {}).get("provider_status", "")).upper() in {"POST", "POSTP", "POSTPONED"}}
                 columns = list(batch[0])
@@ -1096,7 +1155,8 @@ def upsert_fixture_core(target_conn, rows: Sequence[Dict]) -> None:
                     if set(row) != set(columns):
                         raise ValueError("Fixture core batch has inconsistent columns")
                     postponed = {str(row.get(key) or "").upper() for key in ("status", "status_code")} & {"POST", "POSTP", "POSTPONED"}
-                    if postponed or row["id"] in recovering_ids:
+                    if postponed or (row["id"] in recovering and not confirmed_postponement_score(
+                            cur, row, recovering[row["id"]])):
                         row["home_score"] = row["away_score"] = None
                 expected_writes.extend(batch)
                 statement = sql.SQL(
