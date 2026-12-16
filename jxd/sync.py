@@ -1281,7 +1281,9 @@ class SyncService:
         lineups: Iterable[Dict],
         log_changes: bool = False,
         retain_raw: bool = True,
+        replaced_detail_rows: bool = False,
     ) -> None:
+        seen_players = set()
         for l in lineups or []:
             player_id = l.get("player_id") or (l.get("player") or {}).get("id")
             if not player_id:
@@ -1387,14 +1389,20 @@ class SyncService:
                 self.session.add(FixturePlayer(**payload))
 
             if not log_changes:
-                for d in l.get("details") or []:
+                # The authoritative replace deleted every player stat for this
+                # fixture. The first lineup for a player can stage its rows
+                # together instead of querying and flushing each absent key.
+                new_stats = {} if replaced_detail_rows and player_id not in seen_players else None
+                seen_players.add(player_id)
+                for d in details:
                     type_info = d.get("type") or {}
                     type_id = d.get("type_id") or type_info.get("id")
                     code = type_info.get("code") or (type_id and str(type_id))
                     name = type_info.get("name")
                     value = _extract_stat_value(d.get("data") or d.get("value"))
                     pk = (fixture_id, player_id, type_id, code)
-                    obj_stat = self.session.get(FixturePlayerStatistic, pk)
+                    obj_stat = (new_stats.get(pk) if new_stats is not None
+                                else self.session.get(FixturePlayerStatistic, pk))
                     payload_stat = {
                         "fixture_id": fixture_id,
                         "player_id": player_id,
@@ -1409,7 +1417,10 @@ class SyncService:
                         for k, v in payload_stat.items():
                             setattr(obj_stat, k, v)
                     else:
-                        self.session.add(FixturePlayerStatistic(**payload_stat))
+                        obj_stat = FixturePlayerStatistic(**payload_stat)
+                        self.session.add(obj_stat)
+                        if new_stats is not None:
+                            new_stats[pk] = obj_stat
 
             goals = _sum_stat_values(details, GOALS_TYPE_ID)
             assists = _sum_stat_values(details, ASSISTS_TYPE_ID)
@@ -1615,6 +1626,7 @@ class SyncService:
             lineups or [],
             log_changes=log_changes,
             retain_raw=retain_raw,
+            replaced_detail_rows=authoritative_detail,
         )
 
     def _chunks_newest_first(self, start: date, end: date, span_days: int = 90):
