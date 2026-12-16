@@ -58,6 +58,10 @@ def db():
                 exclusion_type text, reason text, source text, evidence jsonb,
                 next_review_at timestamptz, last_checked_at timestamptz, updated_at timestamptz
             );
+            create table fixture_detail_snapshots(
+                id bigint generated always as identity primary key, fixture_id bigint,
+                payload jsonb, fetched_at timestamptz, last_seen_at timestamptz
+            );
             create table leagues(id bigint primary key, name text, image_path text);
             create table teams(id bigint primary key, name text, short_code text, image_path text);
             create table fixtures(
@@ -155,7 +159,7 @@ def reset(db):
             truncate fixture_delivery_current_publication, fixture_delivery_refresh_runs,
               fixture_delivery_odds, fixture_delivery_metrics, fixture_delivery_schedule,
               fixture_delivery_releases, fixtures, teams, leagues, odds_outcomes,
-              operations.pipeline_job_runs, fixture_stats_quality_exclusions cascade;
+              operations.pipeline_job_runs, fixture_detail_snapshots, fixture_stats_quality_exclusions cascade;
             insert into leagues values (8,'Premier League',null),(82,'Bundesliga',null),(779,'Major League Soccer',null);
             insert into teams values (10,'Home',null,null),(20,'Away',null,null),(30,'Resolved home',null,null),
               (40,'Resolved away',null,null),(260131,'TBC',null,'team_placeholder.png');
@@ -481,6 +485,55 @@ def test_revision_publisher_retries_contention_and_postponed_reversal(db, monkey
     with psycopg2.connect(DATABASE_URL) as conn:
         upsert_fixture_core(conn, [halftime_only])
     assert run(*args)["skip_reason"] == "no_pending_source_revision"
+
+
+def test_postponement_score_can_publish_while_stats_remain_quarantined(db):
+    from scripts.export_to_supabase import upsert_fixture_core
+
+    row = core_write(db, status="FT", status_code="FT", home_score=1, away_score=0)
+    start = row["starting_at"]
+    sides = ("home", "away")
+    payload = {
+        "id": row["id"], "league_id": row["league_id"], "season_id": row["season_id"],
+        "starting_at": start.isoformat(), "state": {"developer_name": "FT"},
+        "participants": [{"id": row[f"{side}_team_id"], "meta": {"location": side}} for side in sides],
+        "scores": [{"fixture_id": row["id"], "participant_id": row[f"{side}_team_id"], "type_id": 1525,
+                    "score": {"participant": side, "goals": score}} for side, score in zip(sides, (1, 0))],
+    }
+
+    def capture(data, minutes):
+        with db.cursor() as cur:
+            observed = start + timedelta(minutes=minutes)
+            cur.execute("insert into fixture_detail_snapshots(fixture_id,payload,fetched_at,last_seen_at) "
+                        "values (%s,%s,%s,%s)", (row["id"], Json(data), observed, observed))
+
+    def export():
+        with psycopg2.connect(DATABASE_URL) as conn:
+            upsert_fixture_core(conn, [row])
+        return query(db, "select home_score,away_score from fixtures where id=101")
+
+    with db.cursor() as cur:
+        cur.execute("insert into fixture_stats_quality_exclusions "
+                    "(fixture_id,exclusion_type,evidence,last_checked_at) values "
+                    "(101,'provider_unavailable',%s,%s)",
+                    (Json({"provider_status": "POST"}), start - timedelta(days=1)))
+    capture(payload, 120)
+    assert export() == [(None, None)]
+    capture({**payload, "starting_at": (start + timedelta(days=1)).isoformat()}, 135)
+    assert export() == [(None, None)]
+    capture({**payload, "status": "POST"}, 150)
+    assert export() == [(None, None)]
+    capture({**payload, "statistics": [{"id": 100}]}, 165)
+    assert export() == [(None, None)]
+    capture({**payload, "statistics": [{"id": 200}]}, 180)
+    assert export() == [(1, 0)]
+    assert export() == [(1, 0)]
+    assert query(db, "select exclusion_type from fixture_stats_quality_exclusions where fixture_id=101") == [
+        ("provider_unavailable",)
+    ]
+    with db.cursor() as cur:
+        cur.execute("delete from fixture_detail_snapshots where fixture_id=101")
+        cur.execute("delete from fixture_stats_quality_exclusions where fixture_id=101")
 
 
 def test_unconfirmed_lineup_export_cannot_replay_stale_core_status(db, monkeypatch):
