@@ -35,10 +35,12 @@ except ModuleNotFoundError:  # Direct `python scripts/export_to_supabase.py` exe
     from leaderboard_shadow_capture import capture_fixture_id
 
 try:
-    from scripts.fixture_source_generation import (build_generation, load_retrieval_report, record_generation,
+    from scripts.fixture_source_generation import (apply_window_exits, build_generation, confirm_window_exits,
+                                                   load_retrieval_report, read_source, record_generation,
                                                    begin_core_revision, finish_core_revision, lock_source_writes)
 except ModuleNotFoundError:
-    from fixture_source_generation import (build_generation, load_retrieval_report, record_generation,
+    from fixture_source_generation import (apply_window_exits, build_generation, confirm_window_exits,
+                                           load_retrieval_report, read_source, record_generation,
                                            begin_core_revision, finish_core_revision, lock_source_writes)
 
 try:
@@ -2050,15 +2052,37 @@ def main():
             raise RuntimeError("Source generation requires a direct read-back database connection")
         # This independent commit remains true if the following delivery
         # publication fails. No wrapper timestamp can substitute for it.
-        with psycopg2.connect(SUPABASE_DB_URL, connect_timeout=20) as source_conn:
-            source_conn.set_session(isolation_level="READ COMMITTED")
-            with source_conn.cursor() as cur:
-                cur.execute("set local statement_timeout = '20s'")
-                cur.execute("set local lock_timeout = '5s'")
-                lock_source_writes(cur)
-                generation = build_generation(cur, source_retrieval, fixtures, args.source_generation_kind,
-                                              runtime_release=os.environ.get("FIXTURE_SOURCE_RUNTIME_RELEASE", ""))
-                record_generation(cur, generation)
+        from jxd.sportmonks_client import SportMonksClient, SportMonksError
+
+        def fetch_exit_fixture(fixture_id):
+            try:
+                return SportMonksClient(timeout=5, max_retries=1).fetch_single(
+                    f"fixtures/{fixture_id}", params={"include": "participants;state"})
+            except SportMonksError:
+                raise ValueError(f"could not verify a provider fixture window exit: {fixture_id}") from None
+
+        try:
+            with closing(psycopg2.connect(SUPABASE_DB_URL, connect_timeout=20)) as source_conn:
+                with source_conn, source_conn.cursor() as cur:
+                    cur.execute("set transaction read only")
+                    cur.execute("set local statement_timeout = '20s'")
+                    observed = read_source(cur, source_retrieval["requested_start"],
+                                           source_retrieval["requested_end"], source_retrieval["leagues"])
+                confirmed = confirm_window_exits(source_retrieval, observed, fetch_exit_fixture)
+                with source_conn, source_conn.cursor() as cur:
+                    cur.execute("set local statement_timeout = '20s'")
+                    cur.execute("set local lock_timeout = '5s'")
+                    lock_source_writes(cur)
+                    apply_window_exits(cur, confirmed)
+                    generation = build_generation(cur, source_retrieval, fixtures, args.source_generation_kind,
+                                                  runtime_release=os.environ.get("FIXTURE_SOURCE_RUNTIME_RELEASE", ""))
+                    generation["confirmed_window_exits"] = confirmed
+                    record_generation(cur, generation)
+        except (ValueError, psycopg2.Error) as error:
+            summary["failed_stage"] = "fixture_source_generation"
+            summary["source_generation_error"] = str(error) if isinstance(error, ValueError) else error.pgcode
+            _write_json_report(args.report_json, summary)
+            raise
         summary["fixture_source_generation"] = generation
     if batch_snapshot_ids is not None:
         summary["atomic_published_fixture_ids"] = sorted(int(value) for value in atomic_published)
