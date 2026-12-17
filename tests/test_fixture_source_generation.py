@@ -47,6 +47,45 @@ def proof(ids=None):
     }
 
 
+def test_exact_provider_reschedule_can_exit_the_source_window():
+    original = {"id": 17, "league_id": 8, "season_id": 81,
+                "home_team_id": 120, "away_team_id": 121,
+                "starting_at": NOW + timedelta(days=1), "status": "NS", "status_code": "NS"}
+    moved_at = f"{END} 19:45:00"
+    provider = {"id": 17, "league_id": 8, "season_id": 81, "placeholder": False,
+                "state_id": 1, "starting_at": moved_at,
+                "participants": [{"id": 120, "meta": {"location": "home"}},
+                                 {"id": 121, "meta": {"location": "away"}}]}
+    fetch = Mock(return_value=provider)
+    receipts = source.confirm_window_exits(proof(), [original], fetch, clock=lambda: NOW)
+    assert receipts[0]["old_kickoff"] == original["starting_at"].isoformat()
+    assert receipts[0]["new_kickoff"] == source.instant(moved_at).isoformat()
+    fetch.assert_called_once_with(17)
+
+    cur = Mock(rowcount=1)
+    source.apply_window_exits(cur, receipts)
+    assert cur.execute.call_args.args[1] == receipts[0]
+    cur.rowcount = 0
+    with pytest.raises(ValueError, match="changed during source window exit"):
+        source.apply_window_exits(cur, receipts)
+
+    for changes in ({"id": 18}, {"season_id": 82}, {"placeholder": True}, {"state_id": 5},
+                    {"starting_at": original["starting_at"].isoformat()}, {"participants": []}):
+        with pytest.raises(ValueError, match="unverified fixture source omission"):
+            source.confirm_window_exits(proof(), [original], lambda _: {**provider, **changes},
+                                        clock=lambda: NOW)
+
+
+def test_window_exit_guard_skips_observed_and_hidden_rows_and_bounds_provider_calls():
+    rows = [{"id": 101, "status": "NS"}, {"id": 17, "status_code": "POST"}]
+    fetch = Mock()
+    assert source.confirm_window_exits(proof(), rows, fetch) == []
+    with pytest.raises(ValueError, match="bounded fixture budget"):
+        source.confirm_window_exits(proof(), [
+            {"id": fixture_id, "status": "NS"} for fixture_id in range(20, 40)], fetch)
+    fetch.assert_not_called()
+
+
 class SourceCursor:
     def __init__(self, rows, candidates=None):
         self.rows = rows

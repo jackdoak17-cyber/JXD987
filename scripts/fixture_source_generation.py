@@ -25,6 +25,7 @@ VERSION = 1
 MAX_ROWS = 20_000
 MAX_DAYS = 62
 MAX_LEAGUES = 64
+MAX_WINDOW_EXIT_CHECKS = 8
 SOURCE_JOB_IDS = {
     "primary": "run_p3_fixture_core_source",
     "fallback": "run_fixture_core_fallback_source",
@@ -177,6 +178,62 @@ def read_source(cur, start: str, end: str, leagues: list[int]) -> list[dict[str,
     return rows
 
 
+def unexplained_source_rows(rows, provider_ids):
+    return [row for row in rows if row["id"] not in provider_ids and not {
+        str(row.get(key) or "").upper() for key in ("status", "status_code")
+    } & HIDDEN_STATUSES]
+
+
+def confirm_window_exits(proof, rows, fetch_fixture, *, clock=lambda: datetime.now(UTC)):
+    """Only exact provider-confirmed future kickoff changes may leave the source."""
+    validate_retrieval(proof)
+    missing = unexplained_source_rows(rows, set(proof["fixture_ids"]))
+    if len(missing) > MAX_WINDOW_EXIT_CHECKS:
+        raise ValueError("source window exit verification exceeds bounded fixture budget")
+    confirmed = []
+    for row in missing:
+        old_at = instant(row["starting_at"])
+        if (row["status"], row["status_code"]) != ("NS", "NS") or old_at <= clock() or any(
+            row.get(field) is not None for field in ("home_score", "away_score", "home_ht_score", "away_ht_score")
+        ):
+            raise ValueError(f"unverified fixture source omission: {row['id']}")
+        data = fetch_fixture(row["id"]) or {}
+        participants = data.get("participants") or []
+        matches = [((p.get("meta") or {}).get("location"), p.get("id")) for p in participants]
+        try:
+            new_at = instant(data["starting_at"])
+        except (KeyError, TypeError, ValueError):
+            new_at = None
+        if (data.get("id"), data.get("league_id"), data.get("season_id")) != (
+            row["id"], row["league_id"], row["season_id"]
+        ) or len(matches) != 2 or dict(matches) != {"home": row["home_team_id"], "away": row["away_team_id"]} or (
+            data.get("placeholder") is not False or data.get("state_id") != 1
+            or new_at is None or new_at.date() < date.fromisoformat(proof["requested_end"])
+        ):
+            raise ValueError(f"unverified fixture source omission: {row['id']}")
+        confirmed.append({"fixture_id": row["id"], "league_id": row["league_id"], "season_id": row["season_id"],
+                          "home_team_id": row["home_team_id"], "away_team_id": row["away_team_id"],
+                          "old_kickoff": old_at.isoformat(), "new_kickoff": new_at.isoformat(),
+                          "provider_observed_at": clock().isoformat()})
+    return confirmed
+
+
+def apply_window_exits(cur, confirmed):
+    for receipt in confirmed:
+        cur.execute("""
+            update public.fixtures
+            set starting_at = %(new_kickoff)s, provider_observed_at = %(provider_observed_at)s, updated_at = now()
+            where id = %(fixture_id)s and league_id = %(league_id)s and season_id = %(season_id)s
+              and home_team_id = %(home_team_id)s and away_team_id = %(away_team_id)s
+              and starting_at = %(old_kickoff)s and status = 'NS' and status_code = 'NS'
+              and home_score is null and away_score is null and home_ht_score is null and away_ht_score is null
+              and provider_placeholder is not true and provider_participant_placeholder is not true
+              and (provider_observed_at is null or provider_observed_at <= %(provider_observed_at)s)
+        """, receipt)
+        if cur.rowcount != 1:
+            raise ValueError(f"fixture changed during source window exit verification: {receipt['fixture_id']}")
+
+
 def build_generation(cur, proof: dict[str, Any], exported: list[dict[str, Any]], source_kind: str,
                      *, now: datetime | None = None, runtime_release: str = "") -> dict[str, Any]:
     validate_retrieval(proof)
@@ -203,9 +260,7 @@ def build_generation(cur, proof: dict[str, Any], exported: list[dict[str, Any]],
     if mismatched:
         raise ValueError(f"export read-back differs from observed provider source: {mismatched[:20]}")
     extras = [row for row in actual if row["id"] not in provider_ids]
-    unexplained = [row["id"] for row in extras if not {
-        str(row.get(key) or "").upper() for key in ("status", "status_code")
-    } & HIDDEN_STATUSES]
+    unexplained = [row["id"] for row in unexplained_source_rows(actual, provider_ids)]
     if unexplained:
         raise ValueError(f"persisted source has fixtures absent from complete provider response: {unexplained[:20]}")
     completed = (now or datetime.now(UTC)).astimezone(UTC)

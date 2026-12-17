@@ -61,7 +61,11 @@ export ODDS_SYNC_LOCK_RETRY_DELAY_SECONDS="${FIXTURE_CORE_LOCK_RETRY_DELAY_SECON
 export FIXTURE_CORE_REFRESH_DAYS_BACK="${FIXTURE_CORE_SOURCE_DAYS_BACK}"
 export FIXTURE_SOURCE_RUNTIME_RELEASE="$(runtime_release_id)"
 export FIXTURE_DELIVERY_TIMEOUT_SECONDS="${FIXTURE_DELIVERY_TIMEOUT_SECONDS:-1800}"
-export PIPELINE_EVIDENCE_FILE="${PIPELINE_EVIDENCE_FILE:-/tmp/fixture_core_export_report.json}"
+# Record only evidence produced by this invocation, including a failed
+# source-generation report. Retain the latest complete file for diagnostics.
+fixture_core_report="${PIPELINE_EVIDENCE_FILE:-/tmp/fixture_core_export_report.json}"
+fixture_core_receipt="$(mktemp -d /tmp/fixture-core-evidence.XXXXXX)"
+export PIPELINE_EVIDENCE_FILE="${fixture_core_receipt}/export.json"
 
 CHAIN_COMMAND=$(cat <<'CHAIN'
 set -euo pipefail
@@ -157,4 +161,8 @@ ODDS_SYNC_JOB_PRIORITY="normal" \
     "${CHAIN_COMMAND}" \
     "${PIPELINE_EVIDENCE_FILE}" || status=$?
 
+if [[ -f "${PIPELINE_EVIDENCE_FILE}" ]]; then
+  mv -f -- "${PIPELINE_EVIDENCE_FILE}" "${fixture_core_report}"
+fi
+rmdir -- "${fixture_core_receipt}"
 finalize_with_healthcheck "${status}" "${HEALTHCHECK_PING_URL_FIXTURE_CORE:-${HEALTHCHECK_PING_URL:-}}"
