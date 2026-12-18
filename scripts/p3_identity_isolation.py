@@ -80,13 +80,31 @@ def verified_frontier_collection(scope: dict, source_at: datetime) -> bool:
     page_count, rows = receipt.get("page_count"), receipt.get("rows")
     try:
         frontier = (source_at + timedelta(days=14)).date()
+        if receipt.get("date") != frontier.isoformat() or not (
+            type(page_count) is int and 1 <= page_count <= MAX_FRONTIER_PAGES
+            and type(rows) is int and 1 <= rows <= MAX_FRONTIER_ROWS
+        ):
+            return False
+        # Keep previously captured single-collection evidence replayable.
+        if "fixture_ids" not in receipt and "exact_fixture_ids" not in receipt:
+            return (
+                MAX_RECONCILE_IDS < len(ids) <= rows
+                and len(ids) == scope["reconcile_request_count"]
+                and all(_instant(starts[str(fixture_id)]).date() == frontier for fixture_id in ids)
+            )
+        frontier_ids, exact_ids = receipt["fixture_ids"], receipt["exact_fixture_ids"]
+        if (not isinstance(frontier_ids, list) or not isinstance(exact_ids, list)
+                or any(type(value) is not int or value <= 0 for value in frontier_ids + exact_ids)):
+            return False
+        frontier_scope = {value for value in ids if _instant(starts[str(value)]).date() == frontier}
+        exact_scope = (set(ids) | set(scope["placeholder_evidence_refresh_ids"])
+                       | set(scope["kickoff_drift_refresh_ids"])) - frontier_scope
         return (
-            receipt.get("date") == frontier.isoformat()
-            and MAX_RECONCILE_IDS < len(ids) <= MAX_FRONTIER_ROWS
-            and type(page_count) is int and 1 <= page_count <= MAX_FRONTIER_PAGES
-            and type(rows) is int and len(ids) <= rows <= MAX_FRONTIER_ROWS
-            and len(ids) == scope["reconcile_request_count"]
-            and all(_instant(starts[str(fixture_id)]).date() == frontier for fixture_id in ids)
+            0 < len(frontier_ids) <= rows
+            and len(frontier_ids) == len(frontier_scope) and set(frontier_ids) == frontier_scope
+            and len(exact_ids) <= MAX_RECONCILE_IDS
+            and len(exact_ids) == len(exact_scope) and set(exact_ids) == exact_scope
+            and MAX_RECONCILE_IDS < scope["reconcile_request_count"] == len(frontier_ids) + len(exact_ids)
         )
     except (KeyError, TypeError, ValueError):
         return False

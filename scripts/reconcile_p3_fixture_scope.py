@@ -105,6 +105,8 @@ def recover_frontier(service, league_ids: list[int], fixture_ids: list[int], fro
                 or kickoff is None or kickoff.date() != frontier):
             raise ValueError("P3 frontier collection exceeded or contradicted its bounded scope")
         if fixture_id in scope:
+            if fixture_id in fetched:
+                raise ValueError("P3 frontier collection repeated a requested fixture")
             fetched[fixture_id] = raw
     if (completion.get("complete") is not True or completion["page_count"] > MAX_FRONTIER_PAGES
             or completion["rows"] > MAX_FRONTIER_ROWS or set(fetched) != scope):
@@ -320,11 +322,13 @@ def main() -> int:
     fetch_completed_at = None
     over_budget = len(requested) > MAX_RECONCILE_IDS
     frontier = (now + timedelta(days=args.days_forward)).date()
-    frontier_allowed = (
-        args.days_forward == 14 and over_budget and requested == missing and len(missing) <= MAX_FRONTIER_ROWS
-        and all(source_kickoffs[fixture_id] is not None
-                and source_kickoffs[fixture_id].date() == frontier for fixture_id in missing)
-    )
+    frontier_ids = [
+        fixture_id for fixture_id in missing
+        if source_kickoffs[fixture_id] is not None
+        and source_kickoffs[fixture_id].date() == frontier
+    ] if args.days_forward == 14 and over_budget else []
+    exact_ids = sorted(set(requested) - set(frontier_ids))
+    frontier_allowed = 0 < len(frontier_ids) <= MAX_FRONTIER_ROWS and len(exact_ids) <= MAX_RECONCILE_IDS
     frontier_receipt = None
     frontier_failed = False
     if requested and (not over_budget or frontier_allowed):
@@ -337,15 +341,18 @@ def main() -> int:
             if frontier_allowed:
                 try:
                     reconciled, completion = recover_frontier(
-                        service, league_ids, requested, frontier, source_placeholder_rows, fetch_started_at,
+                        service, league_ids, frontier_ids, frontier, source_placeholder_rows, fetch_started_at,
                     )
-                    frontier_receipt = {"date": frontier.isoformat(), **completion}
+                    frontier_receipt = {
+                        "date": frontier.isoformat(), **completion,
+                        "fixture_ids": frontier_ids, "exact_fixture_ids": exact_ids,
+                    }
                 except (ValueError, SportMonksError):
                     session.rollback()
                     frontier_failed = True
-            else:
-                reconciled = service.reconcile_fixtures(
-                    requested, includes=FIXTURE_INCLUDES,
+            if exact_ids and not frontier_failed:
+                reconciled += service.reconcile_fixtures(
+                    exact_ids, includes=FIXTURE_INCLUDES,
                     require_exact_id=True, mark_provider_observed=True,
                 )
             fetch_completed_at = datetime.now(timezone.utc)
