@@ -61,7 +61,7 @@ MONEYLINE_MARKETS = {
 }
 MIN_FORM_SAMPLE = 5
 SEMANTIC_FINGERPRINT_VERSION = 1
-PROJECTION_ALGORITHM_VERSION = "fixture-delivery-v6-provider-placeholder"
+PROJECTION_ALGORITHM_VERSION = "fixture-delivery-v7-strict-prematch"
 SCHEDULE_QUALITY_VERSION = 1
 SCHEDULE_QUALITY_POLICY_VERSION = "schedule-identity-v2"
 # A single unresolved fixture is allowed in a small scope. Larger losses must
@@ -1183,12 +1183,18 @@ def validate_release_components(
 
     cur.execute(
         """
-        select fixture_id, team_id, side, metrics_window, metrics_mode, season_scope
-          from public.fixture_delivery_metrics
-         where release_id = %s
+        select m.fixture_id, m.team_id, m.side, m.metrics_window, m.metrics_mode,
+               m.season_scope, m.source_max_starting_at >= s.starting_at
+          from public.fixture_delivery_metrics m
+          left join public.fixture_delivery_schedule s using (release_id, fixture_id)
+         where m.release_id = %s
         """,
         (release_id,),
     )
+    observed_metrics = cur.fetchall()
+    unsafe_metrics = sorted({int(row[0]) for row in observed_metrics if row[6]})
+    if unsafe_metrics:
+        raise RuntimeError(f"fixture delivery metrics include non-prematch history: {unsafe_metrics[:20]}")
     metric_rows = [
         {
             "fixture_id": int(row[0]),
@@ -1198,7 +1204,7 @@ def validate_release_components(
             "metrics_mode": str(row[4]),
             "season_scope": str(row[5]),
         }
-        for row in cur.fetchall()
+        for row in observed_metrics
     ]
     cur.execute(
         """
@@ -1845,17 +1851,10 @@ def calculate_metrics(history: list[dict[str, Any]], team_id: int, window: int, 
 def history_rows_for_fixture(
     history: list[dict[str, Any]],
     fixture: dict[str, Any],
-    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Select completed history without leaking an upcoming fixture result."""
+    """Select historical form strictly before the target kickoff."""
     fixture_time = fixture["starting_at"]
-    cutoff_inclusive = is_finished(fixture, now or datetime.now(UTC))
-    return [
-        row
-        for row in history
-        if row["starting_at"] < fixture_time
-        or (cutoff_inclusive and row["starting_at"] == fixture_time)
-    ]
+    return [row for row in history if row["starting_at"] < fixture_time]
 
 
 def write_metrics(
@@ -1866,7 +1865,6 @@ def write_metrics(
 ) -> tuple[int, dict[str, int]]:
     history_by_team_league = build_league_scoped_history(completed)
     history_by_team_season = build_season_scoped_history(completed)
-    now = datetime.now(UTC)
 
     values = []
     coverage = {
@@ -1899,7 +1897,7 @@ def write_metrics(
                     ) if fixture.get("season_id") is not None else None
                 )
                 prior = history_rows_for_fixture(
-                    history.get(history_key, []) if history_key is not None else [], fixture, now
+                    history.get(history_key, []) if history_key is not None else [], fixture
                 )
                 for window in METRIC_WINDOWS:
                     samples: dict[str, int] = {}

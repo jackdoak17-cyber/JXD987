@@ -85,6 +85,7 @@ class FixtureDeliveryNoopPostgresTests(unittest.TestCase):
                   status_code text,
                   home_score integer,
                   away_score integer,
+                  starting_at timestamptz,
                   primary key (release_id, fixture_id)
                 );
                 create table public.fixture_delivery_metrics (
@@ -95,6 +96,7 @@ class FixtureDeliveryNoopPostgresTests(unittest.TestCase):
                   metrics_window integer not null,
                   metrics_mode text not null,
                   season_scope text not null,
+                  source_max_starting_at timestamptz,
                   primary key (
                     release_id, fixture_id, team_id, side,
                     metrics_window, metrics_mode, season_scope
@@ -152,12 +154,12 @@ class FixtureDeliveryNoopPostgresTests(unittest.TestCase):
                 insert into public.fixture_delivery_current_publication
                 values ('fixtures', %s);
                 insert into public.fixture_delivery_schedule values
-                  (%s, 1001, 10, 20, 'NS', 'NS', null, null);
+                  (%s, 1001, 10, 20, 'NS', 'NS', null, null, '2026-12-01T15:00:00Z');
                 """,
                 (RELEASE_ID, Json(fingerprint), RELEASE_ID, RELEASE_ID),
             )
             metric_rows = [
-                (RELEASE_ID, 1001, 10 if side == "home" else 20, side, window, mode, scope)
+                (RELEASE_ID, 1001, 10 if side == "home" else 20, side, window, mode, scope, None)
                 for side in ("home", "away")
                 for window in METRIC_WINDOWS
                 for mode in METRIC_MODES
@@ -387,6 +389,20 @@ class FixtureDeliveryNoopPostgresTests(unittest.TestCase):
             retained_pin = cur.fetchone()[0]
         self.assertEqual(retained_pin, reader_pin)
         self.assertEqual(report["pin_expires_at"], reader_pin.isoformat())
+
+    def test_persisted_non_prematch_sources_cannot_be_published_or_renewed(self) -> None:
+        with self.conn.cursor() as cur:
+            for source in ("2026-12-01T14:59:59Z", "2026-12-01T15:00:00Z", "2026-12-01T15:01:00Z"):
+                with self.subTest(source=source):
+                    cur.execute(
+                        "update public.fixture_delivery_metrics set source_max_starting_at = %s",
+                        (source,),
+                    )
+                    if source == "2026-12-01T14:59:59Z":
+                        validate_release_components(cur, RELEASE_ID, [1001])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "non-prematch history"):
+                            validate_release_components(cur, RELEASE_ID, [1001])
 
     def test_incomplete_projection_is_not_eligible_for_renewal(self) -> None:
         with self.conn.cursor() as cur:
