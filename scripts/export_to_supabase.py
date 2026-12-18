@@ -1428,9 +1428,6 @@ def atomic_fixture_detail_publish(
                 if cur.fetchone():
                     target_conn.commit()
                     return {"fixture_id": fixture_id, "deferred": "quarantine_requires_validated_snapshot"}
-            recovering = lock_fixture_recovery(cur, fixture_id, snapshot_id,
-                                                fixture_players, fixture_statistics,
-                                                fixture_player_statistics)
             cur.execute(
                 """
                 select public.publish_fixture_detail_atomic_v2(
@@ -1440,9 +1437,14 @@ def atomic_fixture_detail_publish(
                 (fixture_id, snapshot_id, *payloads),
             )
             row = cur.fetchone()
-            if row and row[0].get("deferred") == "verified_snapshot_required":
+            if row and row[0].get("deferred") in {"player_fact_continuity", "verified_snapshot_required"}:
+                # A held revision preserves the current serving snapshot and
+                # commits only its incident evidence, when there is an incident.
                 target_conn.commit()
                 return row[0]
+            recovering = lock_fixture_recovery(cur, fixture_id, snapshot_id,
+                                                fixture_players, fixture_statistics,
+                                                fixture_player_statistics)
             if recovering:
                 cur.execute("delete from public.fixture_stats_quality_exclusions where fixture_id = %s", (fixture_id,))
                 cur.execute("select public.refresh_player_stats_for_fixture(%s)", (fixture_id,))
@@ -1965,7 +1967,15 @@ def main():
                             row for row in fixture_player_stats if int(row["fixture_id"]) == int(fixture_id)
                         ],
                     )
-                    if reason := outcome.get("deferred"):
+                    reason = outcome.get("deferred")
+                    if reason == "player_fact_continuity":
+                        atomic_failures.append({
+                            "fixture_id": int(fixture_id),
+                            "failure_class": "provider_pending",
+                            "stage": "player_fact_continuity",
+                            "error": "Previously verified player facts retained; provider revision held",
+                        })
+                    elif reason:
                         atomic_deferred.append(int(fixture_id))
                         log.info("Deferred fixture %s: %s", fixture_id, reason)
                     else:
@@ -2034,6 +2044,10 @@ def main():
         "explicit_fixture_ids": explicit_fixture_ids,
         "fixtures_selected": len(fixtures),
         "quarantined_detail_deferred": atomic_deferred,
+        "player_fact_continuity_deferred": [
+            failure["fixture_id"] for failure in atomic_failures
+            if failure.get("stage") == "player_fact_continuity"
+        ],
         "keep_season_ids": list(keep_ids),
         "fixtures_exported": exported["fixtures"],
         "teams_exported": exported["teams"],

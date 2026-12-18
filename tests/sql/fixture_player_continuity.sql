@@ -1,0 +1,239 @@
+\set ON_ERROR_STOP on
+-- Run on a freshly created disposable database only.
+do $$
+begin
+  if current_database() !~ '^audit_fixture_continuity_' then
+    raise exception 'Fixture continuity regression requires a disposable database';
+  end if;
+end
+$$;
+
+create role anon;
+create role authenticated;
+create role service_role;
+create role oddssearch_operations_reader;
+create role oddssearch_operations_check_runner;
+create schema operations;
+grant usage on schema operations to oddssearch_operations_reader, oddssearch_operations_check_runner;
+create table teams(id bigint primary key);
+create table fixtures(id bigint primary key, home_team_id bigint, away_team_id bigint);
+create table players(id bigint primary key, name text, display_name text, short_name text, common_name text,
+  team_id bigint, team_updated_at timestamptz, image_path text);
+create table fixture_detail_snapshots(id bigint primary key, fixture_id bigint, payload jsonb, accepted_at timestamptz, provider_status text not null default 'FT');
+create table fixture_detail_delivery_status(fixture_id bigint primary key, accepted_snapshot_id bigint);
+create table player_stats_metric_contract (
+  metric_key text primary key, enabled boolean not null, zero_safe boolean not null, value_semantics text not null, source_type_ids integer[] not null
+);
+insert into player_stats_metric_contract values ('tackles',true,true,'count',array[78]), ('rating',true,false,'rating',array[118]);
+create table fixture_players(fixture_id bigint, player_id bigint, team_id bigint, is_starter boolean,
+  minutes_played integer, position_name text, detailed_position_id bigint, detailed_position_name text,
+  detailed_position_code text, formation_field text, lineup_detailed_position_id bigint,
+  lineup_detailed_position_name text, lineup_detailed_position_code text, formation_position integer,
+  position_abbr text, provider_snapshot_id bigint, primary key(fixture_id,player_id));
+create table fixture_statistics(fixture_id bigint, team_id bigint, type_id integer, value numeric, provider_snapshot_id bigint);
+create table fixture_player_statistics(fixture_id bigint, player_id bigint, team_id bigint, type_id integer,
+  value numeric, provider_snapshot_id bigint, primary key(fixture_id,player_id,type_id));
+
+\ir ../../supabase/migrations/20260831191000_fixture_detail_atomic_publish_v2.sql
+
+insert into teams values (11), (22);
+insert into fixtures values (1,11,22), (2,11,22);
+insert into players (id,name) values (37261890,'Dhari Al-Anazi'), (17,'A different player');
+insert into fixture_detail_snapshots(id,fixture_id,payload,accepted_at) values
+  (316771,1,'{"lineups":[{"id":14675652148,"team_id":11,"player_id":37261890,"details":[{"id":2435544713,"type_id":78,"team_id":11,"player_id":37261890}]}]}',now()),
+  (317722,1,'{"lineups":[{"id":14675652148,"team_id":11,"player_id":null,"details":[{"id":2435544713,"type_id":78,"team_id":11,"player_id":null}]}]}',null),
+  (318001,1,'{"lineups":[{"id":14675652148,"team_id":11,"player_id":17,"details":[{"id":2435544713,"type_id":78,"team_id":11,"player_id":17}]}]}',null),
+  (318002,1,'{"lineups":[{"id":14675652148,"team_id":11,"player_id":37261890,"details":[{"id":2435544713,"type_id":78,"team_id":11,"player_id":37261890}]}]}',null),
+  (318003,1,'{"lineups":[{"id":14675652148,"team_id":11,"player_id":37261890,"details":[]}]}',null),
+  (318004,2,'{"lineups":[]}',null);
+insert into fixture_detail_delivery_status values (1,316771);
+select public.publish_fixture_detail_atomic_v2(1,316771,'[]','[{"player_id":37261890,"team_id":11}]','[]',
+  '[{"player_id":37261890,"team_id":11,"type_id":78,"value":3}]');
+
+\ir ../../supabase/migrations/20261218205200_protect_accepted_fixture_detail.sql
+\ir ../../supabase/migrations/20261218211700_fixture_player_continuity_guard.sql
+
+do $test$
+declare
+  prior_appearance constant jsonb := '[{"player_id":37261890,"team_id":11}]';
+  prior_stat constant jsonb := '[{"player_id":37261890,"team_id":11,"type_id":78,"value":3}]';
+  zero_stat constant jsonb := '[{"player_id":37261890,"team_id":11,"type_id":78,"value":0}]';
+  first_hold timestamptz;
+  outcome jsonb;
+begin
+  -- Same aggregate, a different player. The old verified value stays visible.
+  if public.publish_fixture_detail_atomic_v2(1,317722,'[]','[{"player_id":17,"team_id":11}]','[]',
+      '[{"player_id":17,"team_id":11,"type_id":78,"value":3}]')->>'deferred' is distinct from 'player_fact_continuity'
+    or (select value from fixture_player_statistics where player_id=37261890) is distinct from 3 then
+    raise exception 'Equal-count null ID revision lost protected serving data';
+  end if;
+  if public.publish_fixture_detail_atomic_v2(1,null,'[]',prior_appearance,'[]',prior_stat)->>'deferred'
+       is distinct from 'verified_snapshot_required' then
+    raise exception 'Snapshotless refresh replaced accepted provenance';
+  end if;
+  if public.publish_fixture_detail_atomic_v2(1,null,'[]',prior_appearance,'[]',zero_stat)->>'deferred'
+       is distinct from 'player_fact_continuity' then
+    raise exception 'Snapshotless correction bypassed verified facts';
+  end if;
+  select first_seen_at into strict first_hold from operations.fixture_player_continuity_incidents where fixture_id=1;
+  -- Even if normalized serving keys look identical, the raw association conflict matters.
+  if public.publish_fixture_detail_atomic_v2(1,318001,'[]',prior_appearance,'[]',prior_stat)->>'deferred'
+      is distinct from 'player_fact_continuity'
+    or (select first_seen_at from operations.fixture_player_continuity_incidents where fixture_id=1) <> first_hold then
+    raise exception 'Changed nonnull identities bypassed protection or reset the open incident';
+  end if;
+  -- A genuine correction to zero keeps the statistic key and clears the hold.
+  outcome := public.publish_fixture_detail_atomic_v2(1,318002,'[]',prior_appearance,'[]',zero_stat);
+  if outcome ? 'deferred'
+    or (select value from fixture_player_statistics where player_id=37261890) is distinct from 0
+    or exists (select 1 from operations.fixture_player_continuity_incidents where fixture_id=1 and resolved_at is null) then
+    raise exception 'Legitimate zero or normal recovery blocked: %', outcome;
+  end if;
+  -- Model the alternate writers' actual statement shapes. Each failure
+  -- must commit no partial replacement. An unverified pre-match row remains eligible.
+  begin
+    delete from fixture_players where fixture_id=1;
+    raise exception 'P2 direct appearance delete bypassed the guard';
+  exception when check_violation then null;
+  end;
+  begin
+    insert into fixture_players(fixture_id,player_id,team_id) values(1,17,11)
+      on conflict(fixture_id,player_id) do update set team_id=excluded.team_id;
+    raise exception 'P2 direct appearance upsert bypassed the guard';
+  exception when check_violation then null;
+  end;
+  begin
+    delete from fixture_player_statistics where fixture_id=1;
+    raise exception 'Scoped restore direct statistic delete bypassed the guard';
+  exception when check_violation then null;
+  end;
+  begin
+    update fixture_player_statistics set value=4 where fixture_id=1;
+    raise exception 'Alternate statistic update bypassed the guard';
+  exception when check_violation then null;
+  end;
+  insert into fixture_players(fixture_id,player_id,team_id) values(2,17,11);
+  delete from fixture_players where fixture_id=2;
+
+  -- Ordinary parity/acceptance has no bearing on independent readback.
+  insert into operations.fixture_player_continuity_write_permits values (pg_current_xact_id(), 1);
+  update fixture_player_statistics set value = 4 where fixture_id=1;
+  if not exists (select 1 from operations.fixture_player_continuity_evidence_v1
+                where fixture_id=1 and missing_statistic and not missing_appearance) then
+    raise exception 'Independent readback missed a changed serving value';
+  end if;
+  update fixture_player_statistics set value = 0 where fixture_id=1;
+  delete from operations.fixture_player_continuity_write_permits where fixture_id=1;
+  if public.publish_fixture_detail_atomic_v2(1,318003,'[]',prior_appearance,'[]','[]')->>'deferred'
+       is distinct from 'player_fact_continuity' then
+    raise exception 'Missing statistic incorrectly treated as zero';
+  end if;
+  insert into operations.fixture_player_continuity_reviews
+    (fixture_id,prior_snapshot_id,candidate_snapshot_id,gaps,evidence_reference)
+    select fixture_id,prior_snapshot_id,candidate_snapshot_id,gaps,'isolated provider deletion evidence'
+    from operations.fixture_player_continuity_incidents where fixture_id=1;
+  outcome := public.publish_fixture_detail_atomic_v2(1,318003,'[]',prior_appearance,'[]','[]');
+  if outcome ? 'deferred'
+    or exists (select 1 from fixture_player_statistics where fixture_id=1) then
+    raise exception 'Exact reviewed provider deletion did not take effect';
+  end if;
+  if public.publish_fixture_detail_atomic_v2(2,318004,'[]','[]','[]','[]') ? 'deferred' then
+    raise exception 'First sparse fixture was blocked';
+  end if;
+  if has_function_privilege('anon','public.publish_fixture_detail_atomic_v2(bigint,bigint,jsonb,jsonb,jsonb,jsonb)','EXECUTE')
+    or has_function_privilege('service_role','operations.replace_fixture_detail_unchecked_v1(bigint,bigint,jsonb,jsonb,jsonb,jsonb)','EXECUTE')
+    or has_table_privilege('service_role','operations.fixture_player_continuity_write_permits','INSERT')
+    or has_table_privilege('oddssearch_operations_check_runner','operations.fixture_player_continuity_reviews','INSERT')
+    or not has_table_privilege('oddssearch_operations_check_runner','operations.fixture_player_continuity_evidence_v1','SELECT') then
+    raise exception 'Continuity grants differ from contract';
+  end if;
+end
+$test$;
+
+-- Characterize the current behavior while the omitted-zero policy is reviewed.
+insert into fixtures values (3,11,22), (4,11,22);
+insert into fixture_detail_snapshots(id,fixture_id,payload,accepted_at) values
+  (320001,3,'{"lineups":[]}',now()),
+  (320002,3,'{"lineups":[]}',null),
+  (320003,4,'{"lineups":[]}',now()),
+  (320004,4,'{"lineups":[]}',null);
+insert into fixture_detail_delivery_status values (4,320003);
+do $review$
+declare
+  appearances constant jsonb := '[{"player_id":37261890,"team_id":11}]';
+  outcome jsonb;
+begin
+  begin
+    insert into fixture_players(fixture_id,player_id,team_id) values(3,17,11);
+    raise exception 'Alternate writer bypassed retained accepted history without a delivery pointer';
+  exception when check_violation then null;
+  end;
+  if public.publish_fixture_detail_atomic_v2(3,null,'[]','[]','[]','[]')->>'deferred'
+     is distinct from 'verified_snapshot_required' then
+    raise exception 'Snapshotless writer bypassed retained accepted history';
+  end if;
+  perform public.publish_fixture_detail_atomic_v2(3,320001,'[]',appearances,'[]',
+    '[{"player_id":37261890,"team_id":11,"type_id":78,"value":3},
+      {"player_id":37261890,"team_id":11,"type_id":80,"value":4}]');
+  outcome := public.publish_fixture_detail_atomic_v2(3,320002,'[]',appearances,'[]',
+    '[{"player_id":37261890,"team_id":11,"type_id":80,"value":0}]');
+  if outcome->>'deferred' is distinct from 'player_fact_continuity'
+    or (select value from fixture_player_statistics where fixture_id=3 and type_id=80) is distinct from 4 then
+    raise exception 'Draft changed whole-revision handling for mixed changes';
+  end if;
+  -- An accepted pointer without surviving facts cannot establish old serving.
+  outcome := public.publish_fixture_detail_atomic_v2(4,320004,'[]',appearances,'[]','[]');
+  if outcome ? 'deferred'
+    or exists (select 1 from fixture_player_statistics where fixture_id=4)
+    or exists (select 1 from operations.fixture_player_continuity_evidence_v1
+               where fixture_id=4 and missing_statistic) then
+    raise exception 'Draft inferred a historical value or incident without evidence';
+  end if;
+end
+$review$;
+
+-- Ordinary covered omissions may represent an already verified zero.
+-- Similar omissions cannot erase a verified positive or an undefined rate.
+insert into fixtures values (5,11,22), (6,11,22), (7,11,22), (8,11,22);
+insert into fixture_detail_snapshots(id,fixture_id,payload,accepted_at,provider_status) values
+  (51,5,'{}',now(),'FT'), (52,5,'{}',null,'FT'),
+  (61,6,'{}',now(),'FT'), (62,6,'{}',null,'FT'),
+  (71,7,'{}',now(),'FT'), (72,7,'{}',null,'LIVE'),
+  (81,8,'{}',now(),'FT'), (82,8,'{}',null,'FT');
+do $zero$
+declare
+  appearances constant jsonb := '[{"player_id":37261890,"team_id":11,"minutes_played":71},
+                                   {"player_id":17,"team_id":11,"minutes_played":40}]';
+  witness constant jsonb := '[{"player_id":17,"team_id":11,"type_id":78,"value":2}]';
+  prior_zero constant jsonb := '[{"player_id":37261890,"team_id":11,"type_id":78,"value":0}]';
+  prior_positive constant jsonb := '[{"player_id":37261890,"team_id":11,"type_id":78,"value":3}]';
+begin
+  perform public.publish_fixture_detail_atomic_v2(5,51,'[]',appearances,'[]',prior_zero || witness);
+  perform public.publish_fixture_detail_atomic_v2(6,61,'[]',appearances,'[]',prior_positive || witness);
+  perform public.publish_fixture_detail_atomic_v2(7,71,'[]',appearances,'[]',prior_zero || witness);
+  perform public.publish_fixture_detail_atomic_v2(8,81,'[]',appearances,'[]',prior_zero || witness);
+  if public.publish_fixture_detail_atomic_v2(5,52,'[]',appearances,'[]',witness) ? 'deferred' then
+    raise exception 'Ordinary covered omitted zero was held';
+  end if;
+  if public.publish_fixture_detail_atomic_v2(6,62,'[]',appearances,'[]',witness)->>'deferred'
+       is distinct from 'player_fact_continuity' then
+    raise exception 'An unexplained positive-to-omitted revision was accepted';
+  end if;
+  if public.publish_fixture_detail_atomic_v2(7,72,'[]',appearances,'[]',witness)->>'deferred'
+       is distinct from 'player_fact_continuity' then
+    raise exception 'An in-play omission established a final zero';
+  end if;
+  if public.publish_fixture_detail_atomic_v2(8,82,'[]',appearances,'[]','[]')->>'deferred'
+       is distinct from 'player_fact_continuity' then
+    raise exception 'An uncovered omission falsely established a zero';
+  end if;
+end
+$zero$;
+
+set role oddssearch_operations_check_runner;
+select count(*) from operations.fixture_player_continuity_evidence_v1;
+reset role;
+
+-- Rehearse restoring the exact predecessor while keeping all decision evidence.
+\ir ../../supabase/rollbacks/fixture_player_continuity_guard.sql
+select public.publish_fixture_detail_atomic_v2(1,318002,'[]','[{"player_id":37261890,"team_id":11}]','[]','[]');
