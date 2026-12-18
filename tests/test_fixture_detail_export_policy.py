@@ -300,7 +300,8 @@ def test_atomic_publication_calls_v2_with_player_dimensions_and_snapshot() -> No
 
         def execute(self, statement, params):
             captured["statement"] = statement
-            captured["params"] = params
+            if "publish_fixture_detail_atomic_v2" in statement:
+                captured["publish_params"] = params
 
         def fetchone(self):
             if "current_setting('lock_timeout')" in captured["statement"]:
@@ -331,8 +332,7 @@ def test_atomic_publication_calls_v2_with_player_dimensions_and_snapshot() -> No
         fixture_player_statistics=[],
     )
 
-    assert "publish_fixture_detail_atomic_v2" in str(captured["statement"])
-    params = captured["params"]
+    params = captured["publish_params"]
     assert params[0] == 1
     assert params[1] == 2
     assert '"id": 11' in params[2]

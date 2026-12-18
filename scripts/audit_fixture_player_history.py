@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Compare retained snapshots with serving observations in one fixture at a time.
+
+Input is private fixture envelopes as JSON Lines, sorted by fixture ID. This
+program makes no network calls and produces one compact, resumable result per
+fixture. Accepted source lineage and proof of serving are deliberately distinct.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from collections import Counter, defaultdict
+from decimal import Decimal
+
+from jxd.sync import _extract_stat_value
+
+
+def identity(value):
+    if type(value) is int and value > 0:
+        return value
+    return None
+
+
+def snapshot_facts(lineups):
+    """Keep stable provider tokens alongside player/team/type facts."""
+    facts, stable, appearances, roster = {}, defaultdict(set), set(), defaultdict(set)
+    for lineup in lineups or []:
+        team = identity(lineup.get("team_id"))
+        player = identity(lineup.get("player_id"))
+        lineup_id = identity(lineup.get("id"))
+        if team is None:
+            continue
+        if lineup_id is not None:
+            roster[(team, lineup_id)].add(player)
+        if player is not None:
+            appearances.add((team, player))
+        for detail in lineup.get("details") or []:
+            kind = identity(detail.get("type_id") or (detail.get("type") or {}).get("id"))
+            raw_value = detail.get("data")
+            value = _extract_stat_value(raw_value if raw_value is not None else detail.get("value"))
+            if kind is None or value is None:
+                continue
+            provider_id = identity(detail.get("id"))
+            if lineup_id is not None and provider_id is not None:
+                stable[(team, lineup_id, provider_id, kind)].add(player)
+            if player is not None:
+                facts.setdefault((team, player, kind), set()).add(Decimal(str(value)))
+    return facts, stable, appearances, roster
+
+
+def summarise(envelope):
+    all_facts = defaultdict(set)
+    disappeared = set()
+    recovered = set()
+    previous = {}
+    counts = Counter()
+    known_associations = defaultdict(set)
+    known_lineup_associations = defaultdict(set)
+    snapshots = envelope["snapshots"]
+    latest_appearances = set()
+    latest_stable = {}
+    for snapshot in snapshots:
+        facts, stable, appearances, roster = snapshot_facts(snapshot["lineups"])
+        removed = previous.keys() - facts.keys()
+        disappeared.update(removed)
+        recovered.update(disappeared.intersection(facts))
+        counts["transition_key_removals"] += len(removed)
+        counts["transition_value_changes"] += sum(previous[key] != facts[key] for key in previous.keys() & facts.keys())
+        for token, players in stable.items():
+            known_associations[token].update(players)
+        for token, players in roster.items():
+            known_lineup_associations[token].update(players)
+        for key, values in facts.items():
+            all_facts[key].update(values)
+        previous, latest_stable, latest_appearances = facts, stable, appearances
+    serving = {
+        (row["team_id"], row["player_id"], row["type_id"]): Decimal(str(row["value"]))
+        for row in envelope["serving"] if row["value"] is not None
+    }
+    absent = all_facts.keys() - serving.keys()
+    null_keys = set()
+    reassigned_keys = set()
+    for token, identities in known_associations.items():
+        team, _, _, kind = token
+        nonnull = identities - {None}
+        if None in identities and nonnull:
+            counts["mixed_null_stat_identifiers"] += 1
+        if len(nonnull) > 1:
+            counts["conflicting_nonnull_stat_identifiers"] += 1
+        if token not in latest_stable:
+            continue
+        for prior in nonnull - latest_stable[token]:
+            key = (team, prior, kind)
+            if latest_stable[token] == {None}:
+                null_keys.add(key)
+            else:
+                reassigned_keys.add(key)
+    counts["conflicting_nonnull_lineup_identifiers"] = sum(
+        len(players - {None}) > 1 for players in known_lineup_associations.values()
+    )
+    appearances_now = {tuple(row) for row in envelope.get("appearances", [])}
+    # A candidate historical loss consists of a prior accepted positive and
+    # missing serving. It still requires independent publication evidence.
+    positive = {key for key in absent if any(value > 0 for value in all_facts[key])}
+    latest_absent = previous.keys() - serving.keys()
+    return {
+        "fixture_id": envelope["fixture_id"],
+        "league_id": envelope["league_id"],
+        "season_id": envelope["season_id"],
+        "accepted_snapshots": len(snapshots),
+        "accepted_snapshot_id_at_read": envelope.get("accepted_snapshot_id_at_read"),
+        "observed_at": envelope.get("observed_at"),
+        "first_accepted_snapshot_id": snapshots[0]["id"] if snapshots else None,
+        "last_accepted_snapshot_id": snapshots[-1]["id"] if snapshots else None,
+        "published_snapshot_ids_still_referenced": sorted({
+            row["snapshot_id"] for row in envelope["serving"] if row.get("snapshot_id") is not None
+        }),
+        "historical_missing_keys": sorted(absent),
+        "historical_missing_positive_keys": sorted(positive),
+        "latest_provider_keys_absent_from_serving": sorted(latest_absent),
+        "eligible_null_identity_candidates": sorted(absent & null_keys),
+        "conflicting_identity_candidates": sorted(absent & reassigned_keys),
+        "recovered_keys_still_served": sorted(recovered.intersection(serving)),
+        "latest_serving_value_differences": sorted(
+            (key, str(serving[key]), sorted(map(str, previous[key])))
+            for key in previous.keys() & serving.keys() if serving[key] not in previous[key]
+        ),
+        "latest_appearance_gap": sorted(latest_appearances - appearances_now),
+        "evidence_counts": dict(counts),
+    }
+
+
+def main():
+    for line_number, line in enumerate(sys.stdin, 1):
+        try:
+            result = summarise(json.loads(line, parse_float=Decimal))
+        except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+            raise ValueError(f"invalid fixture history envelope on line {line_number}") from exc
+        print(json.dumps(result, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()

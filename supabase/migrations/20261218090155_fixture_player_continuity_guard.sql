@@ -1,0 +1,277 @@
+begin;
+
+-- Both ordinary statistics writers already use this RPC within the source
+-- write fence. Keep the replacement private so the protection cannot be
+-- accidentally skipped by continuing to call the previous implementation.
+alter function public.publish_fixture_detail_atomic_v2(bigint,bigint,jsonb,jsonb,jsonb,jsonb)
+  set schema operations;
+alter function operations.publish_fixture_detail_atomic_v2(bigint,bigint,jsonb,jsonb,jsonb,jsonb)
+  rename to replace_fixture_detail_unchecked_v1;
+revoke all on function operations.replace_fixture_detail_unchecked_v1(bigint,bigint,jsonb,jsonb,jsonb,jsonb)
+  from public, anon, authenticated, service_role;
+
+create table if not exists operations.fixture_player_continuity_receipts (
+  fixture_id bigint primary key,
+  snapshot_id bigint not null,
+  appearance_keys jsonb not null,
+  statistic_keys jsonb not null,
+  published_at timestamptz not null
+);
+create index if not exists fixture_player_continuity_receipts_recency
+  on operations.fixture_player_continuity_receipts (published_at);
+create table if not exists operations.fixture_player_continuity_incidents (
+  fixture_id bigint primary key,
+  prior_snapshot_id bigint,
+  candidate_snapshot_id bigint,
+  gaps jsonb not null,
+  first_seen_at timestamptz not null,
+  last_seen_at timestamptz not null,
+  resolved_at timestamptz
+);
+-- Exceptional provider deletions or identity corrections require review of
+-- the exact source revision and expected change, never an inferred mapping
+-- or a generic switch that can authorise a later provider payload.
+create table if not exists operations.fixture_player_continuity_reviews (
+  fixture_id bigint not null,
+  prior_snapshot_id bigint not null,
+  candidate_snapshot_id bigint not null,
+  gaps jsonb not null,
+  evidence_reference text not null check (length(btrim(evidence_reference)) > 0),
+  reviewed_at timestamptz not null default now(),
+  primary key (fixture_id, prior_snapshot_id, candidate_snapshot_id)
+);
+alter table operations.fixture_player_continuity_receipts enable row level security;
+alter table operations.fixture_player_continuity_incidents enable row level security;
+alter table operations.fixture_player_continuity_reviews enable row level security;
+revoke all on operations.fixture_player_continuity_receipts,
+  operations.fixture_player_continuity_incidents, operations.fixture_player_continuity_reviews
+  from public, anon, authenticated, service_role;
+
+create or replace function operations.fixture_provider_lineup_identities_v1(p_payload jsonb)
+returns table(lineup_id text, team_id text, player_id text, embedded_player_id text)
+language sql immutable
+set search_path = ''
+as $$
+  select l->>'id', l->>'team_id', l->>'player_id', l#>>'{player,id}'
+  from jsonb_array_elements(
+    case when jsonb_typeof(p_payload->'lineups') = 'array'
+      then p_payload->'lineups' else '[]'::jsonb end
+  ) l
+  where l->>'id' is not null and l->>'team_id' is not null
+$$;
+revoke all on function operations.fixture_provider_lineup_identities_v1(jsonb) from public, anon, authenticated, service_role;
+
+create or replace function operations.fixture_provider_stat_identities_v1(p_payload jsonb)
+returns table(lineup_id text, stat_id text, team_id text, type_id text, player_id text)
+language sql immutable
+set search_path = ''
+as $$
+  select l->>'id', d->>'id', coalesce(d->>'team_id', l->>'team_id'), d->>'type_id', d->>'player_id'
+  from jsonb_array_elements(
+    case when jsonb_typeof(p_payload->'lineups') = 'array'
+      then p_payload->'lineups' else '[]'::jsonb end
+  ) l
+  cross join lateral jsonb_array_elements(
+    case when jsonb_typeof(l->'details') = 'array'
+      then l->'details' else '[]'::jsonb end
+  ) d
+  where l->>'id' is not null and d->>'id' is not null
+$$;
+revoke all on function operations.fixture_provider_stat_identities_v1(jsonb) from public, anon, authenticated, service_role;
+
+create function public.publish_fixture_detail_atomic_v2(
+  p_fixture_id bigint, p_snapshot_id bigint, p_players jsonb,
+  p_fixture_players jsonb, p_fixture_statistics jsonb,
+  p_fixture_player_statistics jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  baseline_snapshot_id bigint;
+  prior_payload jsonb;
+  candidate_payload jsonb;
+  prior_appearances jsonb;
+  prior_statistics jsonb;
+  candidate_appearances jsonb;
+  candidate_statistics jsonb;
+  candidate_stat_values jsonb;
+  gaps_found jsonb;
+  result jsonb;
+  observed_at timestamptz := clock_timestamp();
+begin
+  -- Compare and publish under the same fixture lock used by the original RPC.
+  perform 1 from public.fixtures where id = p_fixture_id for update;
+  if p_snapshot_id is not null then
+    select payload into candidate_payload from public.fixture_detail_snapshots
+      where id = p_snapshot_id and fixture_id = p_fixture_id;
+    if not found then
+      raise exception using errcode = '23503', message = 'Fixture detail continuity snapshot does not match fixture';
+    end if;
+  end if;
+
+  select r.snapshot_id, r.appearance_keys, r.statistic_keys
+    into baseline_snapshot_id, prior_appearances, prior_statistics
+    from operations.fixture_player_continuity_receipts r where r.fixture_id = p_fixture_id;
+  if not found then
+    -- Initial deployment has no continuity receipt. Seed the comparison
+    -- from serving rows with positive proof of an accepted source revision.
+    select d.accepted_snapshot_id into baseline_snapshot_id
+      from public.fixture_detail_delivery_status d where d.fixture_id = p_fixture_id;
+    select coalesce(jsonb_agg(jsonb_build_object('player_id', a.player_id, 'team_id', a.team_id)), '[]')
+      into prior_appearances
+      from public.fixture_players a join public.fixture_detail_snapshots s
+        on s.id = a.provider_snapshot_id and s.fixture_id = a.fixture_id and s.accepted_at is not null
+      where a.fixture_id = p_fixture_id;
+    select coalesce(jsonb_agg(jsonb_build_object('player_id', f.player_id, 'team_id', f.team_id, 'type_id', f.type_id, 'value', f.value)), '[]')
+      into prior_statistics
+      from public.fixture_player_statistics f join public.fixture_detail_snapshots s
+        on s.id = f.provider_snapshot_id and s.fixture_id = f.fixture_id and s.accepted_at is not null
+      where f.fixture_id = p_fixture_id and f.value is not null;
+  end if;
+  if baseline_snapshot_id is not null then
+    select payload into prior_payload from public.fixture_detail_snapshots
+      where id = baseline_snapshot_id and fixture_id = p_fixture_id;
+  end if;
+
+  select coalesce(jsonb_agg(distinct jsonb_build_object('player_id', a.player_id, 'team_id', a.team_id)), '[]')
+    into candidate_appearances
+    from jsonb_to_recordset(coalesce(p_fixture_players, '[]')) a(player_id bigint, team_id bigint)
+    where a.player_id is not null and a.team_id is not null;
+  select coalesce(jsonb_agg(distinct jsonb_build_object('player_id', f.player_id, 'team_id', f.team_id, 'type_id', f.type_id)), '[]')
+    into candidate_statistics
+    from jsonb_to_recordset(coalesce(p_fixture_player_statistics, '[]')) f(player_id bigint, team_id bigint, type_id integer, value numeric)
+    where f.player_id is not null and f.team_id is not null and f.type_id is not null and f.value is not null;
+
+  select coalesce(jsonb_agg(distinct jsonb_build_object(
+      'player_id', f.player_id, 'team_id', f.team_id, 'type_id', f.type_id, 'value', f.value
+    )), '[]')
+    into candidate_stat_values
+    from jsonb_to_recordset(coalesce(p_fixture_player_statistics, '[]')) f(player_id bigint, team_id bigint, type_id integer, value numeric)
+    where f.player_id is not null and f.team_id is not null and f.type_id is not null and f.value is not null;
+
+  with missing_appearances as (
+    select value from jsonb_array_elements(prior_appearances)
+    except
+    select value from jsonb_array_elements(candidate_appearances)
+  ), missing_statistics as (
+    select value - 'value' as value from jsonb_array_elements(prior_statistics)
+    except
+    select value from jsonb_array_elements(candidate_statistics)
+  ), unverified_value_changes as (
+    select value from jsonb_array_elements(prior_statistics) where p_snapshot_id is null
+    except
+    select value from jsonb_array_elements(candidate_stat_values)
+  ), identity_conflicts as (
+    select distinct jsonb_build_object('lineup_id', old.lineup_id, 'team_id', old.team_id,
+      'prior_player_id', old.player_id, 'incoming_player_id', new.player_id,
+      'incoming_embedded_player_id', new.embedded_player_id) as value
+    from operations.fixture_provider_lineup_identities_v1(prior_payload) old
+    join operations.fixture_provider_lineup_identities_v1(candidate_payload) new
+      using (lineup_id, team_id)
+    where old.player_id is not null
+      and (old.player_id is distinct from new.player_id
+        or (new.embedded_player_id is not null and new.embedded_player_id is distinct from new.player_id))
+  ), statistic_conflicts as (
+    select distinct jsonb_build_object('stat_id', old.stat_id, 'lineup_id', old.lineup_id,
+      'incoming_lineup_id', new.lineup_id, 'prior_team_id', old.team_id, 'incoming_team_id', new.team_id,
+      'prior_type_id', old.type_id, 'incoming_type_id', new.type_id,
+      'prior_player_id', old.player_id, 'incoming_player_id', new.player_id) as value
+    from operations.fixture_provider_stat_identities_v1(prior_payload) old
+    join operations.fixture_provider_stat_identities_v1(candidate_payload) new using (stat_id)
+    where old.team_id is distinct from new.team_id or old.type_id is distinct from new.type_id
+       or old.lineup_id is distinct from new.lineup_id
+       or (old.player_id is not null and old.player_id is distinct from new.player_id)
+  )
+  select jsonb_build_object(
+    'appearances', coalesce((select jsonb_agg(value order by value) from missing_appearances), '[]'),
+    'statistics', coalesce((select jsonb_agg(value order by value) from missing_statistics), '[]'),
+    'identities', coalesce((select jsonb_agg(value order by value) from identity_conflicts), '[]'),
+    'statistic_identities', coalesce((select jsonb_agg(value order by value) from statistic_conflicts), '[]'),
+    'unverified_value_changes', coalesce((select jsonb_agg(value order by value) from unverified_value_changes), '[]')
+  ) into gaps_found;
+
+  if gaps_found <> '{"appearances":[],"statistics":[],"identities":[],"statistic_identities":[],"unverified_value_changes":[]}'::jsonb
+    and not exists (
+      select 1 from operations.fixture_player_continuity_reviews r
+      where r.fixture_id = p_fixture_id and r.prior_snapshot_id = baseline_snapshot_id
+        and r.candidate_snapshot_id = p_snapshot_id and r.gaps = gaps_found
+    ) then
+    insert into operations.fixture_player_continuity_incidents as i
+      (fixture_id, prior_snapshot_id, candidate_snapshot_id, gaps, first_seen_at, last_seen_at)
+    values (p_fixture_id, baseline_snapshot_id, p_snapshot_id, gaps_found, observed_at, observed_at)
+    on conflict (fixture_id) do update set
+      prior_snapshot_id = excluded.prior_snapshot_id,
+      candidate_snapshot_id = excluded.candidate_snapshot_id,
+      gaps = excluded.gaps,
+      first_seen_at = case when i.resolved_at is null then i.first_seen_at else excluded.first_seen_at end,
+      last_seen_at = excluded.last_seen_at,
+      resolved_at = null;
+    return jsonb_build_object('fixture_id', p_fixture_id, 'deferred', 'player_fact_continuity');
+  end if;
+
+  -- A snapshotless refresh can never replace verified detail or clear its
+  -- provenance. A no-change refresh is a quiet deferral.
+  if p_snapshot_id is null and (baseline_snapshot_id is not null
+      or jsonb_array_length(prior_appearances) > 0 or jsonb_array_length(prior_statistics) > 0) then
+    return jsonb_build_object('fixture_id', p_fixture_id, 'deferred', 'verified_snapshot_required');
+  end if;
+
+  result := operations.replace_fixture_detail_unchecked_v1(
+    p_fixture_id, p_snapshot_id, p_players, p_fixture_players, p_fixture_statistics, p_fixture_player_statistics
+  );
+  -- Snapshot provenance is essential. A legacy transaction without a snapshot
+  -- may keep existing facts, but cannot establish a new verified baseline.
+  if p_snapshot_id is not null then
+    insert into operations.fixture_player_continuity_receipts
+      (fixture_id, snapshot_id, appearance_keys, statistic_keys, published_at)
+    values (p_fixture_id, p_snapshot_id, candidate_appearances, candidate_stat_values, observed_at)
+    on conflict (fixture_id) do update set snapshot_id = excluded.snapshot_id,
+      appearance_keys = excluded.appearance_keys, statistic_keys = excluded.statistic_keys,
+      published_at = excluded.published_at;
+    update operations.fixture_player_continuity_incidents
+      set resolved_at = observed_at where fixture_id = p_fixture_id and resolved_at is null;
+  end if;
+  return result;
+end
+$$;
+revoke all on function public.publish_fixture_detail_atomic_v2(bigint,bigint,jsonb,jsonb,jsonb,jsonb)
+  from public, anon, authenticated;
+grant execute on function public.publish_fixture_detail_atomic_v2(bigint,bigint,jsonb,jsonb,jsonb,jsonb) to service_role;
+
+-- Independently compare the exact published receipt with serving. The scope
+-- matches the recent detail checks, while open incidents remain visible.
+create or replace view operations.fixture_player_continuity_evidence_v1 as
+with subjects as (
+  select fixture_id from operations.fixture_player_continuity_incidents where resolved_at is null
+  union
+  select fixture_id from operations.fixture_player_continuity_receipts
+  where published_at >= now() - interval '8 days'
+)
+select sub.fixture_id, i.first_seen_at as hold_since,
+  exists (
+    select 1 from jsonb_to_recordset(r.appearance_keys) e(player_id bigint, team_id bigint)
+    where not exists (
+      select 1 from public.fixture_players a
+      where a.fixture_id = sub.fixture_id and a.player_id = e.player_id and a.team_id = e.team_id
+    )
+  ) as missing_appearance,
+  exists (
+    select 1 from jsonb_to_recordset(r.statistic_keys) e(player_id bigint, team_id bigint, type_id integer, value numeric)
+    where not exists (
+      select 1 from public.fixture_player_statistics a
+      where a.fixture_id = sub.fixture_id and a.player_id = e.player_id and a.team_id = e.team_id
+        and a.type_id = e.type_id and a.value = e.value
+    )
+  ) as missing_statistic
+from subjects sub
+left join operations.fixture_player_continuity_incidents i
+  on i.fixture_id = sub.fixture_id and i.resolved_at is null
+left join operations.fixture_player_continuity_receipts r on r.fixture_id = sub.fixture_id;
+revoke all on operations.fixture_player_continuity_evidence_v1 from public, anon, authenticated, service_role;
+grant select on operations.fixture_player_continuity_evidence_v1
+  to oddssearch_operations_reader, oddssearch_operations_check_runner;
+
+commit;

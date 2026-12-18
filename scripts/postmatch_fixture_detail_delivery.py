@@ -2536,6 +2536,21 @@ def export_fixture(
     return subprocess.run(command, text=True, capture_output=True, check=False)
 
 
+def export_held_player_facts(result: subprocess.CompletedProcess, fixture_id: int) -> bool:
+    """Recognise only the exact invocation's successful continuity deferral."""
+    if result.returncode != 1 or not result.stdout:
+        return False
+    try:
+        summary = json.loads(result.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return False
+    return (
+        isinstance(summary, dict)
+        and summary.get("explicit_fixture_ids") == [fixture_id]
+        and summary.get("player_fact_continuity_deferred") == [fixture_id]
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--leagues", default=None)
@@ -3295,6 +3310,18 @@ def main() -> int:
                 export_report_path,
                 snapshot_id=snapshot_id,
             )
+            if export_held_player_facts(export_result, fixture_id):
+                next_at = backoff_time(attempt, utc_now())
+                message = "Previously verified player identity/statistic facts retained; provider revision held"
+                update_ledger(
+                    conn, fixture_id, "provider_pending", attempt, assessment,
+                    source=source, error=message, next_attempt_at=next_at,
+                )
+                publish_delivery_status(target_url, conn, fixture_id)
+                report["provider_pending"].append({
+                    "fixture_id": fixture_id, "next_attempt_at": next_at, "reason": message,
+                })
+                continue
             if export_result.returncode != 0:
                 message = (export_result.stderr or export_result.stdout or "export failed")[-4000:]
                 prior_retry_used = (
