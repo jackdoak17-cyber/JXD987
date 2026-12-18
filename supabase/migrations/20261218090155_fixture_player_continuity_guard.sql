@@ -1,4 +1,7 @@
 begin;
+set local lock_timeout = '5s';
+set local statement_timeout = '20s';
+select pg_advisory_xact_lock(hashtextextended('fixture_core_source_revision_v1', 0));
 
 -- Both ordinary statistics writers already use this RPC within the source
 -- write fence. Keep the replacement private so the protection cannot be
