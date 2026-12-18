@@ -23,7 +23,10 @@ def identity(value):
 
 def snapshot_facts(lineups):
     """Keep stable provider tokens alongside player/team/type facts."""
-    facts, stable, appearances, roster = {}, defaultdict(set), set(), defaultdict(set)
+    facts = defaultdict(set)
+    stable = defaultdict(lambda: defaultdict(set))
+    appearances = set()
+    roster = defaultdict(set)
     for lineup in lineups or []:
         team = identity(lineup.get("team_id"))
         player = identity(lineup.get("player_id"))
@@ -41,10 +44,11 @@ def snapshot_facts(lineups):
             if kind is None or value is None:
                 continue
             provider_id = identity(detail.get("id"))
+            number = Decimal(str(value))
             if lineup_id is not None and provider_id is not None:
-                stable[(team, lineup_id, provider_id, kind)].add(player)
+                stable[(team, lineup_id, provider_id, kind)][player].add(number)
             if player is not None:
-                facts.setdefault((team, player, kind), set()).add(Decimal(str(value)))
+                facts[(team, player, kind)].add(number)
     return facts, stable, appearances, roster
 
 
@@ -54,7 +58,7 @@ def summarise(envelope):
     recovered = set()
     previous = {}
     counts = Counter()
-    known_associations = defaultdict(set)
+    known_associations = defaultdict(lambda: defaultdict(set))
     known_lineup_associations = defaultdict(set)
     snapshots = envelope["snapshots"]
     latest_appearances = set()
@@ -67,7 +71,8 @@ def summarise(envelope):
         counts["transition_key_removals"] += len(removed)
         counts["transition_value_changes"] += sum(previous[key] != facts[key] for key in previous.keys() & facts.keys())
         for token, players in stable.items():
-            known_associations[token].update(players)
+            for player, values in players.items():
+                known_associations[token][player].update(values)
         for token, players in roster.items():
             known_lineup_associations[token].update(players)
         for key, values in facts.items():
@@ -80,21 +85,29 @@ def summarise(envelope):
     absent = all_facts.keys() - serving.keys()
     null_keys = set()
     reassigned_keys = set()
-    for token, identities in known_associations.items():
+    null_same_value = set()
+    reassigned_same_value = set()
+    for token, historical_identity_values in known_associations.items():
         team, _, _, kind = token
-        nonnull = identities - {None}
-        if None in identities and nonnull:
+        nonnull = historical_identity_values.keys() - {None}
+        if None in historical_identity_values and nonnull:
             counts["mixed_null_stat_identifiers"] += 1
         if len(nonnull) > 1:
             counts["conflicting_nonnull_stat_identifiers"] += 1
-        if token not in latest_stable:
+        latest_identity_values = latest_stable.get(token)
+        if not latest_identity_values:
             continue
-        for prior in nonnull - latest_stable[token]:
+        for prior in nonnull - latest_identity_values.keys():
             key = (team, prior, kind)
-            if latest_stable[token] == {None}:
+            prior_positive = {value for value in historical_identity_values[prior] if value > 0}
+            if latest_identity_values.keys() == {None}:
                 null_keys.add(key)
+                if latest_identity_values[None] & prior_positive:
+                    null_same_value.add(key)
             else:
                 reassigned_keys.add(key)
+                if any(values & prior_positive for player, values in latest_identity_values.items() if player is not None):
+                    reassigned_same_value.add(key)
     counts["conflicting_nonnull_lineup_identifiers"] = sum(
         len(players - {None}) > 1 for players in known_lineup_associations.values()
     )
@@ -120,6 +133,9 @@ def summarise(envelope):
         "latest_provider_keys_absent_from_serving": sorted(latest_absent),
         "eligible_null_identity_candidates": sorted(absent & null_keys),
         "conflicting_identity_candidates": sorted(absent & reassigned_keys),
+        "missing_positive_value_still_supplied_without_identity": sorted(positive & null_same_value),
+        "missing_positive_value_still_supplied_under_changed_identity": sorted(positive & reassigned_same_value),
+        "missing_positive_value_without_matching_stable_evidence": sorted(positive - null_same_value - reassigned_same_value),
         "recovered_keys_still_served": sorted(recovered.intersection(serving)),
         "latest_serving_value_differences": sorted(
             (key, str(serving[key]), sorted(map(str, previous[key])))
