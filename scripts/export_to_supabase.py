@@ -1967,16 +1967,17 @@ def main():
                             row for row in fixture_player_stats if int(row["fixture_id"]) == int(fixture_id)
                         ],
                     )
-                    if outcome.get("deferred") == "player_fact_continuity":
+                    reason = outcome.get("deferred")
+                    if reason == "player_fact_continuity":
                         atomic_failures.append({
                             "fixture_id": int(fixture_id),
                             "failure_class": "provider_pending",
                             "stage": "player_fact_continuity",
                             "error": "Previously verified player facts retained; provider revision held",
                         })
-                    elif outcome.get("deferred"):
+                    elif reason:
                         atomic_deferred.append(int(fixture_id))
-                        log.warning("Deferred quarantined fixture %s: validated snapshot required", fixture_id)
+                        log.info("Deferred fixture %s: %s", fixture_id, reason)
                     else:
                         atomic_published[str(fixture_id)] = 1
                 except Exception as exc:

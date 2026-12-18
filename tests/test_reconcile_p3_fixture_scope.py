@@ -543,3 +543,87 @@ def test_p3_cutoff_uses_same_clock_as_source_window():
     assert ids == [1, 2, 3, 4]
     assert p3_ids == [2, 3]
     assert kickoffs[2] == rows[1][1]
+
+
+@pytest.mark.parametrize("extra_missing, drift_count, partial_frontier, partial_exact, should_admit, should_pass", [
+    (0, 3, False, False, True, True),  # retained 29 + 3 incident
+    (2, 3, False, False, True, True),  # earlier UTC days use exact lookup
+    (1, 25, False, False, False, False),
+    (0, 3, True, False, True, False),
+    (0, 3, False, True, True, False),
+])
+def test_mixed_frontier_recovery(monkeypatch, tmp_path, extra_missing, drift_count,
+                                 partial_frontier, partial_exact, should_admit, should_pass):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 18, 17, 24, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(scope, "datetime", Clock)
+    now = Clock.now(timezone.utc)
+    frontier_ids = list(range(1000, 1029))
+    earlier_ids = list(range(2000, 2000 + extra_missing))
+    drift_ids = list(range(3000, 3000 + drift_count))
+    missing_ids = frontier_ids + earlier_ids
+    starts = {fid: datetime(2027, 1, 1, 15, tzinfo=timezone.utc) for fid in frontier_ids}
+    starts.update({fid: now + timedelta(days=3, hours=index) for index, fid in enumerate(earlier_ids + drift_ids)})
+    source = {fid: {
+        "fixture_id": fid, "league_id": 12, "starting_at": start.isoformat(), "status": "NS", "status_code": "NS",
+        "home_team_id": 31, "away_team_id": 32, "home_score": None, "away_score": None,
+        "home_ht_score": None, "away_ht_score": None, "provider_placeholder": False,
+        "provider_participant_placeholder": False, "has_provider_scores": False,
+    } for fid, start in starts.items()}
+    local = {fid: dict(source[fid], starting_at=now - timedelta(hours=1)) for fid in drift_ids}
+    calls = []
+
+    def persist(ids):
+        for fid in ids:
+            local[fid] = dict(source[fid], starting_at=starts[fid].isoformat(),
+                              provider_observed_at=now.isoformat(), raw_provider_fixture_id=fid)
+
+    def recover(_service, leagues, ids, frontier, *_args):
+        assert leagues == [12] and ids == frontier_ids and frontier.isoformat() == "2027-01-01"
+        calls.append("frontier")
+        if partial_frontier:
+            raise ValueError("provider response omitted a fixture")
+        persist(ids)
+        return len(ids), {"complete": True, "page_count": 1, "rows": len(ids)}
+
+    def exact(ids, **_kwargs):
+        assert ids == earlier_ids + drift_ids
+        calls.append("exact")
+        completed = ids[:-1] if partial_exact else ids
+        persist(completed)
+        return len(completed)
+
+    for name, fake in {
+        "get_db_url": lambda: "postgres://unused",
+        "canonical_ids": lambda *_: (list(starts), list(starts), starts),
+        "canonical_placeholder_evidence": lambda *_: {},
+        "canonical_placeholder_rows": lambda *_: source,
+        "local_ids": lambda *_: set(local),
+        "local_kickoffs": lambda *_: {fid: scope._observed(row["starting_at"]) for fid, row in local.items()},
+        "local_placeholder_evidence": lambda *_: {},
+        "local_identity_rows": lambda _path, ids: {fid: local[fid] for fid in ids if fid in local},
+        "create_engine": lambda *_a, **_kw: _Engine(),
+        "get_session": lambda *_: Mock(),
+        "SportMonksClient": lambda: object(),
+        "SyncService": lambda *_: SimpleNamespace(ensure_schema=lambda: None, reconcile_fixtures=exact),
+        "recover_frontier": recover,
+    }.items():
+        monkeypatch.setattr(scope, name, fake)
+    monkeypatch.setattr(scope.psycopg2, "connect", lambda *_a, **_kw: _Connection())
+    report_path = tmp_path / "scope.json"
+    monkeypatch.setattr(sys, "argv", ["scope", "--leagues", "12", "--days-forward", "14",
+                                   "--report-out", str(report_path)])
+    assert scope.main() == (0 if should_pass else 1)
+    report = json.loads(report_path.read_text())
+    assert report["ok"] is should_pass
+    assert calls == ([] if not should_admit else ["frontier"] if partial_frontier else ["frontier", "exact"])
+    if should_pass:
+        from scripts.p3_identity_isolation import verified_frontier_collection
+
+        assert report["reconcile_request_count"] == len(missing_ids) + len(drift_ids)
+        assert verified_frontier_collection(report, now)
+        report["frontier_collection"]["exact_fixture_ids"][0] = frontier_ids[0]
+        assert not verified_frontier_collection(report, now)

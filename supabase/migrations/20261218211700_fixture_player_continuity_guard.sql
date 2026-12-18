@@ -158,6 +158,7 @@ declare
   baseline_snapshot_id bigint;
   prior_payload jsonb;
   candidate_payload jsonb;
+  candidate_finished boolean := false;
   prior_appearances jsonb;
   prior_statistics jsonb;
   candidate_appearances jsonb;
@@ -170,8 +171,10 @@ begin
   -- Compare and publish under the same fixture lock used by the original RPC.
   perform 1 from public.fixtures where id = p_fixture_id for update;
   if p_snapshot_id is not null then
-    select payload into candidate_payload from public.fixture_detail_snapshots
-      where id = p_snapshot_id and fixture_id = p_fixture_id;
+    select payload, upper(coalesce(provider_status, '')) in ('FT','AET','FT_PEN','FTP','PEN','FINISHED','ENDED')
+      into candidate_payload, candidate_finished
+    from public.fixture_detail_snapshots
+    where id = p_snapshot_id and fixture_id = p_fixture_id;
     if not found then
       raise exception using errcode = '23503', message = 'Fixture detail continuity snapshot does not match fixture';
     end if;
@@ -222,9 +225,34 @@ begin
     except
     select value from jsonb_array_elements(candidate_appearances)
   ), missing_statistics as (
-    select value - 'value' as value from jsonb_array_elements(prior_statistics)
-    except
-    select value from jsonb_array_elements(candidate_statistics)
+    select stat - 'value' as value
+    from jsonb_array_elements(prior_statistics) stat
+    where not exists (
+        select 1 from jsonb_array_elements(candidate_statistics) current_stat
+        where current_stat = stat - 'value'
+      )
+      and not (
+        -- A previously verified zero may use ordinary provider omission.
+        -- Even complete coverage alone cannot turn a prior positive into zero.
+        candidate_finished and (stat->>'value')::numeric = 0
+        and exists (
+          select 1 from public.player_stats_metric_contract contract
+          where contract.enabled and contract.zero_safe and contract.value_semantics = 'count'
+            and (stat->>'type_id')::integer = any(contract.source_type_ids)
+        )
+        and exists (
+          select 1 from jsonb_to_recordset(coalesce(p_fixture_players, '[]'))
+            appearance(player_id bigint, team_id bigint, minutes_played integer)
+          where appearance.player_id = (stat->>'player_id')::bigint
+            and appearance.team_id = (stat->>'team_id')::bigint and appearance.minutes_played > 0
+        )
+        and exists (
+          select 1 from jsonb_to_recordset(candidate_stat_values)
+            witness(team_id bigint, type_id integer, value numeric)
+          where witness.team_id = (stat->>'team_id')::bigint
+            and witness.type_id = (stat->>'type_id')::integer and witness.value > 0
+        )
+      )
   ), unverified_value_changes as (
     select value from jsonb_array_elements(prior_statistics) where p_snapshot_id is null
     except

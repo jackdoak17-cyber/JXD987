@@ -19,8 +19,12 @@ create table teams(id bigint primary key);
 create table fixtures(id bigint primary key, home_team_id bigint, away_team_id bigint);
 create table players(id bigint primary key, name text, display_name text, short_name text, common_name text,
   team_id bigint, team_updated_at timestamptz, image_path text);
-create table fixture_detail_snapshots(id bigint primary key, fixture_id bigint, payload jsonb, accepted_at timestamptz);
+create table fixture_detail_snapshots(id bigint primary key, fixture_id bigint, payload jsonb, accepted_at timestamptz, provider_status text not null default 'FT');
 create table fixture_detail_delivery_status(fixture_id bigint primary key, accepted_snapshot_id bigint);
+create table player_stats_metric_contract (
+  metric_key text primary key, enabled boolean not null, zero_safe boolean not null, value_semantics text not null, source_type_ids integer[] not null
+);
+insert into player_stats_metric_contract values ('tackles',true,true,'count',array[78]), ('rating',true,false,'rating',array[118]);
 create table fixture_players(fixture_id bigint, player_id bigint, team_id bigint, is_starter boolean,
   minutes_played integer, position_name text, detailed_position_id bigint, detailed_position_name text,
   detailed_position_code text, formation_field text, lineup_detailed_position_id bigint,
@@ -35,7 +39,7 @@ create table fixture_player_statistics(fixture_id bigint, player_id bigint, team
 insert into teams values (11), (22);
 insert into fixtures values (1,11,22), (2,11,22);
 insert into players (id,name) values (37261890,'Dhari Al-Anazi'), (17,'A different player');
-insert into fixture_detail_snapshots values
+insert into fixture_detail_snapshots(id,fixture_id,payload,accepted_at) values
   (316771,1,'{"lineups":[{"id":14675652148,"team_id":11,"player_id":37261890,"details":[{"id":2435544713,"type_id":78,"team_id":11,"player_id":37261890}]}]}',now()),
   (317722,1,'{"lineups":[{"id":14675652148,"team_id":11,"player_id":null,"details":[{"id":2435544713,"type_id":78,"team_id":11,"player_id":null}]}]}',null),
   (318001,1,'{"lineups":[{"id":14675652148,"team_id":11,"player_id":17,"details":[{"id":2435544713,"type_id":78,"team_id":11,"player_id":17}]}]}',null),
@@ -46,7 +50,8 @@ insert into fixture_detail_delivery_status values (1,316771);
 select public.publish_fixture_detail_atomic_v2(1,316771,'[]','[{"player_id":37261890,"team_id":11}]','[]',
   '[{"player_id":37261890,"team_id":11,"type_id":78,"value":3}]');
 
-\ir ../../supabase/migrations/20261218090155_fixture_player_continuity_guard.sql
+\ir ../../supabase/migrations/20261218205200_protect_accepted_fixture_detail.sql
+\ir ../../supabase/migrations/20261218211700_fixture_player_continuity_guard.sql
 
 do $test$
 declare
@@ -147,7 +152,7 @@ $test$;
 
 -- Characterize the current behavior while the omitted-zero policy is reviewed.
 insert into fixtures values (3,11,22), (4,11,22);
-insert into fixture_detail_snapshots values
+insert into fixture_detail_snapshots(id,fixture_id,payload,accepted_at) values
   (320001,3,'{"lineups":[]}',now()),
   (320002,3,'{"lineups":[]}',null),
   (320003,4,'{"lineups":[]}',now()),
@@ -186,6 +191,44 @@ begin
   end if;
 end
 $review$;
+
+-- Ordinary covered omissions may represent an already verified zero.
+-- Similar omissions cannot erase a verified positive or an undefined rate.
+insert into fixtures values (5,11,22), (6,11,22), (7,11,22), (8,11,22);
+insert into fixture_detail_snapshots(id,fixture_id,payload,accepted_at,provider_status) values
+  (51,5,'{}',now(),'FT'), (52,5,'{}',null,'FT'),
+  (61,6,'{}',now(),'FT'), (62,6,'{}',null,'FT'),
+  (71,7,'{}',now(),'FT'), (72,7,'{}',null,'LIVE'),
+  (81,8,'{}',now(),'FT'), (82,8,'{}',null,'FT');
+do $zero$
+declare
+  appearances constant jsonb := '[{"player_id":37261890,"team_id":11,"minutes_played":71},
+                                   {"player_id":17,"team_id":11,"minutes_played":40}]';
+  witness constant jsonb := '[{"player_id":17,"team_id":11,"type_id":78,"value":2}]';
+  prior_zero constant jsonb := '[{"player_id":37261890,"team_id":11,"type_id":78,"value":0}]';
+  prior_positive constant jsonb := '[{"player_id":37261890,"team_id":11,"type_id":78,"value":3}]';
+begin
+  perform public.publish_fixture_detail_atomic_v2(5,51,'[]',appearances,'[]',prior_zero || witness);
+  perform public.publish_fixture_detail_atomic_v2(6,61,'[]',appearances,'[]',prior_positive || witness);
+  perform public.publish_fixture_detail_atomic_v2(7,71,'[]',appearances,'[]',prior_zero || witness);
+  perform public.publish_fixture_detail_atomic_v2(8,81,'[]',appearances,'[]',prior_zero || witness);
+  if public.publish_fixture_detail_atomic_v2(5,52,'[]',appearances,'[]',witness) ? 'deferred' then
+    raise exception 'Ordinary covered omitted zero was held';
+  end if;
+  if public.publish_fixture_detail_atomic_v2(6,62,'[]',appearances,'[]',witness)->>'deferred'
+       is distinct from 'player_fact_continuity' then
+    raise exception 'An unexplained positive-to-omitted revision was accepted';
+  end if;
+  if public.publish_fixture_detail_atomic_v2(7,72,'[]',appearances,'[]',witness)->>'deferred'
+       is distinct from 'player_fact_continuity' then
+    raise exception 'An in-play omission established a final zero';
+  end if;
+  if public.publish_fixture_detail_atomic_v2(8,82,'[]',appearances,'[]','[]')->>'deferred'
+       is distinct from 'player_fact_continuity' then
+    raise exception 'An uncovered omission falsely established a zero';
+  end if;
+end
+$zero$;
 
 set role oddssearch_operations_check_runner;
 select count(*) from operations.fixture_player_continuity_evidence_v1;

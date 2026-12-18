@@ -432,12 +432,44 @@ class FixtureDeliveryMetricsTests(unittest.TestCase):
 
         self.assertEqual(
             [row["id"] for row in history_rows_for_fixture(history, finished_fixture)],
-            [2, 1],
-        )
-        self.assertEqual(
-            [row["id"] for row in history_rows_for_fixture(history[1:], upcoming_fixture)],
             [1],
         )
+        self.assertEqual(
+            [row["id"] for row in history_rows_for_fixture(history, upcoming_fixture)],
+            [1],
+        )
+
+    def test_published_j1_history_excludes_target_and_other_equal_kickoffs(self) -> None:
+        kickoff = datetime(2026, 12, 16, 10, tzinfo=UTC)
+        # Frozen, newest-first score evidence. Scores are (home, away).
+        examples = (
+            (19719163, [(False, 3, 1), (False, 3, 2), (True, 1, 1),
+                        (True, 1, 1), (False, 2, 0)], {"avgPoints": 0.4, "over15Pct": 100}),
+            (19719161, [(True, 1, 0), (True, 0, 0), (False, 1, 2), (True, 0, 1),
+                        (True, 2, 3), (False, 0, 0), (True, 2, 2), (False, 1, 2)],
+             {"over15Pct": 50, "over25Pct": 50, "bttsPct": 50}),
+        )
+        for target_id, scores, expected in examples:
+            with self.subTest(fixture_id=target_id):
+                target = {"id": target_id, "starting_at": kickoff, "status": "FT",
+                          "status_code": "FT", "home_team_id": 1, "away_team_id": 2,
+                          "home_score": 1, "away_score": 0}
+                history = [{**target, "id": target_id + 1, "starting_at": kickoff + timedelta(days=1)},
+                           target, {**target, "id": 99}]
+                history.extend(
+                    {"id": n, "starting_at": kickoff - timedelta(days=n),
+                     "home_team_id": 1 if home else 2, "away_team_id": 2 if home else 1,
+                     "home_score": gf, "away_score": ga}
+                    for n, (home, gf, ga) in enumerate(scores, 1)
+                )
+                selected = history_rows_for_fixture(history, target)
+                self.assertEqual([row["id"] for row in selected], list(range(1, len(scores) + 1)))
+                metrics, newest = calculate_metrics(selected, 1, len(scores), None)
+                self.assertEqual({key: metrics[key] for key in expected}, expected)
+                self.assertLess(newest, kickoff)
+                venue_metrics, venue_newest = calculate_metrics(selected, 1, len(scores), "home")
+                self.assertEqual(venue_metrics["sample"], sum(home for home, _, _ in scores))
+                self.assertLess(venue_newest, kickoff)
 
 
 if __name__ == "__main__":
