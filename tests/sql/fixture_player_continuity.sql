@@ -158,6 +158,15 @@ declare
   appearances constant jsonb := '[{"player_id":37261890,"team_id":11}]';
   outcome jsonb;
 begin
+  begin
+    insert into fixture_players(fixture_id,player_id,team_id) values(3,17,11);
+    raise exception 'Alternate writer bypassed retained accepted history without a delivery pointer';
+  exception when check_violation then null;
+  end;
+  if public.publish_fixture_detail_atomic_v2(3,null,'[]','[]','[]','[]')->>'deferred'
+     is distinct from 'verified_snapshot_required' then
+    raise exception 'Snapshotless writer bypassed retained accepted history';
+  end if;
   perform public.publish_fixture_detail_atomic_v2(3,320001,'[]',appearances,'[]',
     '[{"player_id":37261890,"team_id":11,"type_id":78,"value":3},
       {"player_id":37261890,"team_id":11,"type_id":80,"value":4}]');

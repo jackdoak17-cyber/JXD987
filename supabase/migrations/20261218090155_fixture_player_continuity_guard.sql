@@ -86,6 +86,8 @@ begin
       exists (select 1 from operations.fixture_player_continuity_receipts r where r.fixture_id = f.fixture_id)
       or exists (select 1 from public.fixture_detail_delivery_status d
                  where d.fixture_id = f.fixture_id and d.accepted_snapshot_id is not null)
+      or exists (select 1 from public.fixture_detail_snapshots s
+                 where s.fixture_id = f.fixture_id and s.accepted_at is not null)
     )
   ) then
     raise exception using errcode = '23514',
@@ -278,7 +280,9 @@ begin
   -- A snapshotless refresh can never replace verified detail or clear its
   -- provenance. A no-change refresh is a quiet deferral.
   if p_snapshot_id is null and (baseline_snapshot_id is not null
-      or jsonb_array_length(prior_appearances) > 0 or jsonb_array_length(prior_statistics) > 0) then
+      or jsonb_array_length(prior_appearances) > 0 or jsonb_array_length(prior_statistics) > 0
+      or exists (select 1 from public.fixture_detail_snapshots s
+                 where s.fixture_id = p_fixture_id and s.accepted_at is not null)) then
     return jsonb_build_object('fixture_id', p_fixture_id, 'deferred', 'verified_snapshot_required');
   end if;
 
