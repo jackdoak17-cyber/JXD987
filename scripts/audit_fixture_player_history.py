@@ -28,22 +28,36 @@ def snapshot_facts(lineups):
     appearances = set()
     roster = defaultdict(set)
     for lineup in lineups or []:
-        team = identity(lineup.get("team_id"))
-        player = identity(lineup.get("player_id"))
-        lineup_id = identity(lineup.get("id"))
+        if isinstance(lineup, list):
+            raw_lineup, raw_team, raw_player, details = lineup
+        else:
+            raw_lineup = lineup.get("id")
+            raw_team = lineup.get("team_id")
+            raw_player = lineup.get("player_id")
+            details = lineup.get("details")
+        team = identity(raw_team)
+        player = identity(raw_player)
+        lineup_id = identity(raw_lineup)
         if team is None:
             continue
         if lineup_id is not None:
             roster[(team, lineup_id)].add(player)
         if player is not None:
             appearances.add((team, player))
-        for detail in lineup.get("details") or []:
-            kind = identity(detail.get("type_id") or (detail.get("type") or {}).get("id"))
-            raw_value = detail.get("data")
-            value = _extract_stat_value(raw_value if raw_value is not None else detail.get("value"))
+        for detail in details or []:
+            if isinstance(detail, list):
+                raw_id, raw_kind, nested_kind, raw_value, fallback_value = detail
+            else:
+                raw_id = detail.get("id")
+                raw_kind = detail.get("type_id")
+                nested_kind = (detail.get("type") or {}).get("id")
+                raw_value = detail.get("data")
+                fallback_value = detail.get("value")
+            kind = identity(raw_kind or nested_kind)
+            value = _extract_stat_value(raw_value if raw_value is not None else fallback_value)
             if kind is None or value is None:
                 continue
-            provider_id = identity(detail.get("id"))
+            provider_id = identity(raw_id)
             number = Decimal(str(value))
             if lineup_id is not None and provider_id is not None:
                 stable[(team, lineup_id, provider_id, kind)][player].add(number)

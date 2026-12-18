@@ -46,3 +46,10 @@ def test_explicit_zero_change_is_not_a_missing_serving_fact():
 def test_disappearing_token_cannot_prove_omitted_zero_or_continuity():
     result = audit([])
     assert result["missing_positive_value_without_matching_stable_evidence"] == [(1, 123, 78)]
+
+
+def test_compact_provider_evidence_classifies_identically_to_full_payload():
+    nested_value = {"value": 3}
+    compact = audit([[100, 1, None, [[200, None, 78, nested_value, 0]]]])
+    regular = audit([lineup(None, 3)])
+    assert compact == regular

@@ -23,12 +23,11 @@ select jsonb_build_object(
   'accepted_snapshot_id_at_read', b.accepted_snapshot_id, 'observed_at', statement_timestamp(),
   'snapshots', coalesce((
     select jsonb_agg(jsonb_build_object('id',s.id,'lineups',(
-      select jsonb_agg(jsonb_build_object(
-        'id', l->'id', 'team_id', l->'team_id', 'player_id', l->'player_id', 'details', (
-          select jsonb_agg(jsonb_build_object(
-            'id', d->'id', 'type_id', d->'type_id',
-            'type', jsonb_build_object('id',d#>'{type,id}'),
-            'data',d->'data', 'value',d->'value'
+      -- Compact tuples retain all inputs used in the independent classifier.
+      select jsonb_agg(jsonb_build_array(
+        l->'id', l->'team_id', l->'player_id', (
+          select jsonb_agg(jsonb_build_array(
+            d->'id', d->'type_id', d#>'{type,id}', d->'data', d->'value'
           ))
           from jsonb_array_elements(case when jsonb_typeof(l->'details') = 'array'
             then l->'details' else '[]'::jsonb end) d
