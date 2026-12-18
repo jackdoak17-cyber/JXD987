@@ -1845,17 +1845,10 @@ def calculate_metrics(history: list[dict[str, Any]], team_id: int, window: int, 
 def history_rows_for_fixture(
     history: list[dict[str, Any]],
     fixture: dict[str, Any],
-    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Select completed history without leaking an upcoming fixture result."""
+    """Select historical form strictly before the target kickoff."""
     fixture_time = fixture["starting_at"]
-    cutoff_inclusive = is_finished(fixture, now or datetime.now(UTC))
-    return [
-        row
-        for row in history
-        if row["starting_at"] < fixture_time
-        or (cutoff_inclusive and row["starting_at"] == fixture_time)
-    ]
+    return [row for row in history if row["starting_at"] < fixture_time]
 
 
 def write_metrics(
@@ -1866,7 +1859,6 @@ def write_metrics(
 ) -> tuple[int, dict[str, int]]:
     history_by_team_league = build_league_scoped_history(completed)
     history_by_team_season = build_season_scoped_history(completed)
-    now = datetime.now(UTC)
 
     values = []
     coverage = {
@@ -1899,7 +1891,7 @@ def write_metrics(
                     ) if fixture.get("season_id") is not None else None
                 )
                 prior = history_rows_for_fixture(
-                    history.get(history_key, []) if history_key is not None else [], fixture, now
+                    history.get(history_key, []) if history_key is not None else [], fixture
                 )
                 for window in METRIC_WINDOWS:
                     samples: dict[str, int] = {}
