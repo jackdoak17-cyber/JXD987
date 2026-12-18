@@ -1440,6 +1440,9 @@ def atomic_fixture_detail_publish(
                 (fixture_id, snapshot_id, *payloads),
             )
             row = cur.fetchone()
+            if row and row[0].get("deferred") == "verified_snapshot_required":
+                target_conn.commit()
+                return row[0]
             if recovering:
                 cur.execute("delete from public.fixture_stats_quality_exclusions where fixture_id = %s", (fixture_id,))
                 cur.execute("select public.refresh_player_stats_for_fixture(%s)", (fixture_id,))
@@ -1962,9 +1965,9 @@ def main():
                             row for row in fixture_player_stats if int(row["fixture_id"]) == int(fixture_id)
                         ],
                     )
-                    if outcome.get("deferred"):
+                    if reason := outcome.get("deferred"):
                         atomic_deferred.append(int(fixture_id))
-                        log.warning("Deferred quarantined fixture %s: validated snapshot required", fixture_id)
+                        log.info("Deferred fixture %s: %s", fixture_id, reason)
                     else:
                         atomic_published[str(fixture_id)] = 1
                 except Exception as exc:
