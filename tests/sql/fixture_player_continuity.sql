@@ -84,13 +84,41 @@ begin
     or exists (select 1 from operations.fixture_player_continuity_incidents where fixture_id=1 and resolved_at is null) then
     raise exception 'Legitimate zero or normal recovery blocked: %', outcome;
   end if;
+  -- Model the alternate writers' actual statement shapes. Each failure
+  -- must commit no partial replacement. An unverified pre-match row remains eligible.
+  begin
+    delete from fixture_players where fixture_id=1;
+    raise exception 'P2 direct appearance delete bypassed the guard';
+  exception when check_violation then null;
+  end;
+  begin
+    insert into fixture_players(fixture_id,player_id,team_id) values(1,17,11)
+      on conflict(fixture_id,player_id) do update set team_id=excluded.team_id;
+    raise exception 'P2 direct appearance upsert bypassed the guard';
+  exception when check_violation then null;
+  end;
+  begin
+    delete from fixture_player_statistics where fixture_id=1;
+    raise exception 'Scoped restore direct statistic delete bypassed the guard';
+  exception when check_violation then null;
+  end;
+  begin
+    update fixture_player_statistics set value=4 where fixture_id=1;
+    raise exception 'Alternate statistic update bypassed the guard';
+  exception when check_violation then null;
+  end;
+  insert into fixture_players(fixture_id,player_id,team_id) values(2,17,11);
+  delete from fixture_players where fixture_id=2;
+
   -- Ordinary parity/acceptance has no bearing on independent readback.
+  insert into operations.fixture_player_continuity_write_permits values (pg_current_xact_id(), 1);
   update fixture_player_statistics set value = 4 where fixture_id=1;
   if not exists (select 1 from operations.fixture_player_continuity_evidence_v1
                 where fixture_id=1 and missing_statistic and not missing_appearance) then
     raise exception 'Independent readback missed a changed serving value';
   end if;
   update fixture_player_statistics set value = 0 where fixture_id=1;
+  delete from operations.fixture_player_continuity_write_permits where fixture_id=1;
   if public.publish_fixture_detail_atomic_v2(1,318003,'[]',prior_appearance,'[]','[]')->>'deferred'
        is distinct from 'player_fact_continuity' then
     raise exception 'Missing statistic incorrectly treated as zero';
@@ -109,12 +137,46 @@ begin
   end if;
   if has_function_privilege('anon','public.publish_fixture_detail_atomic_v2(bigint,bigint,jsonb,jsonb,jsonb,jsonb)','EXECUTE')
     or has_function_privilege('service_role','operations.replace_fixture_detail_unchecked_v1(bigint,bigint,jsonb,jsonb,jsonb,jsonb)','EXECUTE')
+    or has_table_privilege('service_role','operations.fixture_player_continuity_write_permits','INSERT')
     or has_table_privilege('oddssearch_operations_check_runner','operations.fixture_player_continuity_reviews','INSERT')
     or not has_table_privilege('oddssearch_operations_check_runner','operations.fixture_player_continuity_evidence_v1','SELECT') then
     raise exception 'Continuity grants differ from contract';
   end if;
 end
 $test$;
+
+-- Characterize the current behavior while the omitted-zero policy is reviewed.
+insert into fixtures values (3,11,22), (4,11,22);
+insert into fixture_detail_snapshots values
+  (320001,3,'{"lineups":[]}',now()),
+  (320002,3,'{"lineups":[]}',null),
+  (320003,4,'{"lineups":[]}',now()),
+  (320004,4,'{"lineups":[]}',null);
+insert into fixture_detail_delivery_status values (4,320003);
+do $review$
+declare
+  appearances constant jsonb := '[{"player_id":37261890,"team_id":11}]';
+  outcome jsonb;
+begin
+  perform public.publish_fixture_detail_atomic_v2(3,320001,'[]',appearances,'[]',
+    '[{"player_id":37261890,"team_id":11,"type_id":78,"value":3},
+      {"player_id":37261890,"team_id":11,"type_id":80,"value":4}]');
+  outcome := public.publish_fixture_detail_atomic_v2(3,320002,'[]',appearances,'[]',
+    '[{"player_id":37261890,"team_id":11,"type_id":80,"value":0}]');
+  if outcome->>'deferred' is distinct from 'player_fact_continuity'
+    or (select value from fixture_player_statistics where fixture_id=3 and type_id=80) is distinct from 4 then
+    raise exception 'Draft changed whole-revision handling for mixed changes';
+  end if;
+  -- An accepted pointer without surviving facts cannot establish old serving.
+  outcome := public.publish_fixture_detail_atomic_v2(4,320004,'[]',appearances,'[]','[]');
+  if outcome ? 'deferred'
+    or exists (select 1 from fixture_player_statistics where fixture_id=4)
+    or exists (select 1 from operations.fixture_player_continuity_evidence_v1
+               where fixture_id=4 and missing_statistic) then
+    raise exception 'Draft inferred a historical value or incident without evidence';
+  end if;
+end
+$review$;
 
 set role oddssearch_operations_check_runner;
 select count(*) from operations.fixture_player_continuity_evidence_v1;

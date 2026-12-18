@@ -50,6 +50,66 @@ revoke all on operations.fixture_player_continuity_receipts,
   operations.fixture_player_continuity_incidents, operations.fixture_player_continuity_reviews
   from public, anon, authenticated, service_role;
 
+-- A private, transaction-bound permit identifies the canonical replacement
+-- path without trusting a caller-supplied setting. The pair never outlives
+-- the publishing transaction and cannot authorise an unrelated fixture.
+create table if not exists operations.fixture_player_continuity_write_permits (
+  transaction_id xid8 not null,
+  fixture_id bigint not null,
+  primary key (transaction_id, fixture_id)
+);
+alter table operations.fixture_player_continuity_write_permits enable row level security;
+revoke all on operations.fixture_player_continuity_write_permits from public, anon, authenticated, service_role;
+
+create or replace function operations.enforce_fixture_player_continuity_writer_v1()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  touched bigint[];
+begin
+  case tg_op
+    when 'INSERT' then select array(select distinct fixture_id from incoming) into touched;
+    when 'DELETE' then select array(select distinct fixture_id from outgoing) into touched;
+    else select array(select fixture_id from outgoing union select fixture_id from incoming) into touched;
+  end case;
+
+  if exists (
+    select 1 from unnest(touched) f(fixture_id)
+    where not exists (
+      select 1 from operations.fixture_player_continuity_write_permits p
+      where p.transaction_id = pg_current_xact_id() and p.fixture_id = f.fixture_id
+    )
+    and (
+      exists (select 1 from operations.fixture_player_continuity_receipts r where r.fixture_id = f.fixture_id)
+      or exists (select 1 from public.fixture_detail_delivery_status d
+                 where d.fixture_id = f.fixture_id and d.accepted_snapshot_id is not null)
+    )
+  ) then
+    raise exception using errcode = '23514',
+      message = 'Verified fixture player facts require the snapshot-aware publisher';
+  end if;
+  return null;
+end
+$$;
+revoke all on function operations.enforce_fixture_player_continuity_writer_v1()
+  from public, anon, authenticated, service_role;
+
+create trigger fixture_players_continuity_insert after insert on public.fixture_players
+  referencing new table as incoming for each statement execute function operations.enforce_fixture_player_continuity_writer_v1();
+create trigger fixture_players_continuity_update after update on public.fixture_players
+  referencing old table as outgoing new table as incoming for each statement execute function operations.enforce_fixture_player_continuity_writer_v1();
+create trigger fixture_players_continuity_delete after delete on public.fixture_players
+  referencing old table as outgoing for each statement execute function operations.enforce_fixture_player_continuity_writer_v1();
+create trigger fixture_player_stats_continuity_insert after insert on public.fixture_player_statistics
+  referencing new table as incoming for each statement execute function operations.enforce_fixture_player_continuity_writer_v1();
+create trigger fixture_player_stats_continuity_update after update on public.fixture_player_statistics
+  referencing old table as outgoing new table as incoming for each statement execute function operations.enforce_fixture_player_continuity_writer_v1();
+create trigger fixture_player_stats_continuity_delete after delete on public.fixture_player_statistics
+  referencing old table as outgoing for each statement execute function operations.enforce_fixture_player_continuity_writer_v1();
+
 create or replace function operations.fixture_provider_lineup_identities_v1(p_payload jsonb)
 returns table(lineup_id text, team_id text, player_id text, embedded_player_id text)
 language sql immutable
@@ -222,9 +282,13 @@ begin
     return jsonb_build_object('fixture_id', p_fixture_id, 'deferred', 'verified_snapshot_required');
   end if;
 
+  insert into operations.fixture_player_continuity_write_permits (transaction_id, fixture_id)
+    values (pg_current_xact_id(), p_fixture_id);
   result := operations.replace_fixture_detail_unchecked_v1(
     p_fixture_id, p_snapshot_id, p_players, p_fixture_players, p_fixture_statistics, p_fixture_player_statistics
   );
+  delete from operations.fixture_player_continuity_write_permits p
+    where p.transaction_id = pg_current_xact_id() and p.fixture_id = p_fixture_id;
   -- Snapshot provenance is essential. A legacy transaction without a snapshot
   -- may keep existing facts, but cannot establish a new verified baseline.
   if p_snapshot_id is not null then
