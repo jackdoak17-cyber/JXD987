@@ -22,8 +22,21 @@ select jsonb_build_object(
   'fixture_id', b.fixture_id, 'league_id', b.league_id, 'season_id', b.season_id,
   'accepted_snapshot_id_at_read', b.accepted_snapshot_id, 'observed_at', statement_timestamp(),
   'snapshots', coalesce((
-    select jsonb_agg(jsonb_build_object('id',s.id,'lineups',s.payload->'lineups',
-      'accepted_at',s.accepted_at,'last_seen_at',s.last_seen_at) order by s.accepted_at,s.id)
+    select jsonb_agg(jsonb_build_object('id',s.id,'lineups',(
+      select jsonb_agg(jsonb_build_object(
+        'id', l->'id', 'team_id', l->'team_id', 'player_id', l->'player_id', 'details', (
+          select jsonb_agg(jsonb_build_object(
+            'id', d->'id', 'type_id', d->'type_id',
+            'type', jsonb_build_object('id',d#>'{type,id}'),
+            'data',d->'data', 'value',d->'value'
+          ))
+          from jsonb_array_elements(case when jsonb_typeof(l->'details') = 'array'
+            then l->'details' else '[]'::jsonb end) d
+        )
+      ))
+      from jsonb_array_elements(case when jsonb_typeof(s.payload->'lineups') = 'array'
+        then s.payload->'lineups' else '[]'::jsonb end) l
+    ), 'accepted_at',s.accepted_at,'last_seen_at',s.last_seen_at) order by s.accepted_at,s.id)
     from public.fixture_detail_snapshots s
     where s.fixture_id = b.fixture_id and s.accepted_at <= :'accepted_before'::timestamptz
   ), '[]'),
