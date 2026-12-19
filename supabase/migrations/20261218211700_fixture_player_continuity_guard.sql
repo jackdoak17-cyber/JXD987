@@ -52,6 +52,27 @@ revoke all on operations.fixture_player_continuity_receipts,
   operations.fixture_player_continuity_incidents, operations.fixture_player_continuity_reviews
   from public, anon, authenticated, service_role;
 
+-- Partial fact receipts do not advance the accepted full-snapshot pointer.
+-- They retain the actual old and new serving values for checked replay and inverse.
+create table if not exists operations.fixture_player_partial_count_receipts (
+  fixture_id bigint not null,
+  player_id bigint not null,
+  team_id bigint not null,
+  type_id integer not null,
+  baseline_snapshot_id bigint not null,
+  candidate_snapshot_id bigint not null,
+  previous_snapshot_id bigint not null,
+  previous_value numeric not null,
+  value numeric not null,
+  provider_stat_id text not null,
+  provider_lineup_id text not null,
+  applied_at timestamptz not null,
+  primary key (fixture_id, player_id, team_id, type_id, candidate_snapshot_id)
+);
+alter table operations.fixture_player_partial_count_receipts enable row level security;
+revoke all on operations.fixture_player_partial_count_receipts
+  from public, anon, authenticated, service_role;
+
 -- A private, transaction-bound permit identifies the canonical replacement
 -- path without trusting a caller-supplied setting. The pair never outlives
 -- the publishing transaction and cannot authorise an unrelated fixture.
@@ -188,6 +209,69 @@ $$;
 revoke all on function operations.fixture_provider_explicit_counts_v1(jsonb)
   from public, anon, authenticated, service_role;
 
+-- Called only by the guarded fixture transaction, after independent raw proof.
+-- Validate against the original accepted fact or the last exact partial write.
+create function operations.apply_fixture_player_proved_counts_v1(
+  p_fixture_id bigint, p_baseline bigint, p_candidate bigint, p_values jsonb
+)
+returns integer
+language plpgsql
+set search_path = ''
+as $partial$
+declare
+  written integer;
+begin
+  if p_candidate <= p_baseline or jsonb_array_length(p_values)=0
+    or not exists (
+      select 1 from operations.fixture_player_continuity_incidents incident
+      where (incident.fixture_id,incident.prior_snapshot_id,incident.candidate_snapshot_id)=
+            (p_fixture_id,p_baseline,p_candidate)
+        and incident.resolved_at is null
+        and incident.independent_count_corrections=p_values
+    ) then
+    return 0;
+  end if;
+  insert into operations.fixture_player_continuity_write_permits (transaction_id, fixture_id)
+  values (pg_current_xact_id(), p_fixture_id);
+  with proved as materialized (
+    select c.*,
+      coalesce(prior.value,c.prior_value) as current_value,
+      coalesce(prior.candidate_snapshot_id,p_baseline) as current_snapshot_id
+    from jsonb_to_recordset(p_values)
+      c(player_id bigint, team_id bigint, type_id integer, prior_value numeric, value numeric, stat_id text, lineup_id text)
+    left join lateral (
+      select r.value,r.candidate_snapshot_id
+      from operations.fixture_player_partial_count_receipts r
+      where (r.fixture_id,r.player_id,r.team_id,r.type_id)=(p_fixture_id,c.player_id,c.team_id,c.type_id)
+        and r.baseline_snapshot_id=p_baseline
+      order by r.candidate_snapshot_id desc
+      limit 1
+    ) prior on true
+    where p_candidate > coalesce(prior.candidate_snapshot_id,p_baseline)
+  ), changed as (
+    update public.fixture_player_statistics s
+      set value=proved.value, provider_snapshot_id=p_candidate
+    from proved
+    where (s.fixture_id,s.player_id,s.team_id,s.type_id)=(p_fixture_id,proved.player_id,proved.team_id,proved.type_id)
+      and s.value=proved.current_value and s.provider_snapshot_id=proved.current_snapshot_id
+      and s.value is distinct from proved.value
+    returning s.player_id,s.team_id,s.type_id,proved.current_snapshot_id,proved.current_value,s.value,proved.stat_id,proved.lineup_id
+  )
+  insert into operations.fixture_player_partial_count_receipts
+    (fixture_id,player_id,team_id,type_id,baseline_snapshot_id,candidate_snapshot_id,
+     previous_snapshot_id,previous_value,value,provider_stat_id,provider_lineup_id,applied_at)
+  select p_fixture_id,player_id,team_id,type_id,p_baseline,p_candidate,current_snapshot_id,
+    current_value,value,stat_id,lineup_id,clock_timestamp()
+  from changed;
+  get diagnostics written = row_count;
+  delete from operations.fixture_player_continuity_write_permits permit
+  where permit.transaction_id=pg_current_xact_id() and permit.fixture_id=p_fixture_id;
+  return written;
+end
+$partial$;
+revoke all on function operations.apply_fixture_player_proved_counts_v1(bigint,bigint,bigint,jsonb)
+  from public, anon, authenticated, service_role;
+
 create function public.publish_fixture_detail_atomic_v2(
   p_fixture_id bigint, p_snapshot_id bigint, p_players jsonb,
   p_fixture_players jsonb, p_fixture_statistics jsonb,
@@ -200,6 +284,7 @@ set search_path = ''
 as $$
 declare
   baseline_snapshot_id bigint;
+  accepted_snapshot_id bigint;
   prior_payload jsonb;
   baseline_snapshot_accepted boolean;
   candidate_payload jsonb;
@@ -226,14 +311,15 @@ begin
     end if;
   end if;
 
+  select d.accepted_snapshot_id into accepted_snapshot_id
+    from public.fixture_detail_delivery_status d where d.fixture_id = p_fixture_id;
   select r.snapshot_id, r.appearance_keys, r.statistic_keys
     into baseline_snapshot_id, prior_appearances, prior_statistics
     from operations.fixture_player_continuity_receipts r where r.fixture_id = p_fixture_id;
   if not found then
     -- Initial deployment has no continuity receipt. Seed the comparison
     -- from serving rows with positive proof of an accepted source revision.
-    select d.accepted_snapshot_id into baseline_snapshot_id
-      from public.fixture_detail_delivery_status d where d.fixture_id = p_fixture_id;
+    baseline_snapshot_id := accepted_snapshot_id;
     select coalesce(jsonb_agg(jsonb_build_object('player_id', a.player_id, 'team_id', a.team_id)), '[]')
       into prior_appearances
       from public.fixture_players a join public.fixture_detail_snapshots s
@@ -244,6 +330,12 @@ begin
       from public.fixture_player_statistics f join public.fixture_detail_snapshots s
         on s.id = f.provider_snapshot_id and s.fixture_id = f.fixture_id and s.accepted_at is not null
       where f.fixture_id = p_fixture_id and f.value is not null;
+  end if;
+  -- A delayed writer may still hold an older payload for this fixture. Once
+  -- a newer revision has been served, replaying the older snapshot cannot
+  -- become a provider correction or reopen the latest incident.
+  if p_snapshot_id < greatest(baseline_snapshot_id, accepted_snapshot_id) then
+    return jsonb_build_object('fixture_id', p_fixture_id, 'deferred', 'stale_provider_revision');
   end if;
   if baseline_snapshot_id is not null then
     select payload, accepted_at is not null into prior_payload, baseline_snapshot_accepted

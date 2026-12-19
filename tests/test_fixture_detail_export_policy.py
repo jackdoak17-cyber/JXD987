@@ -339,6 +339,49 @@ def test_atomic_publication_calls_v2_with_player_dimensions_and_snapshot() -> No
     assert captured["committed"] is True
 
 
+def test_stale_provider_revision_exits_before_recovery_or_capture(monkeypatch) -> None:
+    from scripts import export_to_supabase as exporter
+
+    class Transaction:
+        commits = 0
+
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, statement, params):
+            assert "publish_fixture_detail_atomic_v2" in statement
+
+        def fetchone(self):
+            return ({"fixture_id": 1, "deferred": "stale_provider_revision"},)
+
+        def commit(self):
+            self.commits += 1
+
+    def unexpected(*args):
+        pytest.fail("A stale provider revision reached recovery or publication")
+
+    monkeypatch.setattr(exporter, "lock_source_writes", lambda cur: None)
+    monkeypatch.setattr(exporter, "lock_fixture_recovery", unexpected)
+    monkeypatch.setattr(exporter, "capture_fixture_id", unexpected)
+    transaction = Transaction()
+    result = exporter.atomic_fixture_detail_publish(
+        transaction,
+        fixture_id=1,
+        snapshot_id=2,
+        fixture_players=[],
+        fixture_statistics=[],
+        fixture_player_statistics=[],
+    )
+    assert result["deferred"] == "stale_provider_revision"
+    assert transaction.commits == 1
+
+
 def test_partial_export_rerun_is_idempotent() -> None:
     from scripts.export_to_supabase import atomic_fixture_detail_publish
 

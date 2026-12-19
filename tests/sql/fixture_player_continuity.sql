@@ -250,6 +250,8 @@ declare
   remaining_player constant jsonb := '[{"player_id":17,"team_id":11,"minutes_played":40}]';
   outcome jsonb;
   correction jsonb;
+  written integer;
+  replayed integer;
 begin
   perform public.publish_fixture_detail_atomic_v2(9,91,'[]',
     remaining_player || '[{"player_id":37261890,"team_id":11,"minutes_played":71}]','[]',
@@ -264,6 +266,29 @@ begin
     or (select independent_correction_count from operations.fixture_player_continuity_evidence_v1 where fixture_id=9) is distinct from 1 then
     raise exception 'The mixed revision must retain missing identity and expose only the proved correction: %', correction;
   end if;
+  if operations.apply_fixture_player_proved_counts_v1(9,91,93,correction) is distinct from 0 then
+    raise exception 'A private projection reused proof from a different candidate';
+  end if;
+  begin
+    written := operations.apply_fixture_player_proved_counts_v1(9,91,92,correction);
+    replayed := operations.apply_fixture_player_proved_counts_v1(9,91,92,correction);
+    if written is distinct from 1
+      or (select value from fixture_player_statistics where fixture_id=9 and player_id=17) is distinct from 0
+      or (select provider_snapshot_id from fixture_player_statistics where fixture_id=9 and player_id=17) is distinct from 92
+      or (select value from fixture_player_statistics where fixture_id=9 and player_id=37261890) is distinct from 3
+      or (select snapshot_id from operations.fixture_player_continuity_receipts where fixture_id=9) is distinct from 91
+      or (select previous_value from operations.fixture_player_partial_count_receipts where fixture_id=9) is distinct from 2
+      or replayed is distinct from 0 then
+      raise exception 'Partial count writer changed an unproved fact, lost provenance or replayed its receipt (writes: %, replay: %)', written, replayed;
+    end if;
+    raise sqlstate 'P0900' using message = 'Rollback isolated partial projection';
+  exception when sqlstate 'P0900' then
+    null;
+  end;
+  if (select value from fixture_player_statistics where fixture_id=9 and player_id=17) is distinct from 2
+    or exists (select 1 from operations.fixture_player_partial_count_receipts where fixture_id=9) then
+    raise exception 'Partial count transaction did not restore serving and receipts on rollback';
+  end if;
   perform public.publish_fixture_detail_atomic_v2(9,92,'[]',remaining_player,'[]',
     '[{"player_id":17,"team_id":11,"type_id":78,"value":1}]');
   if (select independent_count_corrections from operations.fixture_player_continuity_incidents where fixture_id=9) <> '[]'::jsonb then
@@ -276,6 +301,36 @@ begin
   end if;
 end
 $mixed$;
+
+-- A stale refresh fails closed both before the first continuity receipt
+-- and after a newer snapshot receipt exists. A previously accepted payload is
+-- still stale even when its identity and row totals match the current fixture.
+insert into fixtures values (10,11,22);
+insert into public.fixture_detail_snapshots (id,fixture_id,payload,accepted_at) values
+  (1001,10,'{"lineups":[]}',now()), (1002,10,'{"lineups":[]}',now());
+insert into fixture_detail_delivery_status values (10,1002);
+do $stale$
+declare
+  appearance constant jsonb := '[{"player_id":17,"team_id":11,"minutes_played":40}]';
+  older constant jsonb := '[{"player_id":17,"team_id":11,"type_id":78,"value":1}]';
+  newer constant jsonb := '[{"player_id":17,"team_id":11,"type_id":78,"value":4}]';
+begin
+  if public.publish_fixture_detail_atomic_v2(10,1001,'[]',appearance,'[]',older)->>'deferred'
+      is distinct from 'stale_provider_revision'
+    or exists (select 1 from fixture_player_statistics where fixture_id=10) then
+    raise exception 'Older provider revision was published before receipt creation';
+  end if;
+  perform public.publish_fixture_detail_atomic_v2(10,1002,'[]',appearance,'[]',newer);
+  if public.publish_fixture_detail_atomic_v2(10,1001,'[]',appearance,'[]',older)->>'deferred'
+      is distinct from 'stale_provider_revision'
+    or (select value from fixture_player_statistics where fixture_id=10) is distinct from 4
+    or (select snapshot_id from operations.fixture_player_continuity_receipts where fixture_id=10)
+      is distinct from 1002
+    or exists (select 1 from operations.fixture_player_continuity_incidents where fixture_id=10) then
+    raise exception 'Older provider revision overwrote serving or opened a false incident';
+  end if;
+end
+$stale$;
 
 set role oddssearch_operations_check_runner;
 select count(*) from operations.fixture_player_continuity_evidence_v1;

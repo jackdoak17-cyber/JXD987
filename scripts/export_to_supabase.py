@@ -1437,7 +1437,9 @@ def atomic_fixture_detail_publish(
                 (fixture_id, snapshot_id, *payloads),
             )
             row = cur.fetchone()
-            if row and row[0].get("deferred") in {"player_fact_continuity", "verified_snapshot_required"}:
+            if row and row[0].get("deferred") in {
+                "player_fact_continuity", "verified_snapshot_required", "stale_provider_revision",
+            }:
                 # A held revision preserves the current serving snapshot and
                 # commits only its incident evidence, when there is an incident.
                 target_conn.commit()
