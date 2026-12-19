@@ -62,11 +62,13 @@ create table if not exists operations.fixture_player_partial_count_receipts (
   baseline_snapshot_id bigint not null,
   candidate_snapshot_id bigint not null,
   previous_snapshot_id bigint not null,
+  previous_updated_at timestamptz,
   previous_value numeric not null,
   value numeric not null,
   provider_stat_id text not null,
   provider_lineup_id text not null,
   applied_at timestamptz not null,
+  reversed_at timestamptz,
   primary key (fixture_id, player_id, team_id, type_id, candidate_snapshot_id)
 );
 alter table operations.fixture_player_partial_count_receipts enable row level security;
@@ -220,6 +222,7 @@ set search_path = ''
 as $partial$
 declare
   written integer;
+  written_at timestamptz := clock_timestamp();
 begin
   if p_candidate <= p_baseline or jsonb_array_length(p_values)=0
     or not exists (
@@ -243,25 +246,37 @@ begin
       select r.value,r.candidate_snapshot_id
       from operations.fixture_player_partial_count_receipts r
       where (r.fixture_id,r.player_id,r.team_id,r.type_id)=(p_fixture_id,c.player_id,c.team_id,c.type_id)
-        and r.baseline_snapshot_id=p_baseline
+        and r.baseline_snapshot_id=p_baseline and r.reversed_at is null
       order by r.candidate_snapshot_id desc
       limit 1
     ) prior on true
     where p_candidate > coalesce(prior.candidate_snapshot_id,p_baseline)
+      and not exists (
+        select 1 from operations.fixture_player_partial_count_receipts prior_attempt
+        where (prior_attempt.fixture_id,prior_attempt.player_id,prior_attempt.team_id,prior_attempt.type_id,
+               prior_attempt.candidate_snapshot_id) = (p_fixture_id,c.player_id,c.team_id,c.type_id,p_candidate)
+      )
+  ), current_facts as materialized (
+    select proved.*, s.updated_at as previous_updated_at
+    from proved
+    join public.fixture_player_statistics s on (s.fixture_id,s.player_id,s.team_id,s.type_id)=
+      (p_fixture_id,proved.player_id,proved.team_id,proved.type_id)
+    where s.value=proved.current_value and s.provider_snapshot_id=proved.current_snapshot_id
+      and s.value is distinct from proved.value
   ), changed as (
     update public.fixture_player_statistics s
-      set value=proved.value, provider_snapshot_id=p_candidate, updated_at=clock_timestamp()
-    from proved
-    where (s.fixture_id,s.player_id,s.team_id,s.type_id)=(p_fixture_id,proved.player_id,proved.team_id,proved.type_id)
-      and s.value=proved.current_value and s.provider_snapshot_id=proved.current_snapshot_id
-      and s.value is distinct from proved.value
-    returning s.player_id,s.team_id,s.type_id,proved.current_snapshot_id,proved.current_value,s.value,proved.stat_id,proved.lineup_id
+      set value=c.value, provider_snapshot_id=p_candidate, updated_at=written_at
+    from current_facts c
+    where (s.fixture_id,s.player_id,s.team_id,s.type_id)=(p_fixture_id,c.player_id,c.team_id,c.type_id)
+      and s.value=c.current_value and s.provider_snapshot_id=c.current_snapshot_id
+      and s.updated_at is not distinct from c.previous_updated_at
+    returning s.player_id,s.team_id,s.type_id,c.current_snapshot_id,c.previous_updated_at,c.current_value,s.value,c.stat_id,c.lineup_id
   )
   insert into operations.fixture_player_partial_count_receipts
     (fixture_id,player_id,team_id,type_id,baseline_snapshot_id,candidate_snapshot_id,
-     previous_snapshot_id,previous_value,value,provider_stat_id,provider_lineup_id,applied_at)
+     previous_snapshot_id,previous_updated_at,previous_value,value,provider_stat_id,provider_lineup_id,applied_at)
   select p_fixture_id,player_id,team_id,type_id,p_baseline,p_candidate,current_snapshot_id,
-    current_value,value,stat_id,lineup_id,clock_timestamp()
+    previous_updated_at,current_value,value,stat_id,lineup_id,written_at
   from changed;
   get diagnostics written = row_count;
   delete from operations.fixture_player_continuity_write_permits permit
@@ -339,7 +354,7 @@ begin
   -- become a provider correction or reopen the latest incident.
   select max(r.candidate_snapshot_id) into latest_partial_snapshot_id
     from operations.fixture_player_partial_count_receipts r
-    where r.fixture_id = p_fixture_id and r.baseline_snapshot_id = publish.baseline_snapshot_id;
+    where r.fixture_id = p_fixture_id and r.baseline_snapshot_id = publish.baseline_snapshot_id and r.reversed_at is null;
   if p_snapshot_id < greatest(baseline_snapshot_id, accepted_snapshot_id, latest_partial_snapshot_id) then
     return jsonb_build_object('fixture_id', p_fixture_id, 'deferred', 'stale_provider_revision');
   end if;
@@ -630,6 +645,7 @@ select sub.fixture_id, i.first_seen_at as hold_since,
       from operations.fixture_player_partial_count_receipts p
       where (p.fixture_id,p.player_id,p.team_id,p.type_id,p.baseline_snapshot_id)=
             (sub.fixture_id,e.player_id,e.team_id,e.type_id,r.snapshot_id)
+        and p.reversed_at is null
       order by p.candidate_snapshot_id desc
       limit 1
     ) partial on true
