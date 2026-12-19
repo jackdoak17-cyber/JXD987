@@ -409,6 +409,21 @@ set role oddssearch_operations_check_runner;
 select count(*) from operations.fixture_player_continuity_evidence_v1;
 reset role;
 
+-- An independent newer correction after a partial receipt must survive rollback.
+insert into fixtures values (11,11,22);
+insert into fixture_detail_delivery_status values (11,110);
+begin;
+insert into operations.fixture_player_continuity_write_permits values (pg_current_xact_id(),11);
+-- The earlier receipt refers to value 3 at source 111. Value 5/source 112 is current.
+insert into fixture_player_statistics(fixture_id,player_id,team_id,type_id,value,provider_snapshot_id)
+values (11,17,11,78,5,112);
+insert into operations.fixture_player_partial_count_receipts
+  (fixture_id,player_id,team_id,type_id,baseline_snapshot_id,candidate_snapshot_id,
+   previous_snapshot_id,previous_updated_at,previous_value,value,provider_stat_id,provider_lineup_id,applied_at)
+values (11,17,11,78,110,111,110,now()-interval '1 hour',2,3,'10','20',now()-interval '30 minutes');
+delete from operations.fixture_player_continuity_write_permits where fixture_id=11;
+commit;
+
 -- Rehearse restoring the exact predecessor while keeping all decision evidence.
 \ir ../../supabase/rollbacks/fixture_player_continuity_guard.sql
 select public.publish_fixture_detail_atomic_v2(1,318002,'[]','[{"player_id":37261890,"team_id":11}]','[]','[]');
@@ -418,7 +433,10 @@ begin
   if (select value from public.fixture_player_statistics where fixture_id=9 and player_id=17) is distinct from 2
     or (select provider_snapshot_id from public.fixture_player_statistics where fixture_id=9 and player_id=17) is distinct from 91
     or not exists (select 1 from operations.fixture_player_partial_count_receipts where fixture_id=9 and reversed_at is not null)
-    or (select count(*) from partial_profile_refresh where player_id=17) <> 2 then
+    or (select count(*) from partial_profile_refresh where player_id=17) <> 2
+    or (select value from public.fixture_player_statistics where fixture_id=11 and player_id=17) is distinct from 5
+    or (select provider_snapshot_id from public.fixture_player_statistics where fixture_id=11 and player_id=17) is distinct from 112
+    or exists (select 1 from operations.fixture_player_partial_count_receipts where fixture_id=11 and reversed_at is not null) then
     raise exception 'Release inverse failed to restore a current partial contribution and publish its restored aggregate';
   end if;
 end
