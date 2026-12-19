@@ -58,7 +58,37 @@ select public.publish_fixture_detail_atomic_v2(1,316771,'[]','[{"player_id":3726
   '[{"player_id":37261890,"team_id":11,"type_id":78,"value":3}]');
 
 \ir ../../supabase/migrations/20261218205200_protect_accepted_fixture_detail.sql
+
+-- A missing-only historical repair uses the accepted snapshot and an existing
+-- appearance. Complete it under the snapshotless guard before enabling the
+-- continuity writer, which intentionally rejects raw writes for these facts.
+insert into fixtures values (90,11,22);
+insert into fixture_detail_snapshots(id,fixture_id,payload,accepted_at) values
+  (90001,90,'{"lineups":[{"id":90,"team_id":11,"player_id":17,"details":[{"id":91,"type_id":78,"data":{"value":2}}]}]}',now());
+select public.publish_fixture_detail_atomic_v2(90,90001,'[]','[{"player_id":17,"team_id":11,"minutes_played":90}]','[]','[]');
+insert into fixture_detail_delivery_status values (90,90001);
+insert into fixture_player_statistics(fixture_id,player_id,team_id,type_id,value,provider_snapshot_id)
+  select a.fixture_id,a.player_id,a.team_id,78,2,d.accepted_snapshot_id
+  from fixture_players a join fixture_detail_delivery_status d using(fixture_id)
+  where (a.fixture_id,a.player_id,a.team_id,d.accepted_snapshot_id)=(90,17,11,90001)
+    and not exists (select 1 from fixture_player_statistics s where (s.fixture_id,s.player_id,s.type_id)=(90,17,78));
+
 \ir ../../supabase/migrations/20261218211700_fixture_player_continuity_guard.sql
+
+do $historical_ordering$
+begin
+  if not exists (select 1 from fixture_player_statistics s
+                 where (s.fixture_id,s.player_id,s.team_id,s.type_id,s.value,s.provider_snapshot_id)=(90,17,11,78,2,90001)) then
+    raise exception 'Activating continuity did not preserve the completed historical fact';
+  end if;
+  begin
+    insert into fixture_player_statistics(fixture_id,player_id,team_id,type_id,value,provider_snapshot_id)
+      values (90,17,11,118,6,90001);
+    raise exception 'Historical direct writer bypassed the active continuity guard';
+  exception when check_violation then null;
+  end;
+end
+$historical_ordering$;
 
 do $test$
 declare
