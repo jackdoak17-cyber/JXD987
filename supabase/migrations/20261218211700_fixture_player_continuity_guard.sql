@@ -343,51 +343,60 @@ begin
     -- still defers the raw snapshot as a whole. Publishing this projection
     -- requires its own freshness and independently tested consumer contract.
     if candidate_finished and baseline_snapshot_accepted and p_snapshot_id > baseline_snapshot_id then
+      -- Materialise the small set of changed provider facts before looking up
+      -- normalised values. A JSON recordset's generic cardinality estimates
+      -- can otherwise make the planner repeatedly scan each whole snapshot.
+      with provider_changes as materialized (
+        select old.player_id, old.team_id, old.type_id, old.stat_id, old.lineup_id,
+          old.value as prior_value, incoming.value
+        from operations.fixture_provider_explicit_counts_v1(prior_payload) old
+        join operations.fixture_provider_explicit_counts_v1(candidate_payload) incoming
+          using (lineup_id, stat_id, team_id, player_id, type_id)
+        where old.value <> incoming.value and incoming.value >= 0 and trunc(incoming.value) = incoming.value
+          and old.type_id not in ('52','79','200001')
+      ), previous as materialized (
+        select * from jsonb_to_recordset(prior_statistics)
+          fact(player_id bigint, team_id bigint, type_id integer, value numeric)
+      ), proposed as materialized (
+        select fact.player_id, fact.team_id, fact.type_id, min(fact.value) as value
+        from jsonb_to_recordset(candidate_stat_values)
+          fact(player_id bigint, team_id bigint, type_id integer, value numeric)
+        group by fact.player_id, fact.team_id, fact.type_id
+        having count(*) = 1
+      ), unchanged_appearance as materialized (
+        select appearance.player_id, appearance.team_id
+        from jsonb_to_recordset(coalesce(p_fixture_players,'[]'))
+          appearance(player_id bigint, team_id bigint, minutes_played integer)
+        join public.fixture_players prior
+          on prior.fixture_id = p_fixture_id and prior.player_id = appearance.player_id
+          and prior.team_id = appearance.team_id and prior.minutes_played = appearance.minutes_played
+        where appearance.minutes_played > 0
+        group by appearance.player_id, appearance.team_id
+      ), suspect_players as materialized (
+        select id
+        from jsonb_array_elements((gaps_found->'identities') || (gaps_found->'statistic_identities')) k
+        cross join lateral (values (k->>'prior_player_id'), (k->>'incoming_player_id')) players(id)
+        where id is not null
+      )
       select coalesce(jsonb_agg(jsonb_build_object(
-        'player_id', old.player_id::bigint, 'team_id', old.team_id::bigint,
-        'type_id', old.type_id::integer, 'prior_value', old.value,
-        'value', incoming.value, 'stat_id', old.stat_id, 'lineup_id', old.lineup_id
-      ) order by old.player_id,old.team_id,old.type_id), '[]')
+        'player_id', previous.player_id, 'team_id', previous.team_id,
+        'type_id', previous.type_id, 'prior_value', change.prior_value,
+        'value', change.value, 'stat_id', change.stat_id, 'lineup_id', change.lineup_id
+      ) order by previous.player_id,previous.team_id,previous.type_id), '[]')
       into verified_corrections
-      from operations.fixture_provider_explicit_counts_v1(prior_payload) old
-      join operations.fixture_provider_explicit_counts_v1(candidate_payload) incoming
-        using (lineup_id, stat_id, team_id, player_id, type_id)
-      join jsonb_to_recordset(prior_statistics) previous(player_id bigint, team_id bigint, type_id integer, value numeric)
-        on previous.player_id::text = old.player_id and previous.team_id::text = old.team_id
-        and previous.type_id::text = old.type_id and previous.value = old.value
-      join jsonb_to_recordset(candidate_stat_values) proposed(player_id bigint, team_id bigint, type_id integer, value numeric)
-        on proposed.player_id::text = old.player_id and proposed.team_id::text = old.team_id
-        and proposed.type_id::text = old.type_id and proposed.value = incoming.value
-      where old.value <> incoming.value and incoming.value >= 0 and trunc(incoming.value) = incoming.value
-        and old.type_id not in ('52','79','200001')
+      from provider_changes change
+      join previous on previous.player_id::text = change.player_id and previous.team_id::text = change.team_id
+        and previous.type_id::text = change.type_id and previous.value = change.prior_value
+      join proposed on (proposed.player_id, proposed.team_id, proposed.type_id) =
+        (previous.player_id, previous.team_id, previous.type_id)
+      join unchanged_appearance on (unchanged_appearance.player_id, unchanged_appearance.team_id) =
+        (previous.player_id, previous.team_id)
+      where proposed.value = change.value
+        and not exists (select 1 from suspect_players suspect where suspect.id = change.player_id)
         and exists (
           select 1 from public.player_stats_metric_contract contract
           where contract.enabled and contract.zero_safe and contract.value_semantics = 'count'
             and previous.type_id = any(contract.source_type_ids)
-        )
-        and exists (
-          select 1 from jsonb_to_recordset(coalesce(p_fixture_players,'[]'))
-            appearance(player_id bigint, team_id bigint, minutes_played integer)
-          join public.fixture_players prior
-            on prior.fixture_id = p_fixture_id and prior.player_id = appearance.player_id
-            and prior.team_id = appearance.team_id and prior.minutes_played = appearance.minutes_played
-          where appearance.player_id = previous.player_id and appearance.team_id = previous.team_id
-            and appearance.minutes_played > 0
-        )
-        and not exists (
-          select 1 from jsonb_to_recordset(candidate_stat_values)
-            other(player_id bigint, team_id bigint, type_id integer, value numeric)
-          where (other.player_id, other.team_id, other.type_id) =
-                (proposed.player_id, proposed.team_id, proposed.type_id)
-            and other.value <> proposed.value
-        )
-        and not exists (
-          select 1 from jsonb_array_elements(gaps_found->'identities') k
-          where old.player_id in (k->>'prior_player_id', k->>'incoming_player_id')
-        )
-        and not exists (
-          select 1 from jsonb_array_elements(gaps_found->'statistic_identities') k
-          where old.player_id in (k->>'prior_player_id', k->>'incoming_player_id')
         );
     end if;
     insert into operations.fixture_player_continuity_incidents as i
