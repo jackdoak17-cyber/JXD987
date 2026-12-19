@@ -524,8 +524,9 @@ healthcheck_ping() {
   if [[ -z "${url}" ]]; then
     return 0
   fi
-  if ! curl -fsS --max-time 10 --retry 2 "${url}" >/dev/null; then
-    log_error "Healthcheck ping failed for ${url}"
+  # Curl diagnostics can contain the private ping URL.
+  if ! curl -fsS --max-time 10 --retry 2 "${url}" >/dev/null 2>&1; then
+    log_error "Healthcheck heartbeat delivery failed"
     return 1
   fi
   return 0
