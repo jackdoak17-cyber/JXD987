@@ -16,7 +16,7 @@ create role oddssearch_operations_check_runner;
 create schema operations;
 grant usage on schema operations to oddssearch_operations_reader, oddssearch_operations_check_runner;
 create table teams(id bigint primary key);
-create table fixtures(id bigint primary key, home_team_id bigint, away_team_id bigint);
+create table fixtures(id bigint primary key, home_team_id bigint, away_team_id bigint, league_id integer default 8, season_id integer default 25583);
 create table players(id bigint primary key, name text, display_name text, short_name text, common_name text,
   team_id bigint, team_updated_at timestamptz, image_path text);
 create table fixture_detail_snapshots(id bigint primary key, fixture_id bigint, payload jsonb, accepted_at timestamptz, provider_status text not null default 'FT');
@@ -32,7 +32,14 @@ create table fixture_players(fixture_id bigint, player_id bigint, team_id bigint
   position_abbr text, provider_snapshot_id bigint, primary key(fixture_id,player_id));
 create table fixture_statistics(fixture_id bigint, team_id bigint, type_id integer, value numeric, provider_snapshot_id bigint);
 create table fixture_player_statistics(fixture_id bigint, player_id bigint, team_id bigint, type_id integer,
-  value numeric, provider_snapshot_id bigint, primary key(fixture_id,player_id,type_id));
+  value numeric, provider_snapshot_id bigint, updated_at timestamptz default now(), primary key(fixture_id,player_id,type_id));
+
+create table fixture_quality_hold(fixture_id bigint primary key);
+create table partial_profile_refresh(league_id int, season_id int, player_id bigint);
+create function public.stats_fixture_is_excluded(p_fixture_id bigint) returns boolean
+language sql as $$ select exists(select 1 from public.fixture_quality_hold where fixture_id=p_fixture_id) $$;
+create function public.refresh_player_stats_season_eligible(p_league int,p_season int,p_player bigint,p_fixtures bigint[]) returns int
+language sql as $$ insert into public.partial_profile_refresh values (p_league,p_season,p_player) returning 1 $$;
 
 \ir ../../supabase/migrations/20260831191000_fixture_detail_atomic_publish_v2.sql
 
@@ -281,6 +288,21 @@ begin
       or replayed is distinct from 0 then
       raise exception 'Partial count writer changed an unproved fact, lost provenance or replayed its receipt (writes: %, replay: %)', written, replayed;
     end if;
+    if (select missing_statistic from operations.fixture_player_continuity_evidence_v1 where fixture_id=9)
+        is distinct from false
+      or not exists (select 1 from operations.fixture_player_continuity_unresolved_keys_v1
+        where fixture_id=9 and player_id=37261890 and type_id is null)
+      or exists (select 1 from operations.fixture_player_continuity_unresolved_keys_v1
+        where fixture_id=9 and player_id=17) then
+      raise exception 'Independent exact evidence or per-fact dispute scope did not match';
+    end if;
+    insert into operations.fixture_player_continuity_write_permits values (pg_current_xact_id(),9);
+    update fixture_player_statistics set value=1 where fixture_id=9 and player_id=17 and type_id=78;
+    delete from operations.fixture_player_continuity_write_permits where fixture_id=9;
+    if (select missing_statistic from operations.fixture_player_continuity_evidence_v1 where fixture_id=9)
+        is distinct from true then
+      raise exception 'A conflicting effective value was hidden by the partial receipt';
+    end if;
     raise sqlstate 'P0900' using message = 'Rollback isolated partial projection';
   exception when sqlstate 'P0900' then
     null;
@@ -301,6 +323,57 @@ begin
   end if;
 end
 $mixed$;
+
+-- The normal atomic entry point publishes only proved independent counts
+-- after an exact accepted baseline exists. A quarantine still blocks writes.
+do $mixed_writer$
+declare
+  appearance constant jsonb := '[{"player_id":17,"team_id":11,"minutes_played":40}]';
+  correction constant jsonb := '[{"player_id":17,"team_id":11,"type_id":78,"value":0}]';
+  outcome jsonb;
+begin
+  insert into fixture_detail_delivery_status values (9,91);
+  insert into fixture_quality_hold values (9);
+  outcome := public.publish_fixture_detail_atomic_v2(9,92,'[]',appearance,'[]',correction);
+  if outcome->>'independent_count_corrections_applied' is distinct from '0'
+    or (select value from fixture_player_statistics where fixture_id=9 and player_id=17) is distinct from 2 then
+    raise exception 'Protected fixture allowed a write while quarantined';
+  end if;
+  delete from fixture_quality_hold where fixture_id=9;
+  begin
+    outcome := public.publish_fixture_detail_atomic_v2(9,92,'[]',appearance,'[]',correction);
+    if outcome->>'independent_count_corrections_applied' is distinct from '1' then
+      raise exception 'Expected an independent correction in the rollback rehearsal';
+    end if;
+    raise sqlstate 'P0900' using message = 'Abort mixed publication';
+  exception when sqlstate 'P0900' then
+    null;
+  end;
+  if exists (select 1 from operations.fixture_player_partial_count_receipts where fixture_id=9)
+    or exists (select 1 from partial_profile_refresh)
+    or (select value from fixture_player_statistics where fixture_id=9 and player_id=17) is distinct from 2 then
+    raise exception 'Mixed publication did not roll back its fact, projection and receipt together';
+  end if;
+  outcome := public.publish_fixture_detail_atomic_v2(9,92,'[]',appearance,'[]',correction);
+  if outcome->>'deferred' is distinct from 'player_fact_continuity'
+    or outcome->>'independent_count_corrections_applied' is distinct from '1'
+    or (select value from fixture_player_statistics where fixture_id=9 and player_id=17) is distinct from 0
+    or (select value from fixture_player_statistics where fixture_id=9 and player_id=37261890) is distinct from 3
+    or (select accepted_snapshot_id from fixture_detail_delivery_status where fixture_id=9) is distinct from 91
+    or (select count(*) from partial_profile_refresh where (league_id,season_id,player_id)=(8,25583,17)) <> 1
+    or exists (select 1 from partial_profile_refresh where player_id<>17)
+    or not exists (select 1 from operations.fixture_player_continuity_unresolved_keys_v1 where fixture_id=9 and player_id=37261890) then
+    raise exception 'Atomic mixed publication changed unresolved data or missed its narrow profile refresh';
+  end if;
+  if public.publish_fixture_detail_atomic_v2(9,92,'[]',appearance,'[]',correction)->>'independent_count_corrections_applied'
+       is distinct from '0'
+    or public.publish_fixture_detail_atomic_v2(9,91,'[]','[]','[]','[]')->>'deferred'
+       is distinct from 'stale_provider_revision'
+    or (select count(*) from partial_profile_refresh) <> 1 then
+    raise exception 'Replay repeated the refresh or an older snapshot was admitted after partial publication';
+  end if;
+end
+$mixed_writer$;
 
 -- A stale refresh fails closed both before the first continuity receipt
 -- and after a newer snapshot receipt exists. A previously accepted payload is

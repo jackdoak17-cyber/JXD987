@@ -250,7 +250,7 @@ begin
     where p_candidate > coalesce(prior.candidate_snapshot_id,p_baseline)
   ), changed as (
     update public.fixture_player_statistics s
-      set value=proved.value, provider_snapshot_id=p_candidate
+      set value=proved.value, provider_snapshot_id=p_candidate, updated_at=clock_timestamp()
     from proved
     where (s.fixture_id,s.player_id,s.team_id,s.type_id)=(p_fixture_id,proved.player_id,proved.team_id,proved.type_id)
       and s.value=proved.current_value and s.provider_snapshot_id=proved.current_snapshot_id
@@ -282,9 +282,12 @@ language plpgsql
 security definer
 set search_path = ''
 as $$
+<<publish>>
 declare
   baseline_snapshot_id bigint;
   accepted_snapshot_id bigint;
+  latest_partial_snapshot_id bigint;
+  partial_count integer := 0;
   prior_payload jsonb;
   baseline_snapshot_accepted boolean;
   candidate_payload jsonb;
@@ -334,7 +337,10 @@ begin
   -- A delayed writer may still hold an older payload for this fixture. Once
   -- a newer revision has been served, replaying the older snapshot cannot
   -- become a provider correction or reopen the latest incident.
-  if p_snapshot_id < greatest(baseline_snapshot_id, accepted_snapshot_id) then
+  select max(r.candidate_snapshot_id) into latest_partial_snapshot_id
+    from operations.fixture_player_partial_count_receipts r
+    where r.fixture_id = p_fixture_id and r.baseline_snapshot_id = publish.baseline_snapshot_id;
+  if p_snapshot_id < greatest(baseline_snapshot_id, accepted_snapshot_id, latest_partial_snapshot_id) then
     return jsonb_build_object('fixture_id', p_fixture_id, 'deferred', 'stale_provider_revision');
   end if;
   if baseline_snapshot_id is not null then
@@ -431,9 +437,7 @@ begin
       where r.fixture_id = p_fixture_id and r.prior_snapshot_id = baseline_snapshot_id
         and r.candidate_snapshot_id = p_snapshot_id and r.gaps = gaps_found
     ) then
-    -- Scope the usable evidence to exact independent corrections. The caller
-    -- still defers the raw snapshot as a whole. Publishing this projection
-    -- requires its own freshness and independently tested consumer contract.
+    -- Prove exact independent corrections while keeping the raw revision pending.
     if candidate_finished and baseline_snapshot_accepted and p_snapshot_id > baseline_snapshot_id then
       -- Materialise the small set of changed provider facts before looking up
       -- normalised values. A JSON recordset's generic cardinality estimates
@@ -502,7 +506,33 @@ begin
       first_seen_at = case when i.resolved_at is null then i.first_seen_at else excluded.first_seen_at end,
       last_seen_at = excluded.last_seen_at,
       resolved_at = null;
-    return jsonb_build_object('fixture_id', p_fixture_id, 'deferred', 'player_fact_continuity');
+    if jsonb_array_length(verified_corrections) > 0
+      and accepted_snapshot_id = baseline_snapshot_id
+      and not public.stats_fixture_is_excluded(p_fixture_id)
+      and exists (
+        select 1 from operations.fixture_player_continuity_receipts r
+        where r.fixture_id = p_fixture_id and r.snapshot_id = baseline_snapshot_id
+      ) then
+      partial_count := operations.apply_fixture_player_proved_counts_v1(
+        p_fixture_id, baseline_snapshot_id, p_snapshot_id, verified_corrections
+      );
+      if partial_count > 0 then
+        -- Refresh only players actually changed. The source-row triggers keep
+        -- normal fixture and leaderboard publication in the same transaction.
+        perform public.refresh_player_stats_season_eligible(
+          f.league_id::integer, f.season_id::integer, applied.player_id, null
+        )
+        from public.fixtures f
+        cross join (
+          select distinct r.player_id
+          from operations.fixture_player_partial_count_receipts r
+          where r.fixture_id = p_fixture_id and r.candidate_snapshot_id = p_snapshot_id
+        ) applied
+        where f.id = p_fixture_id;
+      end if;
+    end if;
+    return jsonb_build_object('fixture_id', p_fixture_id, 'deferred', 'player_fact_continuity',
+      'independent_count_corrections_applied', partial_count);
   end if;
 
   -- A snapshotless refresh can never replace verified detail or clear its
@@ -540,6 +570,41 @@ revoke all on function public.publish_fixture_detail_atomic_v2(bigint,bigint,jso
   from public, anon, authenticated;
 grant execute on function public.publish_fixture_detail_atomic_v2(bigint,bigint,jsonb,jsonb,jsonb,jsonb) to service_role;
 
+-- Derive disputed fact coordinates independently of the effective serving
+-- value. A null statistic type means a participation/identity dispute and
+-- therefore affects that player's complete history observation for the match.
+create or replace view operations.fixture_player_continuity_unresolved_keys_v1 as
+with active as (
+  select fixture_id,gaps
+  from operations.fixture_player_continuity_incidents
+  where resolved_at is null
+), coordinates as (
+  select a.fixture_id,k->>'player_id' as player_id,k->>'team_id' as team_id,k->>'type_id' as type_id
+  from active a
+  cross join lateral jsonb_array_elements(
+    (a.gaps->'appearances') || (a.gaps->'statistics') || (a.gaps->'unverified_value_changes')
+  ) k
+  union all
+  select a.fixture_id,k->>player.key,k->>'team_id',null
+  from active a
+  cross join lateral jsonb_array_elements(a.gaps->'identities') k
+  cross join (values ('prior_player_id'),('incoming_player_id'),('incoming_embedded_player_id')) player(key)
+  union all
+  select a.fixture_id,k->>side.player_key,k->>side.team_key,k->>side.type_key
+  from active a
+  cross join lateral jsonb_array_elements(a.gaps->'statistic_identities') k
+  cross join (values ('prior_player_id','prior_team_id','prior_type_id'),
+                     ('incoming_player_id','incoming_team_id','incoming_type_id')) side(player_key,team_key,type_key)
+)
+select distinct fixture_id,player_id::bigint as player_id,team_id::bigint as team_id,type_id::integer as type_id
+from coordinates
+where player_id ~ '^[0-9]+$' and team_id ~ '^[0-9]+$'
+  and (type_id is null or type_id ~ '^[0-9]+$');
+
+revoke all on operations.fixture_player_continuity_unresolved_keys_v1 from public,anon,authenticated,service_role;
+grant select on operations.fixture_player_continuity_unresolved_keys_v1
+  to oddssearch_operations_reader,oddssearch_operations_check_runner;
+
 -- Independently compare the exact published receipt with serving. The scope
 -- matches the recent detail checks, while open incidents remain visible.
 create or replace view operations.fixture_player_continuity_evidence_v1 as
@@ -558,11 +623,31 @@ select sub.fixture_id, i.first_seen_at as hold_since,
     )
   ) as missing_appearance,
   exists (
-    select 1 from jsonb_to_recordset(r.statistic_keys) e(player_id bigint, team_id bigint, type_id integer, value numeric)
+    select 1
+    from jsonb_to_recordset(r.statistic_keys) e(player_id bigint, team_id bigint, type_id integer, value numeric)
+    left join lateral (
+      select p.candidate_snapshot_id,p.value,p.provider_stat_id,p.provider_lineup_id
+      from operations.fixture_player_partial_count_receipts p
+      where (p.fixture_id,p.player_id,p.team_id,p.type_id,p.baseline_snapshot_id)=
+            (sub.fixture_id,e.player_id,e.team_id,e.type_id,r.snapshot_id)
+      order by p.candidate_snapshot_id desc
+      limit 1
+    ) partial on true
     where not exists (
       select 1 from public.fixture_player_statistics a
-      where a.fixture_id = sub.fixture_id and a.player_id = e.player_id and a.team_id = e.team_id
-        and a.type_id = e.type_id and a.value = e.value
+      where (a.fixture_id,a.player_id,a.team_id,a.type_id)=
+            (sub.fixture_id,e.player_id,e.team_id,e.type_id)
+        and a.value=coalesce(partial.value,e.value)
+        and (
+          partial.candidate_snapshot_id is null
+          or (a.provider_snapshot_id=partial.candidate_snapshot_id and exists (
+            select 1 from public.fixture_detail_snapshots s
+            cross join lateral operations.fixture_provider_explicit_counts_v1(s.payload) fact
+            where s.fixture_id=sub.fixture_id and s.id=partial.candidate_snapshot_id
+              and (fact.player_id,fact.team_id,fact.type_id,fact.stat_id,fact.lineup_id,fact.value)=
+                  (e.player_id::text,e.team_id::text,e.type_id::text,partial.provider_stat_id,partial.provider_lineup_id,partial.value)
+          ))
+        )
     )
   ) as missing_statistic,
   coalesce(jsonb_array_length(i.independent_count_corrections),0) as independent_correction_count
