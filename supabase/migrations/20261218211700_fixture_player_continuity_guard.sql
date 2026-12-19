@@ -45,6 +45,8 @@ create table if not exists operations.fixture_player_continuity_reviews (
 );
 alter table operations.fixture_player_continuity_receipts enable row level security;
 alter table operations.fixture_player_continuity_incidents enable row level security;
+alter table operations.fixture_player_continuity_incidents
+  add column if not exists independent_count_corrections jsonb not null default '[]';
 alter table operations.fixture_player_continuity_reviews enable row level security;
 revoke all on operations.fixture_player_continuity_receipts,
   operations.fixture_player_continuity_incidents, operations.fixture_player_continuity_reviews
@@ -144,6 +146,48 @@ as $$
 $$;
 revoke all on function operations.fixture_provider_stat_identities_v1(jsonb) from public, anon, authenticated, service_role;
 
+-- A direct numeric fact needs stable provider record identity and explicit
+-- player/team agreement at both levels. Ambiguous or duplicate IDs, structured
+-- values and failed normalisation are never admissible evidence.
+create or replace function operations.fixture_provider_explicit_counts_v1(p_payload jsonb)
+returns table(lineup_id text, stat_id text, team_id text, player_id text, type_id text, value numeric)
+language sql immutable
+set search_path = ''
+as $$
+  with lineups as (
+    select l as raw, l->>'id' as lineup_id, l->>'team_id' as team_id, l->>'player_id' as player_id,
+      count(*) over (partition by l->>'id') as lineup_id_uses,
+      count(*) over (partition by l->>'player_id',l->>'team_id') as player_team_uses
+    from jsonb_array_elements(
+      case when jsonb_typeof(p_payload->'lineups') = 'array'
+        then p_payload->'lineups' else '[]'::jsonb end
+    ) l
+  ), details as (
+    select l.lineup_id, l.team_id, l.player_id, l.lineup_id_uses, l.player_team_uses,
+      l.raw#>>'{player,id}' as embedded_player_id,
+      d->>'id' as stat_id, d->>'type_id' as type_id,
+      d->>'player_id' as detail_player_id, d->>'team_id' as detail_team_id,
+      d#>'{data,value}' as raw_value,
+      count(*) over (partition by d->>'id') as record_id_uses,
+      count(*) over (partition by l.lineup_id,d->>'type_id') as type_uses
+    from lineups l
+    cross join lateral jsonb_array_elements(
+      case when jsonb_typeof(l.raw->'details') = 'array'
+        then l.raw->'details' else '[]'::jsonb end
+    ) d
+  )
+  select details.lineup_id, details.stat_id, details.team_id, details.player_id, details.type_id,
+    case when jsonb_typeof(raw_value) = 'number' then (raw_value::text)::numeric else null end
+  from details
+  where lineup_id is not null and stat_id is not null and type_id is not null
+    and lineup_id_uses = 1 and player_team_uses = 1 and record_id_uses = 1 and type_uses = 1
+    and player_id = detail_player_id and team_id = detail_team_id
+    and (embedded_player_id is null or embedded_player_id = player_id)
+    and jsonb_typeof(raw_value) = 'number'
+$$;
+revoke all on function operations.fixture_provider_explicit_counts_v1(jsonb)
+  from public, anon, authenticated, service_role;
+
 create function public.publish_fixture_detail_atomic_v2(
   p_fixture_id bigint, p_snapshot_id bigint, p_players jsonb,
   p_fixture_players jsonb, p_fixture_statistics jsonb,
@@ -157,6 +201,7 @@ as $$
 declare
   baseline_snapshot_id bigint;
   prior_payload jsonb;
+  baseline_snapshot_accepted boolean;
   candidate_payload jsonb;
   candidate_finished boolean := false;
   prior_appearances jsonb;
@@ -165,6 +210,7 @@ declare
   candidate_statistics jsonb;
   candidate_stat_values jsonb;
   gaps_found jsonb;
+  verified_corrections jsonb := '[]';
   result jsonb;
   observed_at timestamptz := clock_timestamp();
 begin
@@ -200,7 +246,8 @@ begin
       where f.fixture_id = p_fixture_id and f.value is not null;
   end if;
   if baseline_snapshot_id is not null then
-    select payload into prior_payload from public.fixture_detail_snapshots
+    select payload, accepted_at is not null into prior_payload, baseline_snapshot_accepted
+    from public.fixture_detail_snapshots
       where id = baseline_snapshot_id and fixture_id = p_fixture_id;
   end if;
 
@@ -292,13 +339,65 @@ begin
       where r.fixture_id = p_fixture_id and r.prior_snapshot_id = baseline_snapshot_id
         and r.candidate_snapshot_id = p_snapshot_id and r.gaps = gaps_found
     ) then
+    -- Scope the usable evidence to exact independent corrections. The caller
+    -- still defers the raw snapshot as a whole. Publishing this projection
+    -- requires its own freshness and independently tested consumer contract.
+    if candidate_finished and baseline_snapshot_accepted and p_snapshot_id > baseline_snapshot_id then
+      select coalesce(jsonb_agg(jsonb_build_object(
+        'player_id', old.player_id::bigint, 'team_id', old.team_id::bigint,
+        'type_id', old.type_id::integer, 'prior_value', old.value,
+        'value', incoming.value, 'stat_id', old.stat_id, 'lineup_id', old.lineup_id
+      ) order by old.player_id,old.team_id,old.type_id), '[]')
+      into verified_corrections
+      from operations.fixture_provider_explicit_counts_v1(prior_payload) old
+      join operations.fixture_provider_explicit_counts_v1(candidate_payload) incoming
+        using (lineup_id, stat_id, team_id, player_id, type_id)
+      join jsonb_to_recordset(prior_statistics) previous(player_id bigint, team_id bigint, type_id integer, value numeric)
+        on previous.player_id::text = old.player_id and previous.team_id::text = old.team_id
+        and previous.type_id::text = old.type_id and previous.value = old.value
+      join jsonb_to_recordset(candidate_stat_values) proposed(player_id bigint, team_id bigint, type_id integer, value numeric)
+        on proposed.player_id::text = old.player_id and proposed.team_id::text = old.team_id
+        and proposed.type_id::text = old.type_id and proposed.value = incoming.value
+      where old.value <> incoming.value and incoming.value >= 0 and trunc(incoming.value) = incoming.value
+        and old.type_id not in ('52','79','200001')
+        and exists (
+          select 1 from public.player_stats_metric_contract contract
+          where contract.enabled and contract.zero_safe and contract.value_semantics = 'count'
+            and previous.type_id = any(contract.source_type_ids)
+        )
+        and exists (
+          select 1 from jsonb_to_recordset(coalesce(p_fixture_players,'[]'))
+            appearance(player_id bigint, team_id bigint, minutes_played integer)
+          join public.fixture_players prior
+            on prior.fixture_id = p_fixture_id and prior.player_id = appearance.player_id
+            and prior.team_id = appearance.team_id and prior.minutes_played = appearance.minutes_played
+          where appearance.player_id = previous.player_id and appearance.team_id = previous.team_id
+            and appearance.minutes_played > 0
+        )
+        and not exists (
+          select 1 from jsonb_to_recordset(candidate_stat_values)
+            other(player_id bigint, team_id bigint, type_id integer, value numeric)
+          where (other.player_id, other.team_id, other.type_id) =
+                (proposed.player_id, proposed.team_id, proposed.type_id)
+            and other.value <> proposed.value
+        )
+        and not exists (
+          select 1 from jsonb_array_elements(gaps_found->'identities') k
+          where old.player_id in (k->>'prior_player_id', k->>'incoming_player_id')
+        )
+        and not exists (
+          select 1 from jsonb_array_elements(gaps_found->'statistic_identities') k
+          where old.player_id in (k->>'prior_player_id', k->>'incoming_player_id')
+        );
+    end if;
     insert into operations.fixture_player_continuity_incidents as i
-      (fixture_id, prior_snapshot_id, candidate_snapshot_id, gaps, first_seen_at, last_seen_at)
-    values (p_fixture_id, baseline_snapshot_id, p_snapshot_id, gaps_found, observed_at, observed_at)
+      (fixture_id, prior_snapshot_id, candidate_snapshot_id, gaps, independent_count_corrections, first_seen_at, last_seen_at)
+    values (p_fixture_id, baseline_snapshot_id, p_snapshot_id, gaps_found, verified_corrections, observed_at, observed_at)
     on conflict (fixture_id) do update set
       prior_snapshot_id = excluded.prior_snapshot_id,
       candidate_snapshot_id = excluded.candidate_snapshot_id,
       gaps = excluded.gaps,
+      independent_count_corrections = excluded.independent_count_corrections,
       first_seen_at = case when i.resolved_at is null then i.first_seen_at else excluded.first_seen_at end,
       last_seen_at = excluded.last_seen_at,
       resolved_at = null;
@@ -364,7 +463,8 @@ select sub.fixture_id, i.first_seen_at as hold_since,
       where a.fixture_id = sub.fixture_id and a.player_id = e.player_id and a.team_id = e.team_id
         and a.type_id = e.type_id and a.value = e.value
     )
-  ) as missing_statistic
+  ) as missing_statistic,
+  coalesce(jsonb_array_length(i.independent_count_corrections),0) as independent_correction_count
 from subjects sub
 left join operations.fixture_player_continuity_incidents i
   on i.fixture_id = sub.fixture_id and i.resolved_at is null

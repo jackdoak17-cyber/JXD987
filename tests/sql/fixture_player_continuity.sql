@@ -230,6 +230,53 @@ begin
 end
 $zero$;
 
+-- Prove the exact scope of unrelated verified corrections while the
+-- raw snapshot is still pending. Agreement needs both player/team identity
+-- and the provider statistic identity, plus raw-to-normalised numeric parity.
+insert into fixtures values (9,11,22);
+insert into public.fixture_detail_snapshots (id,fixture_id,payload,accepted_at) values
+  (91,9,'{"lineups":[
+    {"id":101,"team_id":11,"player_id":37261890,"details":[{"id":8001,"team_id":11,"player_id":37261890,"type_id":78,"data":{"value":3}}]},
+    {"id":102,"team_id":11,"player_id":17,"details":[{"id":8002,"team_id":11,"player_id":17,"type_id":78,"data":{"value":2}}]}]}',now()),
+  (92,9,'{"lineups":[
+    {"id":101,"team_id":11,"player_id":null,"details":[{"id":8001,"team_id":11,"player_id":null,"type_id":78,"data":{"value":3}}]},
+    {"id":102,"team_id":11,"player_id":17,"details":[{"id":8002,"team_id":11,"player_id":17,"type_id":78,"data":{"value":0}}]}]}',null),
+  (93,9,'{"lineups":[
+    {"id":101,"team_id":11,"player_id":null,"details":[{"id":8001,"team_id":11,"player_id":null,"type_id":78,"data":{"value":3}}]},
+    {"id":102,"team_id":11,"player_id":17,"details":[{"id":8002,"team_id":11,"player_id":17,"type_id":78,"data":{"value":4}},
+        {"id":8002,"team_id":11,"player_id":17,"type_id":78,"data":{"value":4}}]}]}',null);
+do $mixed$
+declare
+  remaining_player constant jsonb := '[{"player_id":17,"team_id":11,"minutes_played":40}]';
+  outcome jsonb;
+  correction jsonb;
+begin
+  perform public.publish_fixture_detail_atomic_v2(9,91,'[]',
+    remaining_player || '[{"player_id":37261890,"team_id":11,"minutes_played":71}]','[]',
+    '[{"player_id":37261890,"team_id":11,"type_id":78,"value":3},{"player_id":17,"team_id":11,"type_id":78,"value":2}]');
+  outcome := public.publish_fixture_detail_atomic_v2(9,92,'[]',remaining_player,'[]',
+    '[{"player_id":17,"team_id":11,"type_id":78,"value":0}]');
+  select independent_count_corrections into strict correction
+    from operations.fixture_player_continuity_incidents where fixture_id=9;
+  if outcome->>'deferred' is distinct from 'player_fact_continuity'
+    or correction is distinct from '[{"player_id":17,"team_id":11,"type_id":78,"prior_value":2,"value":0,"stat_id":"8002","lineup_id":"102"}]'::jsonb
+    or (select value from fixture_player_statistics where fixture_id=9 and player_id=37261890) is distinct from 3
+    or (select independent_correction_count from operations.fixture_player_continuity_evidence_v1 where fixture_id=9) is distinct from 1 then
+    raise exception 'The mixed revision must retain missing identity and expose only the proved correction: %', correction;
+  end if;
+  perform public.publish_fixture_detail_atomic_v2(9,92,'[]',remaining_player,'[]',
+    '[{"player_id":17,"team_id":11,"type_id":78,"value":1}]');
+  if (select independent_count_corrections from operations.fixture_player_continuity_incidents where fixture_id=9) <> '[]'::jsonb then
+    raise exception 'A normalisation discrepancy falsely qualified as a verified correction';
+  end if;
+  perform public.publish_fixture_detail_atomic_v2(9,93,'[]',remaining_player,'[]',
+    '[{"player_id":17,"team_id":11,"type_id":78,"value":4}]');
+  if (select independent_count_corrections from operations.fixture_player_continuity_incidents where fixture_id=9) <> '[]'::jsonb then
+    raise exception 'Duplicate provider records falsely qualified as verified corrections';
+  end if;
+end
+$mixed$;
+
 set role oddssearch_operations_check_runner;
 select count(*) from operations.fixture_player_continuity_evidence_v1;
 reset role;
