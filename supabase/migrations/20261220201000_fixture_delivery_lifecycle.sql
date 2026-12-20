@@ -63,7 +63,8 @@ begin
   end if;
   if old.status = 'published' and (
     new.status <> 'published' or new.published_at is distinct from old.published_at
-    or (new.pin_expires_at > old.pin_expires_at and not exists (
+    or ((new.pin_expires_at is null or old.pin_expires_at is null or new.pin_expires_at > old.pin_expires_at)
+         and new.pin_expires_at is distinct from old.pin_expires_at and not exists (
       select 1 from public.fixture_delivery_current_publication where release_id = old.id
     ))
   ) then
@@ -89,7 +90,8 @@ begin
            m.team_id is distinct from (case m.side when 'home' then s.home_team_id else s.away_team_id end)) wrong_team
     into counts
     from public.fixture_delivery_metrics m
-    left join public.fixture_delivery_schedule s using (release_id, fixture_id)
+    left join public.fixture_delivery_schedule s
+      on s.release_id = new.id and s.fixture_id = m.fixture_id
    where m.release_id = new.id;
   if new.metrics_rows is distinct from counts.metrics or counts.wrong_team <> 0
      or not coalesce(case new.metadata#>>'{delivery_components,metrics,state}'
@@ -120,8 +122,18 @@ begin
 end
 $function$;
 
+create function public.reject_unscoped_fixture_delivery_removal()
+returns trigger language plpgsql set search_path = pg_catalog
+as $function$
+begin
+  raise exception 'fixture delivery requires scoped garbage collection and an atomic pointer swap'
+    using errcode = '23514';
+end
+$function$;
+
 revoke all on function public.enforce_fixture_delivery_projection_lifecycle(),
-  public.enforce_fixture_delivery_release_lifecycle(), public.enforce_fixture_delivery_current_lifecycle()
+  public.enforce_fixture_delivery_release_lifecycle(), public.enforce_fixture_delivery_current_lifecycle(),
+  public.reject_unscoped_fixture_delivery_removal()
   from public, anon, authenticated, service_role;
 
 create trigger fixture_delivery_release_lifecycle before insert or update of status, published_at, pin_expires_at
@@ -129,10 +141,18 @@ create trigger fixture_delivery_release_lifecycle before insert or update of sta
 create trigger fixture_delivery_current_lifecycle before insert or update of release_id
   on public.fixture_delivery_current_publication for each row execute function public.enforce_fixture_delivery_current_lifecycle();
 
+create trigger fixture_delivery_no_pointer_delete before delete on public.fixture_delivery_current_publication
+  for each statement execute function public.reject_unscoped_fixture_delivery_removal();
+
 do $triggers$
 declare
   component text;
 begin
+  foreach component in array array[
+      'fixture_delivery_schedule','fixture_delivery_metrics','fixture_delivery_releases','fixture_delivery_current_publication'
+  ] loop
+    execute format('create trigger fixture_delivery_no_truncate before truncate on public.%I for each statement execute function public.reject_unscoped_fixture_delivery_removal()', component);
+  end loop;
   foreach component in array array['fixture_delivery_schedule','fixture_delivery_metrics'] loop
     execute format('create trigger fixture_projection_insert after insert on public.%I referencing new table as new_projection for each statement execute function public.enforce_fixture_delivery_projection_lifecycle()', component);
     execute format('create trigger fixture_projection_update after update on public.%I referencing old table as old_projection new table as new_projection for each statement execute function public.enforce_fixture_delivery_projection_lifecycle()', component);
