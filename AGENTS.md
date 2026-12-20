@@ -10,3 +10,7 @@ Before depending on remote state, read its authoritative source. After a remote 
 
 At meaningful handoff, update the canonical current-work and material decision records using [HANDOFF.md](https://github.com/jackdoak17-cyber/statswebsite-web/blob/main/docs/context/HANDOFF.md). Retain other active work and link detailed results instead of appending a large startup diary.
 
+
+## Change review
+
+For consequential changes, use the team's private engineering-safeguards checkout (normally a sibling named oddssearch-engineering-safeguards). Read Engineer.md before editing. Freeze the intended scope and acceptance checks, run the offline candidate checks, and record gaps and rollback. A second engineer reviews changed test expectations, sensitive database or permission changes, and accuracy rules. Chat 1 owns release. For an isolated cosmetic change, check the affected viewports and one adjacent view.
