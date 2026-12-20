@@ -290,6 +290,7 @@ def test_atomic_publication_calls_v2_with_player_dimensions_and_snapshot() -> No
     from scripts.export_to_supabase import atomic_fixture_detail_publish
 
     captured: dict[str, object] = {}
+    source_lock_calls: list[tuple] = []
 
     class Cursor:
         def __enter__(self):
@@ -302,6 +303,8 @@ def test_atomic_publication_calls_v2_with_player_dimensions_and_snapshot() -> No
             captured["statement"] = statement
             if "publish_fixture_detail_atomic_v2" in statement:
                 captured["publish_params"] = params
+            if "pg_advisory_xact_lock(" in statement:
+                source_lock_calls.append(params)
 
         def fetchone(self):
             if "current_setting('lock_timeout')" in captured["statement"]:
@@ -337,6 +340,7 @@ def test_atomic_publication_calls_v2_with_player_dimensions_and_snapshot() -> No
     assert params[1] == 2
     assert '"id": 11' in params[2]
     assert captured["committed"] is True
+    assert source_lock_calls == [("fixture_core_source_revision_v1",)]
 
 
 def test_stale_provider_revision_exits_before_recovery_or_capture(monkeypatch) -> None:

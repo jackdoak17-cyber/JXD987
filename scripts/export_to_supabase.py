@@ -1270,10 +1270,11 @@ def lock_fixture_recovery(cur, fixture_id: int, snapshot_id: int | None,
                           player_stats: Sequence[Dict]) -> bool:
     """Validate recovery under the parent/exclusion locks used by quarantine writers.
 
+    The caller holds the fixture source transaction fence.
+
     SQLite is only staging. Replacement, quarantine release, projection and
     accepted-snapshot activation must commit together on the serving database.
     """
-    lock_source_writes(cur)
     cur.execute("""select home_team_id, away_team_id, league_id, season_id,
                           status, home_score, away_score
                    from public.fixtures where id = %s for update""", (fixture_id,))
@@ -1387,6 +1388,38 @@ def lock_fixture_recovery(cur, fixture_id: int, snapshot_id: int | None,
                          [{"id": fixture_id, "home_score": home_score, "away_score": away_score}],
                          "fixture_quarantine_recovery")
     return True
+
+
+def read_bulk_detail_deferrals(target_conn, fixture_ids: Sequence[int]) -> Dict[int, str]:
+    """Recognize no-write outcomes of the snapshotless bulk publisher.
+
+    Accepted snapshot evidence is durable. Unknown and eligible first-time
+    fixtures still go through the locked publisher and all its live checks.
+    """
+    deferred = {}
+    try:
+        with target_conn.cursor() as cur:
+            for offset in range(0, len(fixture_ids), 1000):
+                cur.execute(
+                    """
+                    select f.id, case
+                      when exclusion.fixture_id is not null then 'quarantine_requires_validated_snapshot'
+                      when delivery.accepted_snapshot_id is not null or exists (
+                        select 1 from public.fixture_detail_snapshots snapshot
+                        where snapshot.fixture_id = f.id and snapshot.accepted_at is not null
+                      ) then 'verified_snapshot_required'
+                    end
+                    from public.fixtures f
+                    left join public.fixture_stats_quality_exclusions exclusion on exclusion.fixture_id = f.id
+                    left join public.fixture_detail_delivery_status delivery on delivery.fixture_id = f.id
+                    where f.id = any(%s::bigint[])
+                    """,
+                    (list(fixture_ids[offset:offset + 1000]),),
+                )
+                deferred.update((fixture_id, reason) for fixture_id, reason in cur.fetchall() if reason)
+    finally:
+        target_conn.rollback()
+    return deferred
 
 
 def atomic_fixture_detail_publish(
@@ -1601,6 +1634,8 @@ def prune_fixtures(keep_ids: Sequence[int], dry_run: bool) -> int:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--strict", action="store_true", default=True)
+    parser.add_argument("--log-detail-inventory", action="store_true",
+                        help="Log the ordered fixture IDs and successful atomic detail outcomes for reconciliation.")
     parser.add_argument("--dry-run", action="store_true", help="Compute payload sizes without sending to Supabase")
     parser.add_argument("--leagues", default=os.environ.get("LEAGUE_IDS", ""), help="Comma-separated league IDs")
     parser.add_argument(
@@ -1781,6 +1816,12 @@ def main():
 
     fixture_ids: Set[int] = {f["id"] for f in fixtures}
 
+    if args.log_detail_inventory:
+        ordered_ids = sorted(fixture_ids)
+        log.info("Detail inventory: %s fixtures", len(ordered_ids))
+        for offset in range(0, len(ordered_ids), 100):
+            log.info("Detail inventory offset %s: %s", offset, ordered_ids[offset:offset + 100])
+
     if args.fixture_core_only:
         fixture_players = []
         fixture_stats = []
@@ -1948,7 +1989,17 @@ def main():
                 if detail_fixture_id is None or detail_player_id is None:
                     continue
                 player_ids_by_fixture.setdefault(int(detail_fixture_id), set()).add(int(detail_player_id))
-            for fixture_id in sorted(fixture_ids):
+            ordered_fixture_ids = sorted(fixture_ids)
+            bulk_deferrals = (
+                read_bulk_detail_deferrals(target_conn, ordered_fixture_ids)
+                if not explicit_fixture_ids and args.provider_snapshot_id is None and batch_snapshot_ids is None
+                else {}
+            )
+            for fixture_id in ordered_fixture_ids:
+                if reason := bulk_deferrals.get(fixture_id):
+                    atomic_deferred.append(int(fixture_id))
+                    log.info("Deferred fixture %s: %s", fixture_id, reason)
+                    continue
                 try:
                     outcome = atomic_fixture_detail_publish(
                         target_conn,
@@ -1982,6 +2033,8 @@ def main():
                         log.info("Deferred fixture %s: %s", fixture_id, reason)
                     else:
                         atomic_published[str(fixture_id)] = 1
+                        if args.log_detail_inventory:
+                            log.info("Published fixture %s", fixture_id)
                 except Exception as exc:
                     failure = {
                         "status": "failed",
