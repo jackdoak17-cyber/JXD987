@@ -301,7 +301,8 @@ def test_atomic_publication_calls_v2_with_player_dimensions_and_snapshot() -> No
 
         def execute(self, statement, params):
             captured["statement"] = statement
-            captured["params"] = params
+            if "publish_fixture_detail_atomic_v2" in statement:
+                captured["publish_params"] = params
             if "pg_advisory_xact_lock(" in statement:
                 source_lock_calls.append(params)
 
@@ -334,13 +335,55 @@ def test_atomic_publication_calls_v2_with_player_dimensions_and_snapshot() -> No
         fixture_player_statistics=[],
     )
 
-    assert "publish_fixture_detail_atomic_v2" in str(captured["statement"])
-    params = captured["params"]
+    params = captured["publish_params"]
     assert params[0] == 1
     assert params[1] == 2
     assert '"id": 11' in params[2]
     assert captured["committed"] is True
     assert source_lock_calls == [("fixture_core_source_revision_v1",)]
+
+
+def test_stale_provider_revision_exits_before_recovery_or_capture(monkeypatch) -> None:
+    from scripts import export_to_supabase as exporter
+
+    class Transaction:
+        commits = 0
+
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, statement, params):
+            assert "publish_fixture_detail_atomic_v2" in statement
+
+        def fetchone(self):
+            return ({"fixture_id": 1, "deferred": "stale_provider_revision"},)
+
+        def commit(self):
+            self.commits += 1
+
+    def unexpected(*args):
+        pytest.fail("A stale provider revision reached recovery or publication")
+
+    monkeypatch.setattr(exporter, "lock_source_writes", lambda cur: None)
+    monkeypatch.setattr(exporter, "lock_fixture_recovery", unexpected)
+    monkeypatch.setattr(exporter, "capture_fixture_id", unexpected)
+    transaction = Transaction()
+    result = exporter.atomic_fixture_detail_publish(
+        transaction,
+        fixture_id=1,
+        snapshot_id=2,
+        fixture_players=[],
+        fixture_statistics=[],
+        fixture_player_statistics=[],
+    )
+    assert result["deferred"] == "stale_provider_revision"
+    assert transaction.commits == 1
 
 
 def test_partial_export_rerun_is_idempotent() -> None:

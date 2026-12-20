@@ -44,6 +44,7 @@ from scripts.postmatch_fixture_detail_delivery import (
     candidate_target_fixture_ids,
     compare_snapshots,
     ensure_ledger,
+    export_held_player_facts,
     export_lock_retry_decision,
     iso,
     normalized_provider_hash,
@@ -206,6 +207,15 @@ def record_export_failure(
     attempt = int(candidate.get("attempt") or 1)
     current = now or datetime.now(timezone.utc)
     message = result.message or "fixture-detail export failed"
+    if result.stage == "player_fact_continuity":
+        next_attempt_at = backoff_time(attempt, current)
+        update_ledger(
+            conn, fixture_id, "provider_pending", attempt,
+            assessment=candidate.get("assessment"), source=candidate.get("source"),
+            error=message, next_attempt_at=next_attempt_at,
+        )
+        publish_delivery_status(target_url, conn, fixture_id, target_conn=target_conn)
+        return next_attempt_at, False
     prior_retry_used = bool(candidate.get("prior_export_lock_retry_used"))
     next_attempt_at, retry_used = export_lock_retry_decision(
         fixture_id,
@@ -519,8 +529,8 @@ def export_batch(
                         ExportCommandResult.success([fixture_id])
                         if fixture_id in published_ids else ExportCommandResult.failure(
                             fixture_ids=[fixture_id],
-                            failure_class="exporter",
-                            stage="atomic_fixture_detail_publish",
+                            failure_class="provider_pending" if failed_by_id[fixture_id].get("stage") == "player_fact_continuity" else "exporter",
+                            stage="player_fact_continuity" if failed_by_id[fixture_id].get("stage") == "player_fact_continuity" else "atomic_fixture_detail_publish",
                             message=str(failed_by_id[fixture_id].get("error") or "atomic detail publish failed")[-4000:],
                             returncode=completed.returncode or 1,
                         )
@@ -574,6 +584,12 @@ def export_batch(
         })
         if completed.returncode == 0:
             outcomes.append(ExportCommandResult.success([fixture_id]))
+        elif export_held_player_facts(completed, fixture_id):
+            outcomes.append(ExportCommandResult.failure(
+                fixture_ids=[fixture_id], failure_class="provider_pending", stage="player_fact_continuity",
+                message="Previously verified player identity/statistic facts retained; provider revision held",
+                returncode=completed.returncode,
+            ))
         else:
             outcomes.append(
                 ExportCommandResult.failure(
@@ -1241,7 +1257,8 @@ def main() -> int:
                         failure,
                         target_conn=shared_target_connection(),
                     )
-                    report["failed"].append(
+                    report_key = "provider_pending" if failure.stage == "player_fact_continuity" else "failed"
+                    report[report_key].append(
                         {
                             "fixture_id": fixture_id,
                             "stage": failure.stage or "export",
