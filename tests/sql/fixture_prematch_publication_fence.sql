@@ -8,7 +8,7 @@ create table public.fixture_delivery_schedule (
   primary key (release_id, fixture_id)
 );
 create table public.fixture_delivery_metrics (
-  release_id uuid not null, fixture_id bigint not null, source_max_starting_at timestamptz
+  release_id uuid not null, fixture_id bigint not null, source_max_starting_at timestamptz, metrics jsonb not null
 );
 create table public.fixture_delivery_current_publication (release_id uuid not null);
 \ir ../../supabase/migrations/20261220184000_fixture_prematch_publication_fence.sql
@@ -21,11 +21,11 @@ declare
 begin
   insert into public.fixture_delivery_releases values (good,'building'),(bad,'building');
   insert into public.fixture_delivery_schedule values (good,19713461,kickoff),(bad,19713461,kickoff);
-  insert into public.fixture_delivery_metrics values (good,19713461,'2026-12-14 19:45 UTC'),(good,19713461,null);
+  insert into public.fixture_delivery_metrics values (good,19713461,'2026-12-14 19:45 UTC','{"sample":5}'),(good,19713461,null,'{"sample":0}');
   update public.fixture_delivery_releases set status='published' where id=good;
   insert into public.fixture_delivery_current_publication values (good);
-  foreach cutoff in array array[kickoff,kickoff+interval '1 second'] loop
-    insert into public.fixture_delivery_metrics values (bad,19713461,cutoff);
+  foreach cutoff in array array[kickoff,kickoff+interval '1 second',null] loop
+    insert into public.fixture_delivery_metrics values (bad,19713461,cutoff,'{"sample":5}');
     begin
       update public.fixture_delivery_releases set status='published' where id=bad;
       update public.fixture_delivery_current_publication set release_id=bad;
@@ -34,7 +34,7 @@ begin
     end;
     delete from public.fixture_delivery_metrics where release_id=bad;
   end loop;
-  insert into public.fixture_delivery_metrics values (bad,19713462,null);
+  insert into public.fixture_delivery_metrics values (bad,19713462,null,'{"sample":0}');
   begin
     update public.fixture_delivery_releases set status='published' where id=bad;
     raise exception 'unbound metric escaped';

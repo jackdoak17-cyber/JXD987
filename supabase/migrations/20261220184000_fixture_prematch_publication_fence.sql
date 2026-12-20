@@ -5,6 +5,7 @@ begin;
 create function public.enforce_fixture_delivery_prematch_publication()
 returns trigger
 language plpgsql
+security definer
 set search_path = pg_catalog
 as $function$
 begin
@@ -13,7 +14,9 @@ begin
       from public.fixture_delivery_metrics m
       left join public.fixture_delivery_schedule s using (release_id, fixture_id)
      where m.release_id = new.id
-       and (s.fixture_id is null or m.source_max_starting_at >= s.starting_at)
+       and (s.fixture_id is null
+            or m.source_max_starting_at >= s.starting_at
+            or (m.source_max_starting_at is null and m.metrics->'sample' is distinct from '0'::jsonb))
   ) then
     raise exception 'fixture delivery publication % has non-prematch or unbound metrics', new.id
       using errcode = '23514';
