@@ -439,6 +439,31 @@ class FixtureDeliveryMetricsTests(unittest.TestCase):
             [1],
         )
 
+    def test_finished_roma_juventus_does_not_change_juventus_prematch_ppg(self) -> None:
+        # Frozen Serie A score records, newest first. Juventus team ID is 625.
+        rows = [
+            (19713461, 12, 19, 19, 45, 37, 625, 0, 3),
+            (19713473, 12, 14, 19, 45, 625, 1, 1, 2),
+            (19713483, 12, 6, 17, 0, 625, 1, 4, 0),
+            (19713496, 11, 29, 19, 45, 1, 625, 3, 0),
+            (19713504, 11, 22, 11, 30, 625, 1, 4, 0),
+            (19713516, 11, 8, 19, 45, 1, 625, 2, 2),
+        ]
+        history = [
+            dict(id=fixture, starting_at=datetime(2026, month, day, hour, minute, tzinfo=UTC),
+                 home_team_id=home, away_team_id=away, home_score=gf, away_score=ga,
+                 status="FT", status_code="FT")
+            for fixture, month, day, hour, minute, home, away, gf, ga in rows
+        ]
+        target = history[0]
+        contaminated, _ = calculate_metrics(history, 625, 5, None)
+        self.assertEqual(contaminated["avgPoints"], 1.8)
+        prior = history_rows_for_fixture(history, target)
+        self.assertEqual([row["id"] for row in prior], [row[0] for row in rows[1:]])
+        metrics, newest = calculate_metrics(prior, 625, 5, None)
+        self.assertEqual(metrics["avgPoints"], 1.4)
+        self.assertLess(newest, target["starting_at"])
+
     def test_published_j1_history_excludes_target_and_other_equal_kickoffs(self) -> None:
         kickoff = datetime(2026, 12, 16, 10, tzinfo=UTC)
         # Frozen, newest-first score evidence. Scores are (home, away).
