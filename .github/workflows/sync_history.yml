@@ -87,6 +87,7 @@ jobs:
           # delete seasons belonging to the other matrix jobs.
           python3 scripts/export_to_supabase.py \
             --strict \
+            --log-detail-inventory \
             --atomic-fixture-detail \
             --skip-prune \
             --skip-odds-snapshots \
