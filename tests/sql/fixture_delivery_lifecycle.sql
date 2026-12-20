@@ -19,7 +19,7 @@ create table public.fixture_delivery_metrics (
   foreign key(release_id,fixture_id) references public.fixture_delivery_schedule(release_id,fixture_id),
   primary key(release_id,fixture_id,team_id,side,metrics_window,metrics_mode,season_scope)
 );
-create table public.fixture_delivery_release_leases (release_id uuid, expires_at timestamptz);
+create table public.fixture_delivery_release_leases (release_id uuid, expires_at timestamptz, heartbeat_at timestamptz);
 create function public.fixture_delivery_gc(timestamptz) returns int language sql as 'select 0';
 grant select, insert, update, delete, truncate, references, trigger
   on fixture_delivery_releases,fixture_delivery_current_publication,fixture_delivery_schedule,fixture_delivery_metrics
@@ -29,6 +29,7 @@ grant execute on function public.fixture_delivery_gc(timestamptz) to service_rol
 
 \ir ../../supabase/migrations/20261220184000_fixture_prematch_publication_fence.sql
 \ir ../../supabase/migrations/20261220201000_fixture_delivery_lifecycle.sql
+\ir ../../supabase/migrations/20261220201300_preserve_fixture_delivery_leases.sql
 
 create function public.test_stage_fixture_release(uuid, int) returns void language sql as $$
   insert into public.fixture_delivery_releases(id,status) values ($1,'building');
@@ -96,8 +97,17 @@ commit;
 select test_expect_cutoff_rejection($$update fixture_delivery_current_publication set release_id='00000000-0000-0000-0000-000000000001'$$);
 select test_expect_cutoff_rejection($$delete from fixture_delivery_metrics where release_id='00000000-0000-0000-0000-000000000001'$$);
 select test_expect_cutoff_rejection($$update fixture_delivery_releases set pin_expires_at=now()+interval '3 hours' where id='00000000-0000-0000-0000-000000000001'$$);
+begin;
+-- The retained-release lease RPCs write one lease, then the exact pin,
+-- within the same transaction. They cannot renew a quarantined pin.
+insert into fixture_delivery_release_leases values ('00000000-0000-0000-0000-000000000001',now()+interval '4 hours',now());
+update fixture_delivery_releases set pin_expires_at=now()+interval '4 hours' where id='00000000-0000-0000-0000-000000000001';
+select test_expect_cutoff_rejection($$update fixture_delivery_releases set pin_expires_at=now()+interval '5 hours' where id='00000000-0000-0000-0000-000000000001'$$);
 update fixture_delivery_releases set pin_expires_at=now()-interval '1 minute' where id='00000000-0000-0000-0000-000000000001';
-insert into fixture_delivery_release_leases values ('00000000-0000-0000-0000-000000000001',now()+interval '1 hour');
+select test_expect_cutoff_rejection($$update fixture_delivery_releases set pin_expires_at=now()+interval '4 hours' where id='00000000-0000-0000-0000-000000000001'$$);
+rollback;
+update fixture_delivery_releases set pin_expires_at=now()-interval '1 minute' where id='00000000-0000-0000-0000-000000000001';
+insert into fixture_delivery_release_leases values ('00000000-0000-0000-0000-000000000001',now()+interval '1 hour',now());
 select test_expect_cutoff_rejection($$delete from fixture_delivery_metrics where release_id='00000000-0000-0000-0000-000000000001'$$);
 delete from fixture_delivery_release_leases;
 delete from fixture_delivery_metrics where release_id='00000000-0000-0000-0000-000000000001';
