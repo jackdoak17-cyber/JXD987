@@ -46,6 +46,9 @@ from (select distinct fixture_id,player_id from journal) c join public.fixtures 
 drop function public.publish_fixture_detail_atomic_v2(bigint,bigint,jsonb,jsonb,jsonb,jsonb);
 -- The forward migration creates this private writer. Remove the code on
 -- rollback so an audited reactivation can reinstall it with the same ACL.
+drop trigger historical_player_permit_must_be_consumed on operations.fixture_player_historical_write_permits;
+drop function operations.require_consumed_historical_player_permit_v1();
+drop function operations.prepare_historical_player_fact_v1(boolean,bigint,bigint,integer,bigint,numeric,bigint,timestamptz);
 drop function operations.apply_fixture_player_proved_counts_v1(bigint,bigint,bigint,jsonb);
 alter function operations.replace_fixture_detail_unchecked_v1(bigint,bigint,jsonb,jsonb,jsonb,jsonb)
   rename to publish_fixture_detail_atomic_v2;

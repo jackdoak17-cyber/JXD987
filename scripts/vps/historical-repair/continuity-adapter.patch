@@ -1,0 +1,38 @@
+--- a/run-reviewed-historical-stat-batch.py
++++ b/run-reviewed-historical-stat-batch.py
+@@ -183,6 +183,25 @@
+     canonical_before=canonical_projection() if strict_projection else None
+     q0=count_queue()
+     stamp=rows("select %s::timestamptz::text",(settings['stamp'],))[0][0]
++    cur.execute('''select array(
++          select tgname::text from pg_trigger where tgrelid='public.fixture_player_statistics'::regclass
++          and tgname like 'fixture_player_stats_continuity_%' and tgenabled in ('O','A')
++          and tgfoid=to_regprocedure('operations.enforce_fixture_player_continuity_writer_v1()')
++          order by tgname),
++          to_regprocedure('operations.prepare_historical_player_fact_v1(boolean,bigint,bigint,integer,bigint,numeric,bigint,timestamptz)') is not null,
++          exists(select 1 from pg_trigger where tgrelid=to_regclass('operations.fixture_player_historical_write_permits')
++            and tgname='historical_player_permit_must_be_consumed' and tgdeferrable and tginitdeferred
++            and tgenabled in ('O','A') and tgfoid=to_regprocedure('operations.require_consumed_historical_player_permit_v1()'))''')
++    triggers, protected, deferred_check = cur.fetchone()
++    expected_triggers=['fixture_player_stats_continuity_delete','fixture_player_stats_continuity_insert',
++                       'fixture_player_stats_continuity_update']
++    if triggers != (expected_triggers if protected else []) or protected != deferred_check:
++        raise ValueError('Continuity trigger inventory and sealed repair adapter disagree')
++    if protected:
++        inputs=[(*k,*values,stamp) for k,values in source.items()]
++        values_rows('''select operations.prepare_historical_player_fact_v1(false,
++          k.f::bigint,k.p::bigint,k.kind::integer,k.t::bigint,k.v::numeric,k.s::bigint,k.u::timestamptz)
++          from (values %s) k(f,p,kind,t,v,s,u)''',inputs)
+     execute_values(cur,'''insert into public.fixture_player_statistics(fixture_id,player_id,type_id,team_id,value,provider_snapshot_id,updated_at)
+       values %s on conflict (fixture_id,player_id,type_id) do nothing returning fixture_id,player_id,type_id,team_id,value::text,provider_snapshot_id,updated_at::text''',
+       [(*k,*values,stamp) for k,values in source.items()])
+@@ -232,6 +251,9 @@
+         inverse_started=time.monotonic()
+         removed=0
+         for row in inserted:
++            if protected:
++                cur.execute('select operations.prepare_historical_player_fact_v1(true,%s,%s,%s,%s,%s::numeric,%s,%s::timestamptz)',row)
++                cur.fetchone()
+             cur.execute('''delete from public.fixture_player_statistics
+              where (fixture_id,player_id,type_id,team_id,value,provider_snapshot_id,updated_at)
+                  = (%s,%s,%s,%s,%s::numeric,%s,%s::timestamptz)''',row)

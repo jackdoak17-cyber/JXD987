@@ -86,6 +86,129 @@ create table if not exists operations.fixture_player_continuity_write_permits (
 alter table operations.fixture_player_continuity_write_permits enable row level security;
 revoke all on operations.fixture_player_continuity_write_permits from public, anon, authenticated, service_role;
 
+-- Private interface for the sealed missing-only repair after its provider,
+-- manifest, fixture and participation checks. Its caller already owns these
+-- tables. A permit covers one physical statement, row and operation.
+create table if not exists operations.fixture_player_historical_repairs (
+  fixture_id bigint not null, player_id bigint not null, type_id integer not null,
+  team_id bigint not null, value numeric not null, provider_snapshot_id bigint not null,
+  updated_at timestamptz not null, baseline_at timestamptz, added_baseline_key boolean not null,
+  primary key (fixture_id,player_id,type_id,updated_at)
+);
+create table if not exists operations.fixture_player_historical_write_permits (
+  transaction_id xid8 not null, operation text not null check (operation in ('INSERT','DELETE')),
+  fixture_id bigint not null, player_id bigint not null, type_id integer not null,
+  team_id bigint not null, value numeric not null, provider_snapshot_id bigint not null,
+  updated_at timestamptz not null, primary key (transaction_id,fixture_id,player_id,type_id)
+);
+alter table operations.fixture_player_historical_repairs enable row level security;
+alter table operations.fixture_player_historical_write_permits enable row level security;
+revoke all on operations.fixture_player_historical_repairs,operations.fixture_player_historical_write_permits
+  from public, anon, authenticated, service_role;
+
+-- A prepared row and its continuity receipt must commit with the physical
+-- change. Even a faulty caller cannot commit a partial batch.
+create or replace function operations.require_consumed_historical_player_permit_v1()
+returns trigger language plpgsql security definer set search_path='' as $check$
+begin
+  if exists(select 1 from operations.fixture_player_historical_write_permits
+      where (transaction_id,fixture_id,player_id,type_id)=(new.transaction_id,new.fixture_id,new.player_id,new.type_id)) then
+    raise exception 'Historical player permit was not consumed by its exact fact';
+  end if;
+  return null;
+end
+$check$;
+revoke all on function operations.require_consumed_historical_player_permit_v1() from public,anon,authenticated,service_role;
+create constraint trigger historical_player_permit_must_be_consumed
+after insert on operations.fixture_player_historical_write_permits deferrable initially deferred
+for each row execute function operations.require_consumed_historical_player_permit_v1();
+
+create or replace function operations.prepare_historical_player_fact_v1(
+  p_inverse boolean, p_fixture bigint, p_player bigint, p_type integer, p_team bigint,
+  p_value numeric, p_snapshot bigint, p_stamp timestamptz)
+returns void language plpgsql security invoker set search_path='' as $repair$
+declare
+  baseline operations.fixture_player_continuity_receipts%rowtype;
+  receipt operations.fixture_player_historical_repairs%rowtype;
+  fact jsonb := jsonb_build_object('player_id',p_player,'team_id',p_team,'type_id',p_type,'value',p_value);
+  identity jsonb := fact - 'value' - 'team_id';
+  append_key boolean;
+  provider_proved boolean;
+begin
+  if p_inverse is null or p_value is null or p_stamp is null or not
+    pg_try_advisory_xact_lock(hashtextextended('fixture_core_source_revision_v1',0)) then
+    raise exception 'Historical repair input or source fence unavailable';
+  end if;
+  perform 1 from public.fixtures where id=p_fixture for update nowait;
+  perform 1 from public.fixture_detail_delivery_status d
+    join public.fixture_detail_snapshots s on (s.id,s.fixture_id)=(d.accepted_snapshot_id,d.fixture_id)
+    join public.fixture_players a on (a.fixture_id,a.player_id,a.team_id)=(d.fixture_id,p_player,p_team)
+    where d.fixture_id=p_fixture and d.accepted_snapshot_id=p_snapshot and s.accepted_at is not null
+      and a.minutes_played>0 and not public.stats_fixture_is_excluded(p_fixture)
+    for share of d,s,a nowait;
+  if not found or exists (select 1 from operations.fixture_player_continuity_incidents
+    where fixture_id=p_fixture and resolved_at is null)
+    or exists (select 1 from operations.fixture_player_partial_count_receipts
+    where fixture_id=p_fixture and player_id=p_player and type_id=p_type and reversed_at is null) then
+    raise exception 'Historical repair source, participation or outstanding decision changed';
+  end if;
+  -- Independently corroborate every matching provider detail. A malformed,
+  -- disagreeing or absent value keeps the existing decision in force.
+  select count(*)>0 and bool_and(coalesce(
+      (l->>'id')::bigint>0 and (d->>'id')::bigint>0
+      and coalesce(l#>>'{player,id}',p_player::text)=p_player::text
+      and coalesce(d->>'player_id',p_player::text)=p_player::text
+      and coalesce(d->>'team_id',p_team::text)=p_team::text
+      and scalar.value::numeric=p_value,false))
+    into provider_proved
+    from public.fixture_detail_snapshots s
+    cross join lateral jsonb_array_elements(s.payload->'lineups') l
+    cross join lateral jsonb_array_elements(l->'details') d
+    cross join lateral (select coalesce(nullif(d->'data','null'),d->'value') raw) payload
+    cross join lateral (select case jsonb_typeof(payload.raw)
+      when 'object' then payload.raw->>'value' else payload.raw#>>'{}' end value) scalar
+    where (s.id,s.fixture_id)=(p_snapshot,p_fixture)
+      and l->>'player_id'=p_player::text and l->>'team_id'=p_team::text
+      and coalesce(d->>'type_id',d#>>'{type,id}')=p_type::text;
+  if not provider_proved then raise exception 'Accepted provider scalar does not corroborate historical fact'; end if;
+  select * into baseline from operations.fixture_player_continuity_receipts where fixture_id=p_fixture for update nowait;
+  if found and (baseline.snapshot_id<>p_snapshot or not baseline.appearance_keys @>
+       jsonb_build_array(jsonb_build_object('player_id',p_player,'team_id',p_team))
+       or exists(select 1 from jsonb_array_elements(baseline.statistic_keys) k
+                 where k @> identity and k<>fact)) then
+    raise exception 'Historical repair would contradict continuity baseline';
+  end if;
+  insert into operations.fixture_player_historical_write_permits values
+    (pg_current_xact_id(),case when p_inverse then 'DELETE' else 'INSERT' end,
+     p_fixture,p_player,p_type,p_team,p_value,p_snapshot,p_stamp);
+  if p_inverse then
+    delete from operations.fixture_player_historical_repairs
+      where (fixture_id,player_id,type_id,team_id,value,provider_snapshot_id,updated_at)=
+            (p_fixture,p_player,p_type,p_team,p_value,p_snapshot,p_stamp) returning * into strict receipt;
+    if receipt.baseline_at is distinct from baseline.published_at or
+       (baseline.fixture_id is not null and not baseline.statistic_keys @> jsonb_build_array(fact)) then
+      raise exception 'Continuity receipt advanced since this repair';
+    end if;
+    if receipt.added_baseline_key then
+      update operations.fixture_player_continuity_receipts
+        set statistic_keys=(select coalesce(jsonb_agg(k order by ord),'[]') from
+            jsonb_array_elements(statistic_keys) with ordinality e(k,ord) where k<>fact)
+        where fixture_id=p_fixture;
+    end if;
+  else
+    append_key := baseline.fixture_id is not null and not baseline.statistic_keys @> jsonb_build_array(fact);
+    if append_key then
+      update operations.fixture_player_continuity_receipts set statistic_keys=statistic_keys||jsonb_build_array(fact)
+      where fixture_id=p_fixture;
+    end if;
+    insert into operations.fixture_player_historical_repairs values
+      (p_fixture,p_player,p_type,p_team,p_value,p_snapshot,p_stamp,baseline.published_at,append_key);
+  end if;
+end
+$repair$;
+revoke all on function operations.prepare_historical_player_fact_v1(boolean,bigint,bigint,integer,bigint,numeric,bigint,timestamptz)
+  from public,anon,authenticated,service_role;
+
 create or replace function operations.enforce_fixture_player_continuity_writer_v1()
 returns trigger
 language plpgsql
@@ -94,7 +217,24 @@ set search_path = ''
 as $$
 declare
   touched bigint[];
+  changed bigint;
+  matched bigint;
+  transition_name text;
 begin
+  if tg_relid='public.fixture_player_statistics'::regclass and tg_op in ('INSERT','DELETE')
+      and exists(select 1 from operations.fixture_player_historical_write_permits
+                 where transaction_id=pg_current_xact_id()) then
+    transition_name:=case tg_op when 'INSERT' then 'incoming' else 'outgoing' end;
+    execute format('select count(*) from %I',transition_name) into changed;
+    execute format('delete from operations.fixture_player_historical_write_permits p using %I r
+      where p.transaction_id=pg_current_xact_id() and p.operation=$1 and
+      (p.fixture_id,p.player_id,p.type_id,p.team_id,p.value,p.provider_snapshot_id,p.updated_at)=
+      (r.fixture_id,r.player_id,r.type_id,r.team_id,r.value,r.provider_snapshot_id,r.updated_at)',transition_name)
+      using tg_op;
+    get diagnostics matched=row_count;
+    if changed>0 and matched=changed then return null; end if;
+    raise exception using errcode='23514',message='Historical repair statement differs from its authorized rows';
+  end if;
   case tg_op
     when 'INSERT' then select array(select distinct fixture_id from incoming) into touched;
     when 'DELETE' then select array(select distinct fixture_id from outgoing) into touched;

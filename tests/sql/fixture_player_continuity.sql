@@ -75,6 +75,40 @@ insert into fixture_player_statistics(fixture_id,player_id,team_id,type_id,value
 
 \ir ../../supabase/migrations/20261218211700_fixture_player_continuity_guard.sql
 
+-- Exercise the sealed worker's prepare, physical statement and row-count
+-- contract together without giving the ordinary application any grants.
+create function pg_temp.exercise_historical_fact(inv boolean,f bigint,p bigint,k integer,t bigint,v numeric,s bigint,u timestamptz)
+returns void language plpgsql as $test_adapter$
+begin
+  perform operations.prepare_historical_player_fact_v1(inv,f,p,k,t,v,s,u);
+  if inv then
+    delete from public.fixture_player_statistics where
+      (fixture_id,player_id,type_id,team_id,value,provider_snapshot_id,updated_at)=(f,p,k,t,v,s,u);
+  else
+    insert into public.fixture_player_statistics(fixture_id,player_id,type_id,team_id,value,provider_snapshot_id,updated_at)
+      values (f,p,k,t,v,s,u);
+  end if;
+end
+$test_adapter$;
+-- Simulate the original stamped receipt captured before #253. Enroll it
+-- while the initial continuity baseline is independently known to be absent.
+begin;
+create temporary table sealed_historical_receipts on commit drop as
+  select fixture_id,player_id,type_id,team_id,value,provider_snapshot_id,updated_at
+  from fixture_player_statistics where fixture_id=90;
+\ir ../../scripts/sql/enroll_historical_player_repair_receipts.sql
+savepoint test_preactivation_inverse;
+select pg_temp.exercise_historical_fact(true,fixture_id,player_id,type_id,team_id,value,provider_snapshot_id,updated_at)
+  from sealed_historical_receipts;
+do $$ begin
+  if exists(select 1 from fixture_player_statistics where fixture_id=90)
+     or exists(select 1 from operations.fixture_player_continuity_receipts where fixture_id=90) then
+    raise exception 'Preactivation receipt inverse did not restore the original absence';
+  end if;
+end $$;
+rollback to savepoint test_preactivation_inverse;
+commit;
+
 do $historical_ordering$
 begin
   if not exists (select 1 from fixture_player_statistics s
@@ -492,3 +526,67 @@ begin
   end if;
 end
 $reactivated$;
+
+-- Same accepted fixture as the earlier ordering test. Deliberately give it
+-- an accepted continuity receipt with an omitted serving key.
+insert into fixtures values (91,11,22);
+insert into fixture_detail_snapshots(id,fixture_id,payload,accepted_at)
+  select 91001,91,payload,now() from fixture_detail_snapshots where id=90001;
+insert into fixture_detail_delivery_status values (91,91001);
+select public.publish_fixture_detail_atomic_v2(91,91001,'[]',
+  '[{"player_id":17,"team_id":11,"minutes_played":90}]','[]','[]');
+
+do $compatibility$
+declare
+  stamp timestamptz := clock_timestamp();
+  decision jsonb;
+  prior jsonb;
+begin
+  if has_function_privilege('service_role',
+    'operations.prepare_historical_player_fact_v1(boolean,bigint,bigint,integer,bigint,numeric,bigint,timestamptz)','execute')
+    or has_table_privilege('authenticated','operations.fixture_player_historical_write_permits','insert') then
+    raise exception 'Historical repair is accessible to a routine role';
+  end if;
+  select to_jsonb(r) into strict prior from operations.fixture_player_continuity_receipts r where fixture_id=91;
+  begin
+    perform operations.prepare_historical_player_fact_v1(false,91,17,78,11,2,91001,stamp);
+    set constraints all immediate;
+    raise exception 'A prepared fact could commit without a physical write';
+  exception when raise_exception then
+    if sqlerrm <> 'Historical player permit was not consumed by its exact fact' then raise; end if;
+  end;
+  begin
+    perform operations.prepare_historical_player_fact_v1(false,91,17,78,11,2,91001,stamp);
+    insert into fixture_player_statistics(fixture_id,player_id,type_id,team_id,value,provider_snapshot_id,updated_at)
+    values (91,17,78,11,2,91001,stamp),(91,17,118,11,9,91001,stamp);
+    raise exception 'A second unproved statistic used the approved permit';
+  exception when check_violation then null; end;
+  begin
+    perform pg_temp.exercise_historical_fact(false,91,17,78,11,99,91001,stamp);
+    raise exception 'Unproved historical value accepted';
+  exception when raise_exception then
+    if sqlerrm <> 'Accepted provider scalar does not corroborate historical fact' then raise; end if;
+  end;
+  perform pg_temp.exercise_historical_fact(false,91,17,78,11,2,91001,stamp);
+  begin
+    delete from fixture_player_statistics where fixture_id=91;
+    raise exception 'Previous repair authorized another writer';
+  exception when check_violation then null; end;
+  begin
+    perform pg_temp.exercise_historical_fact(true,91,17,78,11,2,91001,stamp+interval '1 second');
+    raise exception 'Inverse accepted a different timestamp';
+  exception when no_data_found then null; end;
+  perform pg_temp.exercise_historical_fact(true,91,17,78,11,2,91001,stamp);
+  if prior is distinct from (select to_jsonb(r) from operations.fixture_player_continuity_receipts r where fixture_id=91)
+    or exists(select 1 from fixture_player_statistics where fixture_id=91) then
+    raise exception 'Receipt or serving row differs after inverse';
+  end if;
+  perform pg_temp.exercise_historical_fact(false,91,17,78,11,2,91001,stamp);
+  decision := public.publish_fixture_detail_atomic_v2(91,91001,'[]',
+    '[{"player_id":17,"team_id":11,"minutes_played":90}]','[]','[]');
+  if decision->>'deferred' is null or not exists(select 1 from fixture_player_statistics where fixture_id=91 and value=2)
+    or exists(select 1 from operations.fixture_player_historical_write_permits) then
+    raise exception 'Later omission lost the repaired fact or left authorization active';
+  end if;
+end
+$compatibility$;
