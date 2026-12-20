@@ -51,6 +51,9 @@ $function$;
 
 create function public.enforce_fixture_delivery_release_lifecycle()
 returns trigger language plpgsql security definer set search_path = pg_catalog
+-- A fresh release is absent from table statistics until its build commits.
+-- Avoid a nested loop across its 88 metric identities per fixture.
+set enable_nestloop = off
 as $function$
 declare
   counts record;
