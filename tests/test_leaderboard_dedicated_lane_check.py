@@ -365,6 +365,8 @@ def test_dedicated_wrapper_uses_the_steady_two_lock_scheduler():
     assert "canonical_lock" not in wrapper
     assert 'flock -n 9' in wrapper
     assert 'run_with_database_heavy_lock 0 run_one' in wrapper
+    ordinary = wrapper.split("run_one() {", 1)[1]
+    assert ordinary.index('admit_one || return "$?"') < ordinary.index("worker_started")
     assert 'ADMISSION_DENIED phase=' in wrapper
     assert 'log_admission_failure "$work/database-before.json" before' in wrapper
     assert 'log_admission_failure "$work/database-recovery.json" auto_recovery' in wrapper

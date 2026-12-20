@@ -190,8 +190,10 @@ PY
   exit 0
 fi
 
-# Begin bounded ordinary admission recheck. The worker lock is already held;
-# the shared database-heavy slot is acquired only after a fresh green result.
+# Check admission inside the same database-heavy lease as publication.
+# A guarded source worker cannot enter between the last check and worker start.
+admit_one() {
+# Begin bounded ordinary admission recheck.
 if ! "$ROOT/.venv/bin/python3" "$ROOT/scripts/leaderboard_dedicated_lane_check.py" before \
   >"$work/database-before.json"; then
   # Preserve a concise, secret-free code before the temporary verdict is removed.
@@ -220,8 +222,10 @@ PY
   fi
 fi
 # End bounded ordinary admission recheck.
+}
 
 run_one() {
+  admit_one || return "$?"
   python3 - "$LANE_QUARANTINE" "$receipt_id" <<'PY'
 import json,os,sys
 fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
