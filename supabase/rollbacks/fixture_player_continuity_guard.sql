@@ -44,6 +44,9 @@ select public.refresh_player_stats_season_eligible(f.league_id::integer,f.season
 from (select distinct fixture_id,player_id from journal) c join public.fixtures f on f.id=c.fixture_id;
 
 drop function public.publish_fixture_detail_atomic_v2(bigint,bigint,jsonb,jsonb,jsonb,jsonb);
+-- The forward migration creates this private writer. Remove the code on
+-- rollback so an audited reactivation can reinstall it with the same ACL.
+drop function operations.apply_fixture_player_proved_counts_v1(bigint,bigint,bigint,jsonb);
 alter function operations.replace_fixture_detail_unchecked_v1(bigint,bigint,jsonb,jsonb,jsonb,jsonb)
   rename to publish_fixture_detail_atomic_v2;
 alter function operations.publish_fixture_detail_atomic_v2(bigint,bigint,jsonb,jsonb,jsonb,jsonb)

@@ -471,3 +471,24 @@ begin
   end if;
 end
 $inverse$;
+
+-- The release may be reactivated after a guarded rollback. Previously
+-- restored facts must still participate in the next continuity comparison.
+\ir ../../supabase/migrations/20261218211700_fixture_player_continuity_guard.sql
+do $reactivated$
+declare
+  decision jsonb;
+begin
+  decision := public.publish_fixture_detail_atomic_v2(90,90001,'[]',
+    '[{"player_id":17,"team_id":11,"minutes_played":90}]','[]','[]');
+  if decision->>'deferred' is null or not exists (
+    select 1 from fixture_player_statistics
+    where (fixture_id,player_id,team_id,type_id,value,provider_snapshot_id)=(90,17,11,78,2,90001)
+  ) or not exists (
+    select 1 from operations.fixture_player_partial_count_receipts
+    where fixture_id=9 and reversed_at is not null
+  ) then
+    raise exception 'Reactivation lost the restored fact or its retained decision evidence';
+  end if;
+end
+$reactivated$;
