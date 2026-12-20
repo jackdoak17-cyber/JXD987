@@ -1630,6 +1630,8 @@ def prune_fixtures(keep_ids: Sequence[int], dry_run: bool) -> int:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--strict", action="store_true", default=True)
+    parser.add_argument("--log-detail-inventory", action="store_true",
+                        help="Log the ordered fixture IDs and successful atomic detail outcomes for reconciliation.")
     parser.add_argument("--dry-run", action="store_true", help="Compute payload sizes without sending to Supabase")
     parser.add_argument("--leagues", default=os.environ.get("LEAGUE_IDS", ""), help="Comma-separated league IDs")
     parser.add_argument(
@@ -1809,6 +1811,12 @@ def main():
             fixtures = [fixture for fixture in fixtures if int(fixture["id"]) not in unsafe_set]
 
     fixture_ids: Set[int] = {f["id"] for f in fixtures}
+
+    if args.log_detail_inventory:
+        ordered_ids = sorted(fixture_ids)
+        log.info("Detail inventory: %s fixtures", len(ordered_ids))
+        for offset in range(0, len(ordered_ids), 100):
+            log.info("Detail inventory offset %s: %s", offset, ordered_ids[offset:offset + 100])
 
     if args.fixture_core_only:
         fixture_players = []
@@ -2013,6 +2021,8 @@ def main():
                         log.info("Deferred fixture %s: %s", fixture_id, reason)
                     else:
                         atomic_published[str(fixture_id)] = 1
+                        if args.log_detail_inventory:
+                            log.info("Published fixture %s", fixture_id)
                 except Exception as exc:
                     failure = {
                         "status": "failed",
