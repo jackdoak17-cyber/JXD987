@@ -42,6 +42,11 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Verify admitted fixture publisher
+        run: |
+          python scripts/verify_fixture_publisher_runtimes.py \
+            --runtime . --approved-publisher scripts/refresh_fixture_delivery.py
+
       - name: Install dependencies
         run: |
           sudo apt-get update
