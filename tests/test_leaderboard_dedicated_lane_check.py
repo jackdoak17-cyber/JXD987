@@ -458,6 +458,8 @@ sys.exit(0 if reason is None else 1)
     result = subprocess.run(["bash", "-c", shell], env=env,
                             capture_output=True, text=True)
     assert result.returncode == expected_status, result.stderr
+    if expected_status == 0:
+        assert json.loads((work / "database-before.json").read_text()) == {"ok": True, "reason": None}
     assert int((tmp_path / "index").read_text()) == expected_checks
     assert (phases.read_text().splitlines() if phases.exists() else []) == expected_phases
     assert (sleeps.read_text().splitlines() if sleeps.exists() else []) == (

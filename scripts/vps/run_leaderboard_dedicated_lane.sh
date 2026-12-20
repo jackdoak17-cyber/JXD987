@@ -217,6 +217,7 @@ PY
       log_admission_failure "$work/database-before-recheck.json" recheck
       exit 75
     fi
+    mv -- "$work/database-before-recheck.json" "$work/database-before.json"
   else
     exit 75
   fi
