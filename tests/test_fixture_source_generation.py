@@ -235,3 +235,59 @@ def test_hash_changes_when_source_identity_status_or_scores_change():
     for changes in [{"away_team_id": 30}, {"status": "FT"}, {"home_score": 0},
                     {"starting_at": row["starting_at"] + timedelta(minutes=1)}]:
         assert source.core_snapshot([{**row, **changes}])[1] != baseline
+
+
+@pytest.mark.parametrize("failure", [None, "wrong_league", "wrong_team", "still_empty", "wrong_kickoff"])
+def test_complete_source_retries_only_the_exact_unresolved_fixture(failure):
+    from datetime import datetime, timezone
+
+    today = datetime.now(timezone.utc).date()
+    kickoff = f"{today + timedelta(days=37)} 00:00:00"
+    original = {
+        "id": 19926211, "league_id": 648, "season_id": 29792,
+        "starting_at": kickoff, "state_id": 1, "placeholder": False, "scores": [],
+        "participants": [{"id": 10, "meta": {"location": "home"}}],
+    }
+    good = {"id": 19926212, "league_id": 648, "starting_at": kickoff, "state_id": 1,
+            "placeholder": False, "participants": [
+                {"id": 20, "meta": {"location": "home"}}, {"id": 30, "meta": {"location": "away"}},
+            ]}
+    followup = {**original, "participants": [
+        {"id": 10, "meta": {"location": "home"}}, {"id": 40, "meta": {"location": "away"}},
+    ]}
+    if failure == "wrong_league":
+        followup["league_id"] = 8
+    elif failure == "wrong_team":
+        followup["participants"][0]["id"] = 50
+    elif failure == "still_empty":
+        followup["participants"] = []
+    elif failure == "wrong_kickoff":
+        followup["starting_at"] = f"{today + timedelta(days=38)} 00:00:00"
+    client = StubSportMonksClient([
+        {"data": [original, good], "pagination": {"has_more": False}}, {"data": followup},
+    ])
+    service = SyncService(client, Mock())
+    service._store_fixture_raw = Mock()
+    evidence = {}
+    assert service.sync_fixtures_between(today, today + timedelta(days=38), [648],
+                                        includes=["participants"], completion=evidence) == 2
+    assert source.validate_retrieval(evidence)["fixture_ids"] == [19926211, 19926212]
+    issues = evidence["identity_retries"]
+    assert issues == [{
+        "fixture_id": 19926211, "league_id": 648,
+        "outcome": "identity_still_unresolved" if failure else "recovered",
+    }]
+    assert service._store_fixture_raw.call_count == (2 if failure else 3)
+    if not failure:
+        service._store_fixture_raw.assert_called_with(followup)
+
+
+def test_empty_provider_participants_cannot_reuse_old_populated_team_ids():
+    observed = proof([19926211])
+    observed["identity_retries"] = [{
+        "fixture_id": 19926211, "league_id": 8, "outcome": "identity_still_unresolved",
+        "confirmed_missing_participants": {"id": 19926211, "league_id": 8, "season_id": 10,
+                                           "starting_at": f"{START}T23:30:00Z"},
+    }]
+    with pytest.raises(ValueError, match="unresolved provider identity has populated local teams"):
+        source.isolate_pending_identities(observed, [])

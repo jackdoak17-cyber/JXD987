@@ -487,6 +487,8 @@ def validate_schedule_continuity(
         """, (start, end, leagues),
     )
     previous_ids = {int(row[0]) for row in cur.fetchall()}
+    if previous_ids & {int(row["id"]) for row in raw_rows if row.get("pending_provider_identity")}:
+        raise RuntimeError("pending provider identity cannot replace a previously published fixture")
     missing = previous_ids - {int(row["id"]) for row in raw_rows}
     if not missing:
         return
@@ -1580,6 +1582,22 @@ def source_fixtures(cur, start: date, end: date, leagues: list[int]) -> list[dic
     return [dict(zip(columns, row)) for row in cur.fetchall()]
 
 
+def pending_source_fixtures(cur, evidence: dict[str, Any], start: date, end: date, leagues: list[int]) -> list[dict]:
+    pending = evidence.get("pending_identities", [])
+    visible = [row for row in pending if row["league_id"] in leagues
+               and start.isoformat() <= iso_date(datetime.fromisoformat(row["starting_at"])) < end.isoformat()]
+    if not visible:
+        return []
+    cur.execute("select id, name from public.leagues where id = any(%s)", (sorted({row["league_id"] for row in visible}),))
+    names = dict(cur.fetchall())
+    return [
+        {**row, "starting_at": datetime.fromisoformat(row["starting_at"]),
+         "league_name": names.get(row["league_id"]), "status": "NS", "status_code": "NS",
+         "provider_placeholder": False, "pending_provider_identity": True}
+        for row in visible
+    ]
+
+
 def all_completed_fixtures(cur, leagues: list[int]) -> list[dict[str, Any]]:
     cur.execute(
         """
@@ -2090,6 +2108,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 )
             report["stage"] = "schedule_validation"
             raw_source = source_fixtures(cur, start, end, leagues)
+            raw_source.extend(pending_source_fixtures(cur, source_freshness, start, end, leagues))
             valid_schedule, schedule_quality, schedule_suppressions = classify_schedule(raw_source, start, end)
             report["schedule_quality"] = schedule_quality
             validate_schedule_continuity(cur, raw_source, schedule_quality, start, end, leagues)

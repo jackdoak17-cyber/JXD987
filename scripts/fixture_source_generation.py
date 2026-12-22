@@ -26,6 +26,7 @@ MAX_ROWS = 20_000
 MAX_DAYS = 62
 MAX_LEAGUES = 64
 MAX_WINDOW_EXIT_CHECKS = 8
+MAX_PENDING_IDENTITIES = 4
 SOURCE_JOB_IDS = {
     "primary": "run_p3_fixture_core_source",
     "fallback": "run_fixture_core_fallback_source",
@@ -234,15 +235,115 @@ def apply_window_exits(cur, confirmed):
             raise ValueError(f"fixture changed during source window exit verification: {receipt['fixture_id']}")
 
 
+def pending_identity_rows(entries: list, start: str, end: str, leagues: list[int]) -> list[dict]:
+    """Represent confirmed missing teams in audit evidence only."""
+    if not isinstance(entries, list) or len(entries) > MAX_PENDING_IDENTITIES:
+        raise ValueError("pending fixture identity budget exceeded")
+    rows = []
+    for item in entries:
+        fields = {"id", "league_id", "season_id", "starting_at"}
+        if not isinstance(item, dict) or set(item) != fields or any(
+            type(item[key]) is not int or item[key] <= 0 for key in fields - {"starting_at"}
+        ):
+            raise ValueError("invalid pending fixture identity")
+        rows.append({**item, "status": "NS", "status_code": "NS"})
+    normalized, _ = core_snapshot(rows)
+    dense_scopes(normalized, start, end, leagues)
+    return normalized
+
+
+def isolate_pending_identities(proof: dict, missing: list[dict]) -> list[dict]:
+    """Compare the exact missing local rows to the ordinary provider retry evidence."""
+    evidence = {}
+    seen = set()
+    missing_ids = {row["id"] for row in missing}
+    for receipt in proof.get("identity_retries", []):
+        if (not isinstance(receipt, dict) or type(receipt.get("fixture_id")) is not int
+                or receipt["fixture_id"] not in proof["fixture_ids"] or receipt["fixture_id"] in seen):
+            raise ValueError("pending fixture retry inventory is invalid")
+        seen.add(receipt["fixture_id"])
+        if receipt.get("outcome") != "recovered" and receipt["fixture_id"] not in missing_ids:
+            raise ValueError(f"unresolved provider identity has populated local teams: {receipt['fixture_id']}")
+        if "confirmed_missing_participants" in receipt:
+            entry = receipt["confirmed_missing_participants"]
+            if (not isinstance(entry, dict) or receipt.get("outcome") != "identity_still_unresolved"
+                    or receipt.get("fixture_id") != entry.get("id")
+                    or receipt.get("league_id") != entry.get("league_id")
+                    or entry["id"] in evidence):
+                raise ValueError("pending fixture identity retry evidence is inconsistent")
+            evidence[entry["id"]] = entry
+    requested = []
+    for row in missing:
+        entry = evidence.get(row["id"])
+        if (entry is None or row.get("provider_placeholder") is not False
+                or (row["status"], row["status_code"]) != ("NS", "NS")
+                or any(row.get(field) is not None for field in (
+                    "home_team_id", "away_team_id", "home_score", "away_score", "home_ht_score", "away_ht_score"))
+                or any(row[field] != entry[field] for field in ("id", "league_id", "season_id"))
+                or instant(row["starting_at"]) != instant(entry["starting_at"])):
+            raise ValueError(f"unverified missing fixture identities: {row['id']}")
+        requested.append({**entry, "starting_at": instant(entry["starting_at"]).isoformat()})
+    pending_identity_rows(requested, proof["requested_start"], proof["requested_end"], proof["leagues"])
+    return requested
+
+
+def verify_pending_reconciliation(cur, proof, exported, pending, current):
+    """An unresolved fixture within the current window cannot silently disappear."""
+    cur.execute("""select job_id, finished_at, evidence->'fixture_source_generation'
+                     from operations.pipeline_job_runs
+                    where job_id = any(%s) and status='success' and finished_at <= %s
+                      and finished_at > %s
+                      and evidence->'fixture_source_generation'->>'version' = '1'
+                      and evidence->'fixture_source_generation'->'leagues' = %s
+                    order by finished_at desc, created_at desc, id desc limit 1""",
+                (list(SOURCE_JOB_IDS.values()), current, current - timedelta(days=MAX_DAYS), Json(proof["leagues"])))
+    prior = cur.fetchall()
+    previous = prior[0][2] if prior else {}
+    pending_by_id = {row["id"]: row for row in pending}
+    exported_by_id = {row["id"]: row for row in exported}
+    start, end, leagues = bounds(proof["requested_start"], proof["requested_end"], proof["leagues"])
+    latest = pending_identity_rows(previous.get("pending_identities", []), previous.get("requested_start", str(start)),
+                                  previous.get("requested_end", str(end)), leagues)
+    for old in latest:
+        row = pending_by_id.get(old["id"]) or exported_by_id.get(old["id"])
+        if row is None:
+            if start <= instant(old["starting_at"]).date() < end:
+                raise ValueError(f"previous pending fixture is absent from provider coverage: {old['id']}")
+            continue
+        if (row["league_id"], row["season_id"]) != (old["league_id"], old["season_id"]):
+            raise ValueError("pending fixture competition or season changed")
+        if old["id"] in exported_by_id:
+            teams = (row.get("home_team_id"), row.get("away_team_id"))
+            if len(set(teams)) != 2 or any(type(team) is not int or team <= 0 for team in teams):
+                raise ValueError("pending fixture did not recover two distinct teams")
+    if any(instant(row["starting_at"]) <= current for row in pending):
+        carried = {row["id"]: row for row in latest}
+        for row in pending:
+            if instant(row["starting_at"]) <= current and carried.get(row["id"]) != row:
+                raise ValueError("a fixture past kickoff needs an earlier pending identity receipt")
+
+
 def build_generation(cur, proof: dict[str, Any], exported: list[dict[str, Any]], source_kind: str,
-                     *, now: datetime | None = None, runtime_release: str = "") -> dict[str, Any]:
+                     *, now: datetime | None = None, runtime_release: str = "",
+                     pending_identities: list | None = None) -> dict[str, Any]:
     validate_retrieval(proof)
     if source_kind not in SOURCE_JOB_IDS:
         raise ValueError("unknown fixture source kind")
     provider_ids = set(proof["fixture_ids"])
     expected, _ = core_snapshot(exported)
-    if {row["id"] for row in expected} != provider_ids:
+    pending = pending_identity_rows(
+        pending_identities or [], proof["requested_start"], proof["requested_end"], proof["leagues"],
+    )
+    pending_ids = {row["id"] for row in pending}
+    expected_ids = {row["id"] for row in expected}
+    if pending_ids & expected_ids or (pending_ids | expected_ids) != provider_ids:
         raise ValueError("export did not include every observed provider fixture exactly once")
+    completed = (now or datetime.now(UTC)).astimezone(UTC)
+    verify_pending_reconciliation(cur, proof, expected, pending, completed)
+    if pending:
+        cur.execute("select id from public.fixtures where id = any(%s)", (sorted(pending_ids),))
+        if cur.fetchall():
+            raise ValueError("pending identity collides with a canonical fixture")
     # The existing quarantine-safe exporter intentionally withholds full-time
     # scores for postponed/recovering matches. Check the same declared policy.
     cur.execute("""select fixture_id from public.fixture_stats_quality_exclusions
@@ -254,7 +355,7 @@ def build_generation(cur, proof: dict[str, Any], exported: list[dict[str, Any]],
         if row["id"] in recovering or {str(row.get(key) or "").upper() for key in ("status", "status_code")} & {"POST", "POSTP", "POSTPONED"}:
             row["home_score"] = row["away_score"] = None
     rows = read_source(cur, proof["requested_start"], proof["requested_end"], proof["leagues"])
-    actual, digest = core_snapshot(rows)
+    actual, digest = core_snapshot([*rows, *pending])
     observed = {row["id"]: row for row in actual}
     mismatched = [row["id"] for row in expected if observed.get(row["id"]) != row]
     if mismatched:
@@ -263,7 +364,6 @@ def build_generation(cur, proof: dict[str, Any], exported: list[dict[str, Any]],
     unexplained = [row["id"] for row in unexplained_source_rows(actual, provider_ids)]
     if unexplained:
         raise ValueError(f"persisted source has fixtures absent from complete provider response: {unexplained[:20]}")
-    completed = (now or datetime.now(UTC)).astimezone(UTC)
     if (completed < instant(proof["completed_at"])
             or completed - instant(proof["started_at"]) > timedelta(hours=1)):
         raise ValueError("source export has stale or reversed provider retrieval evidence")
@@ -278,7 +378,8 @@ def build_generation(cur, proof: dict[str, Any], exported: list[dict[str, Any]],
         "provider": {"complete": True, "fixture_rows": len(provider_ids),
                      "collection_count": len(proof["collections"]),
                      "page_count": sum(item["page_count"] for item in proof["collections"])},
-        "export": {"complete": True, "rows": len(expected), "readback_rows": len(expected)},
+        "export": {"complete": not pending, "rows": len(expected), "readback_rows": len(expected)},
+        **({"pending_identities": pending_identities} if pending else {}),
         "retained_suppressed_fixture_ids": [row["id"] for row in extras],
     }
 
@@ -291,7 +392,8 @@ def record_generation(cur, generation: dict[str, Any]) -> None:
         SOURCE_JOB_IDS[generation["source_kind"]], "Complete fixture source generation",
         generation["started_at"], generation["completed_at"], duration_ms,
         generation["runtime_release"][:64] or None,
-        f"Complete {generation['source_kind']} source; generation={generation['generation_id']}; rows={generation['source_rows']}",
+        f"Accounted {generation['source_kind']} source; generation={generation['generation_id']}; "
+        f"rows={generation['source_rows']}; pending_identities={len(generation.get('pending_identities', []))}",
         Json({"version": VERSION, "fixture_source_generation": generation}),
     ))
 
@@ -313,12 +415,18 @@ def generation_header(job_id, finished, candidate, current, max_age_minutes):
             or candidate.get("source_contract_version") != VERSION
             or candidate.get("time_basis") != "UTC"
             or candidate.get("provider", {}).get("complete") is not True
-            or candidate.get("export", {}).get("complete") is not True
             or SOURCE_JOB_IDS.get(candidate.get("source_kind")) != job_id
             or not isinstance(candidate.get("identity_sha256"), str)
             or len(candidate["identity_sha256"]) != 64):
         raise ValueError("incompatible source generation")
     scope = bounds(candidate["requested_start"], candidate["requested_end"], candidate["leagues"])
+    pending = pending_identity_rows(candidate.get("pending_identities", []),
+                                  candidate["requested_start"], candidate["requested_end"], candidate["leagues"])
+    export = candidate["export"]
+    if (export.get("complete") is not (not pending) or type(export.get("rows")) is not int
+            or export.get("readback_rows") != export["rows"]
+            or export["rows"] + len(pending) != candidate["provider"].get("fixture_rows")):
+        raise ValueError("source generation export or pending identity accounting is invalid")
     observed = instant(candidate["completed_at"])
     if abs((observed - instant(finished)).total_seconds()) > 1 or not -300 <= (current - observed).total_seconds() <= max_age_minutes * 60:
         raise ValueError("source generation completion timestamp disagrees or is stale")
@@ -361,12 +469,14 @@ def latest_revision(cur, candidate: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def verified_snapshot(cur, candidate, rows):
-    normalized, digest = core_snapshot(rows)
+    pending = pending_identity_rows(candidate.get("pending_identities", []),
+                                  candidate["requested_start"], candidate["requested_end"], candidate["leagues"])
+    normalized, digest = core_snapshot([*rows, *pending])
     revision = latest_revision(cur, candidate)
     expected_digest = revision["content_sha256"] if revision else candidate["content_sha256"]
     if (digest != expected_digest or identity_digest(normalized) != candidate["identity_sha256"]
-            or len(rows) != candidate.get("source_rows")
-            or dense_scopes(rows, candidate["requested_start"], candidate["requested_end"], candidate["leagues"]) != candidate.get("scopes")):
+            or len(normalized) != candidate.get("source_rows")
+            or dense_scopes(normalized, candidate["requested_start"], candidate["requested_end"], candidate["leagues"]) != candidate.get("scopes")):
         raise ValueError(SOURCE_HASH_DRIFT)
     return normalized, digest, revision
 
@@ -418,7 +528,11 @@ def finish_core_revision(cur, contexts: list[dict[str, Any]], expected_writes: l
         candidate, scope = context["generation"], context["scope"]
         if scope not in after_snapshots:
             after_snapshots[scope] = read_source(cur, scope[0], scope[1], list(scope[2]))
-        after, digest = core_snapshot(after_snapshots[scope])
+        pending = pending_identity_rows(candidate.get("pending_identities", []), scope[0], scope[1], list(scope[2]))
+        if {row["id"] for row in after_snapshots[scope]} & {row["id"] for row in pending}:
+            # Resolving an identity needs a new complete provider generation.
+            continue
+        after, digest = core_snapshot([*after_snapshots[scope], *pending])
         if digest == context["before_hash"]:
             continue
         # New/removed fixtures, kickoff, league/season or participant changes
@@ -488,6 +602,7 @@ def select_generation(cur, requested_start: datetime, requested_end: datetime, l
                 "verified_at": observed.isoformat(), "age_seconds": max(0, int((current - observed).total_seconds())),
                 "max_age_minutes": max_age_minutes,
                 "current_content_sha256": digest,
+                **({"pending_identities": candidate["pending_identities"]} if candidate.get("pending_identities") else {}),
                 "source_revision": {key: revision[key] for key in ("revision_id", "recorded_at", "content_sha256", "sequence")} if revision else None,
                 **{key: candidate[key] for key in ("generation_id", "content_sha256", "identity_sha256", "requested_start", "requested_end", "time_basis", "leagues")},
             }

@@ -148,6 +148,10 @@ if [[ "${publisher_status}" -eq 2 ]]; then
 elif [[ "${publisher_status}" -ne 0 ]]; then
   exit "${publisher_status}"
 fi
+# A bounded publication can still leave provider identities unresolved.
+# Keep source fidelity visibly failed until ordinary reconciliation is complete.
+python -c 'import json, sys; report=json.load(open(sys.argv[1])); sys.exit(bool(report.get("pending_fixture_ids")))' "${PIPELINE_EVIDENCE_FILE}"
+
 CHAIN
 )
 
@@ -162,7 +166,11 @@ ODDS_SYNC_JOB_PRIORITY="normal" \
     "${PIPELINE_EVIDENCE_FILE}" || status=$?
 
 if [[ -f "${PIPELINE_EVIDENCE_FILE}" ]]; then
-  mv -f -- "${PIPELINE_EVIDENCE_FILE}" "${fixture_core_report}"
+  if [[ "${status}" -eq 0 ]]; then
+    mv -f -- "${PIPELINE_EVIDENCE_FILE}" "${fixture_core_report}"
+  else
+    mv -f -- "${PIPELINE_EVIDENCE_FILE}" "${fixture_core_report}.last-failure"
+  fi
 fi
 rmdir -- "${fixture_core_receipt}"
 finalize_with_healthcheck "${status}" "${HEALTHCHECK_PING_URL_FIXTURE_CORE:-${HEALTHCHECK_PING_URL:-}}"

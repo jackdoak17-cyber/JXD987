@@ -1262,3 +1262,82 @@ def test_recovery_requires_exact_detail_identities(replay, invalid):
         replay.publish(data)
     assert replay.shots() == []
     assert replay.sql("select count(*) from fixture_stats_quality_exclusions") == [(1,)]
+
+
+def test_persistent_provider_identity_gap_keeps_valid_updates_and_recovers_automatically(replay):
+    from datetime import timedelta
+    from scripts import fixture_source_generation as source
+    from scripts.refresh_fixture_delivery import classify_schedule, pending_source_fixtures
+
+    replay.sql("""
+      create table public.leagues (id bigint primary key, name text);
+      insert into public.leagues values (8,'Premier League'), (648,'Brazil');
+    """)
+    base = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+    unresolved = {"id": 900, "league_id": 648, "season_id": 99,
+                  "starting_at": "2027-01-27T00:00:00+00:00"}
+    gap = {**unresolved, "status": "NS", "status_code": "NS", "provider_placeholder": False,
+           "home_team_id": None, "away_team_id": None}
+    known = []
+
+    def ordinary(day, missing=True, disappear=False):
+        now = base + timedelta(days=day)
+        start, end = str(now.date() - timedelta(days=2)), str(now.date() + timedelta(days=43))
+        schedule = [*known]
+        if not missing:
+            schedule.append({**gap, "home_team_id": 51, "away_team_id": 52,
+                             "league_name": "Brazil", "home_team_name": "Fluminense", "away_team_name": "Mirassol"})
+        ids = sorted(row["id"] for row in schedule) + ([gap["id"]] if missing and not disappear else [])
+        evidence = {
+            "version": 1, "complete": True, "time_basis": "UTC", "leagues": [8, 648],
+            "requested_start": start, "requested_end": end, "started_at": (now - timedelta(seconds=12)).isoformat(),
+            "completed_at": (now - timedelta(seconds=2)).isoformat(), "fixture_ids": ids,
+            "collections": [{"requested_start": start, "requested_end": end,
+                             "complete": True, "page_count": 3, "rows": len(ids)}],
+            "identity_retries": [] if disappear or not missing else [{
+                "fixture_id": gap["id"], "league_id": 648, "outcome": "identity_still_unresolved",
+                "confirmed_missing_participants": unresolved,
+            }],
+        }
+        pending = source.isolate_pending_identities(evidence, [gap]) if missing and not disappear else []
+        with replay.conn, replay.conn.cursor() as cur:
+            source.lock_source_writes(cur)
+            core_rows, _ = source.core_snapshot(schedule)
+            upsert_fixture_core(replay.conn, core_rows, defer_commit=True)
+            generation = source.build_generation(
+                cur, evidence, schedule, "primary", now=now, pending_identities=pending,
+            )
+            source.record_generation(cur, generation)
+        with replay.conn.cursor() as cur:
+            first, last = date.fromisoformat(start), date.fromisoformat(end)
+            witness = source.select_generation(cur, datetime.fromisoformat(start + "T00:00:00+00:00"),
+                                               datetime.fromisoformat(end + "T00:00:00+00:00"),
+                                               [8, 648], 540, now=now)
+            projection_rows = [{**row, "starting_at": source.instant(row["starting_at"])} for row in schedule]
+            projection_rows += pending_source_fixtures(cur, witness, first, last, [8, 648])
+            accepted, quality, _ = classify_schedule(projection_rows, first, last, now=now)
+        replay.conn.commit()
+        return generation, accepted, quality
+
+    for day in range(3):
+        known.append({
+            "id": 100 + day, "league_id": 8, "season_id": 10,
+            "starting_at": "2027-01-02T12:00:00+00:00",
+            "status": "NS", "status_code": "NS",
+            "home_team_id": 101 + day, "away_team_id": 201 + day,
+            "league_name": "Premier League", "home_team_name": "Home", "away_team_name": "Away",
+        })
+        generation, accepted, quality = ordinary(day)
+        assert generation["provider"]["fixture_rows"] == day + 2
+        assert generation["export"] == {"complete": False, "rows": day + 1, "readback_rows": day + 1}
+        assert [row["id"] for row in accepted] == list(range(100, 101 + day))
+        assert quality["state"] == "degraded"
+        assert [row["fixture_id"] for row in quality["quarantined"]] == [gap["id"]]
+        assert replay.sql("select id from fixtures where id=%s", (gap["id"],)) == []
+    with pytest.raises(ValueError, match="absent from provider coverage"):
+        ordinary(3, disappear=True)
+    generation, accepted, quality = ordinary(3, missing=False)
+    assert generation["export"] == {"complete": True, "rows": 4, "readback_rows": 4}
+    assert "pending_identities" not in generation and quality["state"] == "complete"
+    assert [row["id"] for row in accepted] == [100, 101, 102, gap["id"]]
+    assert replay.sql("select home_team_id,away_team_id from fixtures where id=%s", (gap["id"],)) == [(51, 52)]

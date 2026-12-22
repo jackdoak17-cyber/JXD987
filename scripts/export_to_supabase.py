@@ -35,11 +35,11 @@ except ModuleNotFoundError:  # Direct `python scripts/export_to_supabase.py` exe
     from leaderboard_shadow_capture import capture_fixture_id
 
 try:
-    from scripts.fixture_source_generation import (apply_window_exits, build_generation, confirm_window_exits,
+    from scripts.fixture_source_generation import (apply_window_exits, build_generation, confirm_window_exits, isolate_pending_identities,
                                                    load_retrieval_report, read_source, record_generation,
                                                    begin_core_revision, finish_core_revision, lock_source_writes)
 except ModuleNotFoundError:
-    from fixture_source_generation import (apply_window_exits, build_generation, confirm_window_exits,
+    from fixture_source_generation import (apply_window_exits, build_generation, confirm_window_exits, isolate_pending_identities,
                                            load_retrieval_report, read_source, record_generation,
                                            begin_core_revision, finish_core_revision, lock_source_writes)
 
@@ -1126,7 +1126,7 @@ def confirmed_postponement_score(cur, fixture, quarantine_checked_at) -> bool:
     return True
 
 
-def upsert_fixture_core(target_conn, rows: Sequence[Dict]) -> None:
+def upsert_fixture_core(target_conn, rows: Sequence[Dict], *, defer_commit: bool = False) -> None:
     """Discovery updates identity/status, but cannot certify quarantined results."""
     from psycopg2 import sql
     from psycopg2.extras import Json, execute_values
@@ -1201,9 +1201,11 @@ def upsert_fixture_core(target_conn, rows: Sequence[Dict]) -> None:
                               in ('POST','POSTP','POSTPONED')
                     """, postponed, page_size=500)
             finish_core_revision(cur, revision_contexts, expected_writes, "fixture_core_export")
-        target_conn.commit()
+        if not defer_commit:
+            target_conn.commit()
     except Exception:
-        target_conn.rollback()
+        if not defer_commit:
+            target_conn.rollback()
         raise
 
 
@@ -1786,8 +1788,27 @@ def main():
     known_team_ids = {t["id"] for t in teams}
     filtered_fixtures = [f for f in fixtures if f["home_team_id"] in known_team_ids and f["away_team_id"] in known_team_ids]
     dropped = len(fixtures) - len(filtered_fixtures)
-    if args.strict and dropped > 0:
-        raise SystemExit(f"Strict export: dropping {dropped} fixtures with missing teams")
+    pending_identities = []
+    if args.strict and (dropped > 0 or source_retrieval is not None):
+        unresolved = [f for f in fixtures if f["home_team_id"] not in known_team_ids or f["away_team_id"] not in known_team_ids]
+        try:
+            if source_retrieval is None:
+                raise ValueError("no completed provider identity receipt")
+            pending_identities = isolate_pending_identities(source_retrieval, unresolved)
+        except (ValueError, TypeError, KeyError) as error:
+            _write_json_report(args.report_json, {
+                "status": "failed", "failed_stage": "fixture_source_identity", "dry_run": args.dry_run,
+                "fixtures_selected": len(fixtures), "fixtures_with_valid_teams": len(filtered_fixtures),
+                "missing_identity_count": dropped,
+                "missing_fixture_ids": [row["id"] for row in unresolved[:50]],
+                "identity_error": str(error),
+            })
+            raise SystemExit(f"Strict export refused unresolved team identities: {error}") from None
+    if source_retrieval is not None and (
+        {row["id"] for row in filtered_fixtures} | {row["id"] for row in pending_identities}
+        != set(source_retrieval["fixture_ids"])
+    ):
+        raise SystemExit("Source export lost a fixture from the provider manifest")
     fixtures = filtered_fixtures
 
     if args.protect_empty_detail and not args.fixture_core_only:
@@ -1928,8 +1949,9 @@ def main():
         ("seasons", seasons, "id"),
         ("rounds", rounds, "id"),
         ("teams", teams, "id"),
-        ("fixtures", fixtures, "id"),
     ]
+    if source_retrieval is None:
+        exports.append(("fixtures", fixtures, "id"))
     post_atomic_exports = []
     if not args.fixture_core_only:
         if args.atomic_fixture_detail and not args.dry_run:
@@ -2082,13 +2104,15 @@ def main():
     pruned = 0 if args.skip_prune else prune_fixtures(list(keep_ids), args.dry_run)
 
     summary = {
+        **({"status": "degraded", "pending_fixture_ids": [row["id"] for row in pending_identities]}
+           if pending_identities else {}),
         "dry_run": args.dry_run,
         "fixture_core_only": args.fixture_core_only,
         "explicit_fixture_ids": explicit_fixture_ids,
         "fixtures_selected": len(fixtures),
         "quarantined_detail_deferred": atomic_deferred,
         "keep_season_ids": list(keep_ids),
-        "fixtures_exported": exported["fixtures"],
+        "fixtures_exported": exported.get("fixtures", 0),
         "teams_exported": exported["teams"],
         "seasons_exported": exported["seasons"],
         "rounds_exported": exported["rounds"],
@@ -2118,6 +2142,9 @@ def main():
                 raise ValueError(f"could not verify a provider fixture window exit: {fixture_id}") from None
 
         try:
+            core_rows = filter_rows_for_remote_schema("fixtures", fixtures)
+            if len(core_rows) != len(fixtures):
+                raise ValueError("fixture core contains an incomplete managed projection")
             with closing(psycopg2.connect(SUPABASE_DB_URL, connect_timeout=20)) as source_conn:
                 with source_conn, source_conn.cursor() as cur:
                     cur.execute("set transaction read only")
@@ -2130,8 +2157,10 @@ def main():
                     cur.execute("set local lock_timeout = '5s'")
                     lock_source_writes(cur)
                     apply_window_exits(cur, confirmed)
+                    upsert_fixture_core(source_conn, core_rows, defer_commit=True)
                     generation = build_generation(cur, source_retrieval, fixtures, args.source_generation_kind,
-                                                  runtime_release=os.environ.get("FIXTURE_SOURCE_RUNTIME_RELEASE", ""))
+                                                  runtime_release=os.environ.get("FIXTURE_SOURCE_RUNTIME_RELEASE", ""),
+                                                  pending_identities=pending_identities)
                     generation["confirmed_window_exits"] = confirmed
                     record_generation(cur, generation)
         except (ValueError, psycopg2.Error) as error:
@@ -2139,6 +2168,7 @@ def main():
             summary["source_generation_error"] = str(error) if isinstance(error, ValueError) else error.pgcode
             _write_json_report(args.report_json, summary)
             raise
+        summary["fixtures_exported"] = len(core_rows)
         summary["fixture_source_generation"] = generation
     if batch_snapshot_ids is not None:
         summary["atomic_published_fixture_ids"] = sorted(int(value) for value in atomic_published)

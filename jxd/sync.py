@@ -1636,6 +1636,69 @@ class SyncService:
             yield chunk_start, cursor
             cursor = chunk_start - timedelta(days=1)
 
+    def retry_fixture_source_identities(self, missing: list[Dict]) -> list[Dict]:
+        """Retry a bounded number of unresolved, unplayed fixture identities by ID."""
+        receipts = []
+        for index, item in enumerate(missing):
+            fixture_id = item["id"]
+            reason = "retry_budget_exhausted"
+            pending = None
+            if index < 4:
+                try:
+                    response = self.client.request(
+                        "GET", f"fixtures/{fixture_id}", params={"include": "participants;scores;state"},
+                    )
+                    source = response.get("data")
+                except SportMonksError:
+                    source = None
+                    reason = "provider_request_failed"
+                else:
+                    reason = "identity_still_unresolved"
+                if isinstance(source, dict):
+                    identity = tuple(source.get(key) for key in ("id", "league_id", "season_id", "state_id"))
+                    accepted = tuple(item.get(key) for key in ("id", "league_id", "season_id", "state_id"))
+                    teams = self._fixture_source_participants(source)
+                    original_teams = self._fixture_source_participants(item)
+                    if (
+                        identity == accepted and parse_dt(source.get("starting_at")) == parse_dt(item["starting_at"])
+                        and source.get("placeholder") is False and not source.get("scores")
+                        and teams is not None and len(teams) == 2 and original_teams is not None
+                        and all(teams.get(side) == team for side, team in original_teams.items())
+                    ):
+                        self._store_fixture_raw(source)
+                        reason = "recovered"
+                    elif (
+                        identity == accepted and type(item.get("season_id")) is int
+                        and parse_dt(source.get("starting_at")) == parse_dt(item["starting_at"])
+                        and source.get("placeholder") is False and source.get("scores") == []
+                        and item.get("participants") == [] and source.get("participants") == []
+                    ):
+                        pending = {"id": fixture_id, "league_id": item["league_id"],
+                                   "season_id": item["season_id"], "starting_at": item["starting_at"]}
+            receipt = {"fixture_id": fixture_id, "league_id": item["league_id"], "outcome": reason}
+            if pending is not None:
+                receipt["confirmed_missing_participants"] = pending
+            receipts.append(receipt)
+        return receipts
+
+    @staticmethod
+    def _fixture_source_participants(item: Dict) -> Optional[Dict[str, int]]:
+        result = {}
+        participants = item.get("participants")
+        if not isinstance(participants, list):
+            return {} if participants is None else None
+        for participant in participants:
+            if not isinstance(participant, dict):
+                return None
+            meta = participant.get("meta")
+            side = meta.get("location") if isinstance(meta, dict) else None
+            team = participant.get("id")
+            if (side not in ("home", "away") or side in result or type(team) is not int
+                    or team <= 0 or team in result.values()):
+                return None
+            result[side] = team
+        return result
+
     def sync_fixtures_between(
         self,
         start: date,
@@ -1662,6 +1725,7 @@ class SyncService:
         count = 0
         commit_every = 25
         fixture_ids: set[int] = set()
+        identity_retries: list[Dict] = []
         collections = []
         if completion is not None:
             if not league_ids or not 0 < (end - start).days + 1 <= 62:
@@ -1685,6 +1749,10 @@ class SyncService:
                             or not chunk_start <= kickoff.date() <= chunk_end):
                         raise ValueError("Provider fixture collection contains invalid, duplicate or out-of-scope identity")
                     fixture_ids.add(item["id"])
+                    participants = self._fixture_source_participants(item)
+                    if (item.get("placeholder") is False and item.get("state_id") == 1
+                            and item.get("scores") == [] and participants is not None and len(participants) < 2):
+                        identity_retries.append(item)
                     if len(fixture_ids) > 20_000:
                         raise ValueError("Provider fixture collection exceeded its bounded row budget")
                 self._store_fixture_raw(item, full_detail="statistics" in includes)
@@ -1697,8 +1765,11 @@ class SyncService:
                 collections.append(chunk_evidence)
         self.session.commit()
         if completion is not None:
+            repaired = self.retry_fixture_source_identities(sorted(identity_retries, key=lambda row: (row["starting_at"], row["id"])))
+            self.session.commit()
             completion.update(complete=True, completed_at=datetime.now(timezone.utc).isoformat(),
-                              fixture_ids=sorted(fixture_ids), collections=collections)
+                              fixture_ids=sorted(fixture_ids), collections=collections,
+                              identity_retries=repaired)
         log.info("Synced fixtures between %s and %s: %s", start, end, count)
         return count
 

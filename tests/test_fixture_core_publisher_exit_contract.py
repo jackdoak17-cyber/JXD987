@@ -49,9 +49,9 @@ class FixtureCorePublisherExitContractTests(unittest.TestCase):
                 "SUPABASE_SERVICE_ROLE_KEY=dummy\n"
                 "SUPABASE_DB_URL=postgresql://user:pass@aws-0.pooler.supabase.com:5432/postgres\n"
             )
-            (root / "scripts/refresh_fixture_delivery.py").write_bytes(
-                (ROOT / "scripts/refresh_fixture_delivery.py").read_bytes()
-            )
+            for script in ("refresh_fixture_delivery.py", "fixture_placeholder_policy.py",
+                           "fixture_odds_receipts.py", "fixture_source_generation.py"):
+                (root / "scripts" / script).write_bytes((ROOT / "scripts" / script).read_bytes())
             fake_python = root / "bin/python"
             fake_python.write_text("""#!/usr/bin/env python3
 import json, os, sys
@@ -59,6 +59,15 @@ from datetime import datetime
 from pathlib import Path
 with open(os.environ['MOCK_COMMAND_LOG'], 'a') as log:
     log.write(sys.argv[1] + '\\n')
+if sys.argv[1] == 'scripts/export_to_supabase.py':
+    path = Path(sys.argv[sys.argv.index('--report-json') + 1])
+    path.write_text(os.environ.get('MOCK_CORE_REPORT', '{}'))
+    sys.exit(0)
+if sys.argv[1] == '-c' and 'pending_fixture_ids' in sys.argv[2]:
+    script = sys.argv[2]
+    sys.argv = ['-c', *sys.argv[3:]]
+    exec(script, {'__name__': '__main__'})
+    sys.exit(0)
 if sys.argv[1] == 'scripts/refresh_fixture_delivery.py':
     if os.environ.get('MOCK_REPORT_JSON') != '__missing__':
         path = Path(sys.argv[sys.argv.index('--report-out') + 1])
@@ -96,7 +105,7 @@ sys.exit(0)
             report_path = root / "publisher-report.json"
             chain = chain.replace("/tmp/fixture_core_delivery_report.json", str(report_path))
 
-            def execute(status: int, payload: dict | str) -> tuple[int, list[str]]:
+            def execute(status: int, payload: dict | str, pending: bool = False) -> tuple[int, list[str]]:
                 command_log = root / "command.log"
                 command_log.write_text("")
                 env = os.environ.copy()
@@ -115,9 +124,14 @@ sys.exit(0)
                     "MOCK_CURRENT_JSON": json.dumps(current),
                     "MOCK_PUBLISH_STATUS": str(status),
                     "MOCK_REPORT_JSON": json.dumps(payload) if isinstance(payload, dict) else payload,
+                    "MOCK_CORE_REPORT": json.dumps({"pending_fixture_ids": [19926211]} if pending else {}),
                 })
                 result = subprocess.run(["bash", "-c", chain], cwd=root, env=env, capture_output=True, text=True)
                 return result.returncode, command_log.read_text().splitlines()
+
+            status, commands = execute(0, {}, pending=True)
+            self.assertEqual(status, 1)
+            self.assertIn("scripts/refresh_fixture_delivery.py", commands)
 
             status, commands = execute(2, valid_report)
             self.assertEqual(status, 0)
