@@ -115,6 +115,20 @@ def test_queue_exports_safe_subset_when_one_fixture_is_unsafe() -> None:
     assert result.unsafe_ids == (3,)
 
 
+def test_accepted_key_policy_admits_sparse_peer_without_requiring_identical_reply() -> None:
+    from scripts.fixture_detail_export_policy import partition_export_candidates
+
+    accepted = dict(
+        _candidate(1), assessment=_assessment("provider_sparse"), stable_count=1,
+        accepted_key_policy_confirmed=True,
+    )
+    first_time = dict(_candidate(2), assessment=_assessment("provider_sparse"), stable_count=1)
+    incomplete = dict(accepted, fixture_id=3, source=None)
+    partition = partition_export_candidates([accepted, first_time, incomplete, _candidate(4)])
+    assert partition.exportable_ids == (1, 4)
+    assert partition.unsafe_ids == (2, 3)
+
+
 def test_retry_batch_still_withholds_first_sparse_confirmation() -> None:
     calls: list[list[int]] = []
     early = _candidate(1)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -10,7 +11,9 @@ from sqlalchemy.orm import sessionmaker
 from jxd.models import Base, Fixture, FixturePlayer, FixturePlayerStatistic, FixtureStatistic
 from jxd.sync import SyncService
 from scripts.postmatch_fixture_detail_delivery import (
+    AcceptedFixtureKeys,
     DetailSnapshot,
+    accepted_key_recheck,
     assess_provider_payload,
     build_parser,
     candidate_fixture_ids,
@@ -18,7 +21,10 @@ from scripts.postmatch_fixture_detail_delivery import (
     DERIVED_STAT_TYPE_IDS,
     delivery_reason_code,
     ensure_ledger,
+    grouped_key_loss,
+    iso,
     is_non_competitive_provider_assessment,
+    provider_fixture_keys,
     source_engine,
     source_ready,
     publish_delivery_status,
@@ -45,6 +51,100 @@ def provider_payload(*, include_big_chances: bool = True) -> dict:
             {"team_id": 202, "player_id": 22, "details": [{"type_id": 119, "data": {"value": 90}}]},
         ],
     }
+
+
+def test_accepted_keys_count_numeric_zero_and_spot_equal_count_replacements() -> None:
+    accepted = AcceptedFixtureKeys(1, (9001, 8, 28083), frozenset({101, 202}), frozenset(), home_away=(101, 202))
+    payload = dict(provider_payload(), league_id=8, season_id=28083)
+    payload["participants"] = [
+        {"id": 101, "meta": {"location": "home"}}, {"id": 202, "meta": {"location": "away"}},
+    ]
+    payload["lineups"][0]["details"].extend({"type_id": kind, "data": {"value": 0}} for kind in (10, 11))
+    baseline = frozenset(provider_fixture_keys(payload, accepted))
+    assert ("player", 101, 11, 10) in baseline
+    payload["lineups"][0]["details"][-2:] = [
+        {"type_id": 12, "data": {"value": 4}},
+        {"type_id": 13, "data": {"value": 5}},
+    ]
+    updated = provider_fixture_keys(payload, accepted)
+    assert len(updated) == len(baseline)
+    assert grouped_key_loss(baseline, baseline - updated)
+    assert not grouped_key_loss(baseline, {("team", 101, 0, 78)})
+    assert grouped_key_loss(baseline, {("team", 101, 0, 78), ("team", 202, 0, 78)})
+    assert grouped_key_loss(baseline, {("lineup", 101, 11, 0)})
+    assert provider_fixture_keys(dict(payload, season_id=0), accepted) is None
+    payload["participants"][1]["meta"]["location"] = "home"
+    assert provider_fixture_keys(payload, accepted) is None
+
+
+def test_accepted_loss_requires_distinct_due_observations_and_preserves_independent_fixture() -> None:
+    with sqlite3.connect(":memory:") as source:
+        ensure_ledger(source)
+        baseline = frozenset({("team", team, 0, kind) for team in (101, 202) for kind in (45, 83, 84)})
+        accepted = AcceptedFixtureKeys(101, (9001, 8, 28083), frozenset({101, 202}), baseline)
+        started = datetime(2026, 12, 22, tzinfo=timezone.utc)
+        missing = {key for key in baseline if key[-1] != 45}
+
+        def check(minute: int, provider_keys: set | None = missing):
+            return accepted_key_recheck(source, 9001, accepted, provider_keys, started + timedelta(minutes=minute))
+
+        assert check(0)[0] == iso(started + timedelta(minutes=15))
+        assert check(1) == check(14)
+        assert check(15)[0] == iso(started + timedelta(hours=1))
+        assert check(60)[0] == iso(started + timedelta(hours=3))
+        assert check(179)
+        # Another fixture has an independent upsert/hold decision.
+        assert accepted_key_recheck(source, 9002, accepted, set(baseline), started) is None
+        assert check(180) is None
+        assert check(181, None)
+        assert check(182, missing)[0] == iso(started + timedelta(minutes=197))
+        assert check(183, set(baseline)) is None
+        assert check(184)[0] == iso(started + timedelta(minutes=199))
+        changed = {key for key in baseline if key[-1] != 83}
+        assert check(199, changed)[0] == iso(started + timedelta(minutes=214))
+
+
+def test_changed_accepted_hold_only_updates_scoped_retry_metadata() -> None:
+    source = sqlite3.connect(":memory:")
+    source.row_factory = sqlite3.Row
+    source.execute("create table fixtures (id integer primary key, league_id integer, season_id integer)")
+    source.execute("insert into fixtures values (9001, 8, 28083), (9002, 8, 28083)")
+    ensure_ledger(source)
+    source.execute("""
+        insert into fixture_detail_deliveries
+          (fixture_id, status, first_seen_at, updated_at, accepted_snapshot_id, last_normalized_hash)
+        values (9001,'provider_pending','2026-12-22','2026-12-22',101,'candidate')
+    """)
+    source.execute("""
+        insert into fixture_accepted_key_rechecks values (9001, 101, 'lost', 1, '2026-12-22', '2026-12-22T01:00:00Z')
+    """)
+
+    class Target:
+        rowcount = 1
+        statements = []
+
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, statement, params):
+            self.statements.append((statement, params))
+
+        def commit(self):
+            pass
+
+    target = Target()
+    publish_delivery_status("postgres://unused", source, 9001, target_conn=target)
+    [(statement, params)] = target.statements
+    assert "set next_attempt_at = %s::timestamptz, reason_code = %s" in statement
+    assert "where fixture_id = %s and accepted_snapshot_id = %s" in statement
+    assert params == ("2026-12-22T01:00:00Z", "provider_pending_shrink", 9001, 101)
+    source.close()
 
 
 def test_provider_assessment_distinguishes_ready_sparse_and_pending() -> None:

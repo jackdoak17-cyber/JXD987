@@ -10,10 +10,8 @@ once. It is resumable: the serving delivery ledger is the queue cursor.
 from __future__ import annotations
 
 import argparse
-import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import suppress
-import fcntl
 import json
 import logging
 import os
@@ -38,12 +36,14 @@ from scripts.postmatch_fixture_detail_delivery import (
     EXPORT_LOCK_EARLY_RETRY_MARKER,
     FINISHED_STATUSES,
     TRACKED_PLAYER_STAT_TYPES,
+    acquire_process_lock,
     activate_provider_snapshot,
     assess_provider_payload,
     backoff_time,
     candidate_target_fixture_ids,
     compare_snapshots,
     ensure_ledger,
+    evaluate_accepted_key_loss,
     export_lock_retry_decision,
     iso,
     normalized_provider_hash,
@@ -383,31 +383,6 @@ def fetch_provider_fixtures(
             fetched.update(batch_fetched)
             errors.update(batch_errors)
     return fetched, errors, http_calls
-
-
-def acquire_process_lock() -> int | None:
-    """Prevent concurrent workers from writing the shared SQLite spool."""
-    # The VPS supervisor acquires the canonical lock around this worker so it
-    # can enforce a bounded lease and hand the lock back to settlement before
-    # the next tick. The inherited descriptor remains open in this process;
-    # do not acquire a second flock on the same path.
-    if os.environ.get("STATS_RECONCILE_LOCK_HELD") == "1":
-        LOG.info("Using canonical SQLite spool lock held by the VPS supervisor")
-        return 0
-    # All production writers use the same lock because they share the SQLite
-    # spool. Keep an override for isolated/manual runs, but make the
-    # production default identical to the VPS wrappers.
-    path = os.environ.get("STATS_RECONCILE_LOCK_PATH", "/var/lock/odds-sync.lock")
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        return None
-    os.ftruncate(fd, 0)
-    os.write(fd, f"pid={os.getpid()}\n".encode())
-    atexit.register(os.close, fd)
-    return fd
 
 
 def parse_csv_ints(value: str | None) -> list[int]:
@@ -1034,10 +1009,20 @@ def main() -> int:
                             excluded_seasons.add((int(meta[0]), int(meta[1])))
                         report["excluded"].append({"fixture_id": fixture_id, "next_review_at": review_at, "reason": reason})
                         continue
-                    terminal_sparse = stable_provider_sparse_assessment(assessment, stable_count)
+                    accepted_baseline, hold = evaluate_accepted_key_loss(
+                        conn, shared_target_connection(), fixture_id, data, assessment, attempt,
+                    )
+                    if hold is not None:
+                        next_at, reason = hold
+                        publish_delivery_status(target_url, conn, fixture_id, target_conn=shared_target_connection())
+                        report["provider_pending"].append({"fixture_id": fixture_id, "next_attempt_at": next_at, "reason": reason})
+                        continue
+                    terminal_sparse = (
+                        stable_provider_sparse_assessment(assessment, stable_count) if not accepted_baseline else None
+                    )
                     if terminal_sparse is not None:
                         assessment = terminal_sparse
-                    elif assessment.status == "provider_sparse":
+                    elif not accepted_baseline and assessment.status == "provider_sparse":
                         assessment = replace(
                             assessment,
                             status="provider_pending",
@@ -1067,7 +1052,7 @@ def main() -> int:
                         (prior_team_count > 0 and assessment.team_stat_count < prior_team_count)
                         or (prior_player_count > 0 and assessment.player_stat_count < prior_player_count)
                     )
-                    if not args.force and candidate_shrank and prior_hash != normalized_hash and stable_count < 2:
+                    if not accepted_baseline and not args.force and candidate_shrank and prior_hash != normalized_hash and stable_count < 2:
                         next_at = stable_confirmation_time(datetime.now(timezone.utc))
                         message = (
                             "provider detail collection shrank "
@@ -1118,12 +1103,21 @@ def main() -> int:
                     if not meta:
                         meta = conn.execute("select league_id,season_id,starting_at from fixtures where id=?", (fixture_id,)).fetchone()
                     accepted.append({"fixture_id": fixture_id, "attempt": attempt, "assessment": assessment, "source": source, "snapshot_id": snapshot_id, "payload_hash": payload_hash, "normalized_hash": normalized_hash, "stable_count": stable_count, "meta": meta,
+                                     "accepted_key_policy_confirmed": accepted_baseline,
                                      "prior_export_lock_retry_used": (
                                          context["prior_hash"] == normalized_hash
                                          and context["prior_export_lock_error"].startswith(EXPORT_LOCK_EARLY_RETRY_MARKER)
                                      )})
                 except ProviderFixtureUnavailableError as exc:
                     message = str(exc)[-4000:]
+                    _, hold = evaluate_accepted_key_loss(
+                        conn, shared_target_connection(), fixture_id, None, None, attempt,
+                    )
+                    if hold is not None:
+                        next_at, reason = hold
+                        publish_delivery_status(target_url, conn, fixture_id, target_conn=shared_target_connection())
+                        report["provider_pending"].append({"fixture_id": fixture_id, "next_attempt_at": next_at, "reason": reason})
+                        continue
                     review_at = mark_provider_unavailable(
                         target_url,
                         conn,

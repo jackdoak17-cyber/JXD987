@@ -94,7 +94,8 @@ def classify_fixture_candidate(candidate: dict[str, Any]) -> FixtureSafetyDecisi
             status or "provider_pending",
             f"provider assessment status is not exportable: {status or 'unknown'}",
         )
-    if status == "provider_sparse" and int(_value(candidate, "stable_count", 0) or 0) < 2:
+    if (status == "provider_sparse" and _value(candidate, "accepted_key_policy_confirmed") is not True
+            and int(_value(candidate, "stable_count", 0) or 0) < 2):
         return FixtureSafetyDecision(
             fixture_id,
             False,

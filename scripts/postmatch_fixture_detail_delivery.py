@@ -15,6 +15,7 @@ that becomes available after a match finishes.
 from __future__ import annotations
 
 import argparse
+import atexit
 import fcntl
 import hashlib
 import json
@@ -25,6 +26,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -37,6 +39,7 @@ from sqlalchemy import create_engine
 
 from jxd import SportMonksClient, SyncService
 from jxd.models import FixturePlayer, FixturePlayerStatistic, FixtureStatistic
+from jxd.sync import _extract_stat_value
 try:
     from scripts.leaderboard_shadow_capture import capture_fixture_id
     from scripts.fixture_source_generation import begin_core_revision, finish_core_revision
@@ -95,6 +98,8 @@ TRACKED_PLAYER_STAT_TYPES = {
 DERIVED_STAT_TYPE_IDS = frozenset({200001, 200010, 200011, 200012, 200013})
 
 LEDGER_TABLE = "fixture_detail_deliveries"
+ACCEPTED_LOSS_REASON = "provider_pending_shrink"
+ACCEPTED_LOSS_WINDOWS = (0, 15, 60, 180)
 EXPORT_LOCK_EARLY_RETRY_MARKER = "export_lock_early_retry_used;"
 TARGET_STATUS_TABLE = "fixture_detail_delivery_status"
 DELIVERY_CONTRACT_VERSION = 2
@@ -279,6 +284,31 @@ def revalidation_time(starting_at: object, now: datetime) -> str:
     return iso(now + timedelta(hours=hours))
 
 
+def acquire_process_lock() -> int | None:
+    """Prevent concurrent workers from writing the shared SQLite spool."""
+    # The VPS supervisor acquires the canonical lock around this worker so it
+    # can enforce a bounded lease and hand the lock back to settlement before
+    # the next tick. The inherited descriptor remains open in this process;
+    # do not acquire a second flock on the same path.
+    if os.environ.get("STATS_RECONCILE_LOCK_HELD") == "1":
+        LOG.info("Using canonical SQLite spool lock held by the VPS supervisor")
+        return 0
+    # All production writers use the same lock because they share the SQLite
+    # spool. Keep an override for isolated/manual runs, but make the
+    # production default identical to the VPS wrappers.
+    path = os.environ.get("STATS_RECONCILE_LOCK_PATH", "/var/lock/odds-sync.lock")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    os.ftruncate(fd, 0)
+    os.write(fd, f"pid={os.getpid()}\n".encode())
+    atexit.register(os.close, fd)
+    return fd
+
+
 def source_connection() -> sqlite3.Connection:
     path = Path(SOURCE_DB)
     if not path.exists():
@@ -335,6 +365,16 @@ def ensure_ledger(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    conn.execute("""
+        create table if not exists fixture_accepted_key_rechecks (
+          fixture_id integer primary key,
+          accepted_snapshot_id integer not null,
+          missing_keys text,
+          observations integer not null,
+          first_seen_at text not null,
+          next_attempt_at text not null
+        )
+    """)
     existing_columns = {
         row[1]
         for row in conn.execute(f"pragma table_info({LEDGER_TABLE})").fetchall()
@@ -640,6 +680,14 @@ def candidate_target_fixture_ids(
     if season_ids:
         clauses.append("f.season_id = any(%s)")
         params.append(list(season_ids))
+    if not force and not short_window_due_only:
+        # A retained acceptance keeps its serving status. All ordinary queue
+        # lanes must honor its explicit due time, including overdue revalidation.
+        clauses.append(f"""not (
+            d.reason_code is not distinct from '{ACCEPTED_LOSS_REASON}'
+            and d.accepted_snapshot_id is not null
+            and coalesce(d.next_attempt_at > now(), false)
+        )""")
     requested = max(int(limit), 0)
     if requested == 0:
         return []
@@ -1026,7 +1074,9 @@ def candidate_target_fixture_ids(
             d.fixture_id is not null
             and d.status in ('verified', 'provider_sparse')
             and (
-              (d.next_revalidation_at is not null and d.next_revalidation_at <= now())
+              (d.reason_code = 'provider_pending_shrink'
+               and d.accepted_snapshot_id is not null and d.next_attempt_at <= now())
+              or (d.next_revalidation_at is not null and d.next_revalidation_at <= now())
               or (
                 f.starting_at >= date_trunc('day', now()) - interval '30 days'
                 and d.last_successful_at <= now() - interval '12 hours'
@@ -1603,6 +1653,8 @@ def update_ledger(
             fixture_id,
         ),
     )
+    if successful or status == "excluded":
+        conn.execute("delete from fixture_accepted_key_rechecks where fixture_id=?", (fixture_id,))
     conn.commit()
 
 
@@ -1944,6 +1996,22 @@ def publish_delivery_status(
     target = target_conn or psycopg2.connect(target_url, connect_timeout=20)
     try:
         with target.cursor() as cur:
+            hold = source_conn.execute(
+                "select accepted_snapshot_id, next_attempt_at from fixture_accepted_key_rechecks where fixture_id = ?",
+                (fixture_id,),
+            ).fetchone()
+            if hold is not None and values[3] not in {"verified", "provider_sparse", "excluded"}:
+                # The candidate may have a different hash. Keep the accepted
+                # status/facts and parity as a unit while exposing retry timing.
+                cur.execute("""
+                    update public.fixture_detail_delivery_status
+                       set next_attempt_at = %s::timestamptz, reason_code = %s
+                     where fixture_id = %s and accepted_snapshot_id = %s
+                """, (max(hold[1], row["next_attempt_at"] or hold[1]), ACCEPTED_LOSS_REASON, fixture_id, hold[0]))
+                if cur.rowcount != 1:
+                    raise RuntimeError("Accepted snapshot changed while recording provider recheck")
+                target.commit()
+                return
             if (
                 values[3] not in {"verified", "provider_sparse"}
                 and row["accepted_snapshot_id"] is not None
@@ -2044,6 +2112,207 @@ def publish_delivery_status(
     finally:
         if owns_target_conn:
             target.close()
+
+
+@dataclass(frozen=True)
+class AcceptedFixtureKeys:
+    snapshot_id: int
+    identity: tuple[int, int, int]
+    team_ids: frozenset[int]
+    keys: frozenset[tuple[str, int, int, int]]
+    owns_active_facts: bool = True
+    home_away: tuple[int, int] | None = None
+
+
+def accepted_fixture_keys(target_conn: Any, fixture_id: int) -> AcceptedFixtureKeys | None:
+    """Compare against current accepted facts, including accepted restorations."""
+    with target_conn.cursor() as cur:
+        cur.execute("""
+            select snapshot.id, f.id, f.league_id, f.season_id, f.home_team_id, f.away_team_id,
+                   array(select array[t.team_id::bigint, t.type_id::bigint]
+                           from public.fixture_statistics t
+                          where t.fixture_id=f.id and t.provider_snapshot_id=snapshot.id
+                            and t.value is not null and t.type_id <> all(%s)),
+                   array(select array[p.team_id::bigint, p.player_id::bigint, p.type_id::bigint]
+                           from public.fixture_player_statistics p
+                          where p.fixture_id=f.id and p.provider_snapshot_id=snapshot.id
+                            and p.value is not null and p.type_id <> all(%s)),
+                   array(select array[l.team_id::bigint, l.player_id::bigint]
+                           from public.fixture_players l
+                          where l.fixture_id=f.id and l.provider_snapshot_id=snapshot.id),
+                   not exists (select 1 from public.fixture_statistics t
+                                where t.fixture_id=f.id and t.provider_snapshot_id is distinct from snapshot.id)
+                   and not exists (select 1 from public.fixture_player_statistics p
+                                    where p.fixture_id=f.id and p.provider_snapshot_id is distinct from snapshot.id)
+                   and not exists (select 1 from public.fixture_players l
+                                    where l.fixture_id=f.id and l.provider_snapshot_id is distinct from snapshot.id)
+              from public.fixtures f
+              join public.fixture_detail_delivery_status d on d.fixture_id=f.id
+              join public.fixture_detail_snapshots snapshot
+                on (snapshot.fixture_id, snapshot.id)=(f.id, d.accepted_snapshot_id)
+             where f.id=%s and snapshot.quality_status='accepted'
+        """, (list(DERIVED_STAT_TYPE_IDS), list(DERIVED_STAT_TYPE_IDS), fixture_id))
+        row = cur.fetchone()
+    if row is None:
+        return None
+    snapshot_id, fixture, league, season, home, away, team, player, lineup, owns_active_facts = row
+    keys = {("team", team_id, 0, kind) for team_id, kind in team if team_id is not None}
+    keys.update(("player", team_id, player_id, kind)
+                for team_id, player_id, kind in player if team_id is not None and player_id is not None)
+    keys.update(("lineup", team_id, player_id, 0)
+                for team_id, player_id in lineup if team_id is not None and player_id is not None)
+    return AcceptedFixtureKeys(
+        snapshot_id, (fixture, league, season), frozenset({home, away}), frozenset(keys), owns_active_facts, (home, away),
+    )
+
+
+def provider_fixture_keys(
+    data: dict[str, Any], accepted: AcceptedFixtureKeys,
+) -> set[tuple[str, int, int, int]] | None:
+    """Extract numeric provider-owned facts using the importer’s keys and parser."""
+    identity = tuple(data.get(field) for field in ("id", "league_id", "season_id"))
+    teams = accepted.team_ids
+    stats, lineups = data.get("statistics"), data.get("lineups")
+    if (identity != accepted.identity or not all(type(value) is int and value > 0 for value in identity)
+            or len(teams) != 2 or set(_team_ids(data)) != teams
+            or not isinstance(stats, list) or not stats or not isinstance(lineups, list) or not lineups):
+        return None
+
+    keys = set()
+
+    def add_stat(scope: str, team: int, player: int, stat: dict[str, Any]) -> None:
+        kind = _int(stat.get("type_id") or (stat.get("type") or {}).get("id"))
+        # Match the importer's accepted value shape, including a reported zero.
+        value = stat.get("data")
+        if scope == "player":
+            value = value or stat.get("value")
+        if kind and kind not in DERIVED_STAT_TYPE_IDS and _extract_stat_value(value) is not None:
+            keys.add((scope, team, player, kind))
+
+    try:
+        if accepted.home_away is not None:
+            participants = {
+                ((item.get("meta") or {}).get("location") or "").lower(): item.get("id")
+                for item in data.get("participants") or []
+            }
+            if (participants.get("home"), participants.get("away")) != accepted.home_away:
+                return None
+        for stat in stats:
+            team = _int(stat.get("participant_id") or stat.get("team_id"))
+            if team not in teams:
+                return None
+            add_stat("team", team, 0, stat)
+        for item in lineups:
+            team = _int(item.get("team_id") or item.get("participant_id") or (item.get("team") or {}).get("id"))
+            player = _int(item.get("player_id") or (item.get("player") or {}).get("id"))
+            details = item.get("details")
+            if team not in teams or not player or player <= 0 or not isinstance(details, list):
+                return None
+            keys.add(("lineup", team, player, 0))
+            for detail in details:
+                add_stat("player", team, player, detail)
+    except (AttributeError, TypeError, ValueError, ArithmeticError):
+        return None
+    return keys
+
+
+def grouped_key_loss(
+    baseline: frozenset[tuple[str, int, int, int]], missing: set[tuple[str, int, int, int]],
+) -> bool:
+    if any(key[0] == "lineup" for key in missing):
+        return True
+    if len(missing) < 2:
+        return False
+    if len(missing) * 2 > sum(key[0] != "lineup" for key in baseline):
+        return True
+    lost_players = {(team, player) for scope, team, player, _ in missing if scope == "player"}
+    for team, player in lost_players:
+        subject = {key for key in baseline if key[:3] == ("player", team, player)}
+        lost = len(subject & missing)
+        if lost >= 2 and lost * 2 >= len(subject):
+            return True
+    for scope, kind in {(scope, kind) for scope, _, _, kind in missing}:
+        owners = {key for key in baseline if key[0] == scope and key[3] == kind}
+        if len(owners) > 1 and owners <= missing:
+            return True
+    return False
+
+
+def accepted_key_recheck(
+    conn: sqlite3.Connection,
+    fixture_id: int,
+    accepted: AcceptedFixtureKeys,
+    provider_keys: set[tuple[str, int, int, int]] | None,
+    now: datetime,
+) -> tuple[str, str] | None:
+    """Advance only on successful, spaced observations of the same loss."""
+    missing = accepted.keys - provider_keys if provider_keys is not None else set()
+    if provider_keys is not None and not grouped_key_loss(accepted.keys, missing):
+        conn.execute("delete from fixture_accepted_key_rechecks where fixture_id=?", (fixture_id,))
+        conn.commit()
+        return None
+
+    signature = json_text(sorted(missing)) if provider_keys is not None else None
+    previous = conn.execute("""
+        select accepted_snapshot_id, missing_keys, observations, first_seen_at, next_attempt_at
+          from fixture_accepted_key_rechecks where fixture_id=?
+    """, (fixture_id,)).fetchone()
+    if signature is None:
+        # An incomplete/mismatched response cannot corroborate a removal.
+        observations, first = 0, now
+        next_at = now + timedelta(minutes=ACCEPTED_LOSS_WINDOWS[1])
+        message = "Provider detail for accepted fixture is incomplete or has conflicting identity"
+    else:
+        message = "Grouped provider key loss awaiting spaced rechecks"
+        if previous and tuple(previous[:2]) == (accepted.snapshot_id, signature):
+            if not due(previous[4], now):
+                return (previous[4], message)
+            observations = previous[2] + 1
+            first = parse_iso(previous[3])
+            if observations == len(ACCEPTED_LOSS_WINDOWS):
+                # Leave the episode due until publication succeeds. A failed
+                # export needs a fresh matching reply to retry.
+                return None
+        else:
+            observations, first = 1, now
+        next_at = max(
+            first + timedelta(minutes=ACCEPTED_LOSS_WINDOWS[observations]),
+            now + timedelta(minutes=ACCEPTED_LOSS_WINDOWS[observations] - ACCEPTED_LOSS_WINDOWS[observations - 1]),
+        )
+    conn.execute("""
+        insert into fixture_accepted_key_rechecks values (?, ?, ?, ?, ?, ?)
+        on conflict(fixture_id) do update set
+          accepted_snapshot_id=excluded.accepted_snapshot_id, missing_keys=excluded.missing_keys,
+          observations=excluded.observations, first_seen_at=excluded.first_seen_at,
+          next_attempt_at=excluded.next_attempt_at
+    """, (fixture_id, accepted.snapshot_id, signature, observations, iso(first), iso(next_at)))
+    conn.commit()
+    return (iso(next_at), message)
+
+
+def evaluate_accepted_key_loss(
+    conn: sqlite3.Connection, target_conn: Any, fixture_id: int,
+    data: dict[str, Any] | None, assessment: ProviderAssessment | None,
+    attempt: int,
+) -> tuple[bool, tuple[str, str] | None]:
+    accepted = accepted_fixture_keys(target_conn, fixture_id)
+    if accepted is None:
+        conn.execute("delete from fixture_accepted_key_rechecks where fixture_id=?", (fixture_id,))
+        conn.commit()
+        return (False, None)
+    provider_keys = (
+        provider_fixture_keys(data, accepted)
+        if (accepted.owns_active_facts and data is not None and assessment is not None
+            and assessment.status in {"ready", "provider_sparse"}) else None
+    )
+    outcome = accepted_key_recheck(conn, fixture_id, accepted, provider_keys, utc_now())
+    if outcome is not None:
+        next_at, message = outcome
+        update_ledger(
+            conn, fixture_id, "provider_pending", attempt, error=message,
+            next_attempt_at=next_at, reason_code=ACCEPTED_LOSS_REASON,
+        )
+    return (True, outcome)
 
 
 def _int(value: object) -> int | None:
@@ -3041,6 +3310,9 @@ def main() -> int:
     if not leagues and not explicit_ids:
         raise SystemExit("No leagues or explicit fixture IDs selected")
 
+    if acquire_process_lock() is None:
+        LOG.info("Another stats reconciliation worker owns the shared SQLite spool; exiting")
+        return 0
     conn = source_connection()
     ensure_ledger(conn)
     target_url = os.environ.get("SUPABASE_DB_URL_SESSION") or os.environ.get("SUPABASE_DB_URL")
@@ -3196,10 +3468,20 @@ def main() -> int:
                         report["projection_failures"].append({"fixture_id": fixture_id, "error": str(projection_exc)[-4000:]})
                         report["failed"].append({"fixture_id": fixture_id, "stage": "projection", "error": str(projection_exc)[-4000:]})
                 continue
-            terminal_sparse = stable_provider_sparse_assessment(assessment, stable_fetch_count)
+            with closing(psycopg2.connect(target_url, connect_timeout=20)) as target_conn:
+                accepted_baseline, hold = evaluate_accepted_key_loss(
+                    conn, target_conn, fixture_id, data, assessment, attempt,
+                )
+            if hold is not None:
+                next_at, reason = hold
+                report["provider_pending"].append({"fixture_id": fixture_id, "next_attempt_at": next_at, "reason": reason})
+                continue
+            terminal_sparse = (
+                stable_provider_sparse_assessment(assessment, stable_fetch_count) if not accepted_baseline else None
+            )
             if terminal_sparse is not None:
                 assessment = terminal_sparse
-            elif assessment.status == "provider_sparse":
+            elif not accepted_baseline and assessment.status == "provider_sparse":
                 assessment = replace(
                     assessment,
                     status="provider_pending",
@@ -3249,7 +3531,8 @@ def main() -> int:
                 or (prior_player_count > 0 and assessment.player_stat_count < prior_player_count)
             )
             if (
-                not args.force
+                not accepted_baseline
+                and not args.force
                 and candidate_shrank
                 and prior_normalized_hash != normalized_hash
                 and stable_fetch_count < 2
@@ -3378,6 +3661,12 @@ def main() -> int:
                 report["verified"].append({"fixture_id": fixture_id, "assessment": asdict(assessment), "next_revalidation_at": next_revalidation_at})
         except ProviderFixtureUnavailableError as exc:
             message = str(exc)[-4000:]
+            with closing(psycopg2.connect(target_url, connect_timeout=20)) as target_conn:
+                _, hold = evaluate_accepted_key_loss(conn, target_conn, fixture_id, None, None, attempt)
+            if hold is not None:
+                next_at, reason = hold
+                report["provider_pending"].append({"fixture_id": fixture_id, "next_attempt_at": next_at, "reason": reason})
+                continue
             review_at = mark_provider_unavailable(target_url, conn, fixture_id, attempt, message)
             report["provider_unavailable"].append({"fixture_id": fixture_id, "next_review_at": review_at, "reason": message})
             LOG.warning("Provider returned no fixture for %s; quarantined until %s", fixture_id, review_at)
