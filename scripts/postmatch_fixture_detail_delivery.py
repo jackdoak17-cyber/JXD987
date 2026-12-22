@@ -2120,32 +2120,29 @@ class AcceptedFixtureKeys:
     identity: tuple[int, int, int]
     team_ids: frozenset[int]
     keys: frozenset[tuple[str, int, int, int]]
-    owns_active_facts: bool = True
     home_away: tuple[int, int] | None = None
 
 
 def accepted_fixture_keys(target_conn: Any, fixture_id: int) -> AcceptedFixtureKeys | None:
-    """Compare against current accepted facts, including accepted restorations."""
+    """Compare to every serving fact for a fixture with an accepted snapshot.
+
+    Legacy rows can lack a snapshot ID. They still need the same loss check
+    because replacement of the fixture will also replace those published rows.
+    """
     with target_conn.cursor() as cur:
         cur.execute("""
             select snapshot.id, f.id, f.league_id, f.season_id, f.home_team_id, f.away_team_id,
                    array(select array[t.team_id::bigint, t.type_id::bigint]
                            from public.fixture_statistics t
-                          where t.fixture_id=f.id and t.provider_snapshot_id=snapshot.id
+                          where t.fixture_id=f.id
                             and t.value is not null and t.type_id <> all(%s)),
                    array(select array[p.team_id::bigint, p.player_id::bigint, p.type_id::bigint]
                            from public.fixture_player_statistics p
-                          where p.fixture_id=f.id and p.provider_snapshot_id=snapshot.id
+                          where p.fixture_id=f.id
                             and p.value is not null and p.type_id <> all(%s)),
                    array(select array[l.team_id::bigint, l.player_id::bigint]
                            from public.fixture_players l
-                          where l.fixture_id=f.id and l.provider_snapshot_id=snapshot.id),
-                   not exists (select 1 from public.fixture_statistics t
-                                where t.fixture_id=f.id and t.provider_snapshot_id is distinct from snapshot.id)
-                   and not exists (select 1 from public.fixture_player_statistics p
-                                    where p.fixture_id=f.id and p.provider_snapshot_id is distinct from snapshot.id)
-                   and not exists (select 1 from public.fixture_players l
-                                    where l.fixture_id=f.id and l.provider_snapshot_id is distinct from snapshot.id)
+                          where l.fixture_id=f.id)
               from public.fixtures f
               join public.fixture_detail_delivery_status d on d.fixture_id=f.id
               join public.fixture_detail_snapshots snapshot
@@ -2155,14 +2152,14 @@ def accepted_fixture_keys(target_conn: Any, fixture_id: int) -> AcceptedFixtureK
         row = cur.fetchone()
     if row is None:
         return None
-    snapshot_id, fixture, league, season, home, away, team, player, lineup, owns_active_facts = row
+    snapshot_id, fixture, league, season, home, away, team, player, lineup = row
     keys = {("team", team_id, 0, kind) for team_id, kind in team if team_id is not None}
     keys.update(("player", team_id, player_id, kind)
                 for team_id, player_id, kind in player if team_id is not None and player_id is not None)
     keys.update(("lineup", team_id, player_id, 0)
                 for team_id, player_id in lineup if team_id is not None and player_id is not None)
     return AcceptedFixtureKeys(
-        snapshot_id, (fixture, league, season), frozenset({home, away}), frozenset(keys), owns_active_facts, (home, away),
+        snapshot_id, (fixture, league, season), frozenset({home, away}), frozenset(keys), (home, away),
     )
 
 
@@ -2302,7 +2299,7 @@ def evaluate_accepted_key_loss(
         return (False, None)
     provider_keys = (
         provider_fixture_keys(data, accepted)
-        if (accepted.owns_active_facts and data is not None and assessment is not None
+        if (data is not None and assessment is not None
             and assessment.status in {"ready", "provider_sparse"}) else None
     )
     outcome = accepted_key_recheck(conn, fixture_id, accepted, provider_keys, utc_now())
