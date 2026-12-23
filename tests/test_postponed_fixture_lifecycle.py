@@ -1247,6 +1247,53 @@ def test_core_batch_preserves_normal_results_and_withholds_only_recovery(replay)
     assert rows[1]["home_score"] == 2  # No mutation of source evidence.
 
 
+@pytest.mark.parametrize(("status", "corroborated", "expected_score"), [
+    ("FT", True, 1),
+    ("FT", False, None),
+    ("POST", False, None),
+])
+def test_source_generation_matches_the_reviewed_postponement_write(replay, status, corroborated, expected_score):
+    from datetime import timedelta
+    from psycopg2.extras import Json
+    from scripts import fixture_source_generation as source
+
+    fixture_id = 19728248
+    provider = payload(fixture_id=fixture_id)
+    provider["scores"][1]["score"]["goals"] = 1
+    for score in provider["scores"]:
+        score["fixture_id"] = fixture_id
+    replay.discover(provider)
+    replay.quarantine(fixture_id)
+    now = datetime.now(timezone.utc)
+    if corroborated:
+        replay.sql("""insert into fixture_detail_snapshots
+              (fixture_id,payload_hash,payload,fetched_at,last_seen_at)
+              values (%s,'first',%s,%s,%s)""",
+                   (fixture_id, Json(provider), now - timedelta(minutes=5), now - timedelta(minutes=2)))
+    incoming = {
+        "id": fixture_id, "league_id": 8, "season_id": 10, "starting_at": source.instant(provider["starting_at"]),
+        "status": status, "status_code": status, "home_team_id": 101, "away_team_id": 202,
+        "home_score": 1, "away_score": 1,
+    }
+    evidence = {
+        "version": 1, "complete": True, "time_basis": "UTC", "leagues": [8],
+        "requested_start": "2026-10-09", "requested_end": "2026-10-10",
+        "started_at": (now - timedelta(seconds=20)).isoformat(), "completed_at": now.isoformat(),
+        "fixture_ids": [fixture_id], "collections": [{
+            "requested_start": "2026-10-09", "requested_end": "2026-10-10",
+            "page_count": 1, "rows": 1, "complete": True,
+        }],
+    }
+    with replay.conn, replay.conn.cursor() as cur:
+        source.lock_source_writes(cur)
+        expected_writes = upsert_fixture_core(replay.conn, [incoming], defer_commit=True)
+        cur.execute("select home_score,away_score from fixtures where id=%s", (fixture_id,))
+        assert cur.fetchone() == (expected_score, expected_score)
+        generation = source.build_generation(cur, evidence, expected_writes, "primary", now=now)
+    assert generation["export"] == {"complete": True, "rows": 1, "readback_rows": 1}
+    assert incoming["home_score"] == 1
+
+
 @pytest.mark.parametrize("invalid", ["decimal_team", "foreign_lineup", "decimal_stat_type"])
 def test_recovery_requires_exact_detail_identities(replay, invalid):
     replay.discover(payload())
@@ -1303,9 +1350,9 @@ def test_persistent_provider_identity_gap_keeps_valid_updates_and_recovers_autom
         with replay.conn, replay.conn.cursor() as cur:
             source.lock_source_writes(cur)
             core_rows, _ = source.core_snapshot(schedule)
-            upsert_fixture_core(replay.conn, core_rows, defer_commit=True)
+            expected_writes = upsert_fixture_core(replay.conn, core_rows, defer_commit=True)
             generation = source.build_generation(
-                cur, evidence, schedule, "primary", now=now, pending_identities=pending,
+                cur, evidence, expected_writes, "primary", now=now, pending_identities=pending,
             )
             source.record_generation(cur, generation)
         with replay.conn.cursor() as cur:

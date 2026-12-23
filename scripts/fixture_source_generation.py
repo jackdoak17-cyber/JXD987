@@ -323,14 +323,14 @@ def verify_pending_reconciliation(cur, proof, exported, pending, current):
                 raise ValueError("a fixture past kickoff needs an earlier pending identity receipt")
 
 
-def build_generation(cur, proof: dict[str, Any], exported: list[dict[str, Any]], source_kind: str,
+def build_generation(cur, proof: dict[str, Any], expected_writes: list[dict[str, Any]], source_kind: str,
                      *, now: datetime | None = None, runtime_release: str = "",
                      pending_identities: list | None = None) -> dict[str, Any]:
     validate_retrieval(proof)
     if source_kind not in SOURCE_JOB_IDS:
         raise ValueError("unknown fixture source kind")
     provider_ids = set(proof["fixture_ids"])
-    expected, _ = core_snapshot(exported)
+    expected, _ = core_snapshot(expected_writes)
     pending = pending_identity_rows(
         pending_identities or [], proof["requested_start"], proof["requested_end"], proof["leagues"],
     )
@@ -344,16 +344,6 @@ def build_generation(cur, proof: dict[str, Any], exported: list[dict[str, Any]],
         cur.execute("select id from public.fixtures where id = any(%s)", (sorted(pending_ids),))
         if cur.fetchall():
             raise ValueError("pending identity collides with a canonical fixture")
-    # The existing quarantine-safe exporter intentionally withholds full-time
-    # scores for postponed/recovering matches. Check the same declared policy.
-    cur.execute("""select fixture_id from public.fixture_stats_quality_exclusions
-                   where fixture_id = any(%s) and exclusion_type = 'provider_unavailable'
-                     and upper(coalesce(evidence->>'provider_status','')) in ('POST','POSTP','POSTPONED')""",
-                (sorted(provider_ids),))
-    recovering = {row[0] for row in cur.fetchall()}
-    for row in expected:
-        if row["id"] in recovering or {str(row.get(key) or "").upper() for key in ("status", "status_code")} & {"POST", "POSTP", "POSTPONED"}:
-            row["home_score"] = row["away_score"] = None
     rows = read_source(cur, proof["requested_start"], proof["requested_end"], proof["leagues"])
     actual, digest = core_snapshot([*rows, *pending])
     observed = {row["id"]: row for row in actual}

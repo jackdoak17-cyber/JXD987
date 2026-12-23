@@ -1126,13 +1126,13 @@ def confirmed_postponement_score(cur, fixture, quarantine_checked_at) -> bool:
     return True
 
 
-def upsert_fixture_core(target_conn, rows: Sequence[Dict], *, defer_commit: bool = False) -> None:
-    """Discovery updates identity/status, but cannot certify quarantined results."""
+def upsert_fixture_core(target_conn, rows: Sequence[Dict], *, defer_commit: bool = False) -> list[Dict]:
+    """Write fixture core rows and return the expected values after the score guard."""
     from psycopg2 import sql
     from psycopg2.extras import Json, execute_values
 
     if not rows:
-        return
+        return []
     try:
         with target_conn.cursor() as cur:
             revision_contexts = begin_core_revision(cur)
@@ -1203,6 +1203,7 @@ def upsert_fixture_core(target_conn, rows: Sequence[Dict], *, defer_commit: bool
             finish_core_revision(cur, revision_contexts, expected_writes, "fixture_core_export")
         if not defer_commit:
             target_conn.commit()
+        return expected_writes
     except Exception:
         if not defer_commit:
             target_conn.rollback()
@@ -2148,17 +2149,17 @@ def main():
             with closing(psycopg2.connect(SUPABASE_DB_URL, connect_timeout=20)) as source_conn:
                 with source_conn, source_conn.cursor() as cur:
                     cur.execute("set transaction read only")
-                    cur.execute("set local statement_timeout = '20s'")
+                    cur.execute("set local transaction_timeout = '8s'")
                     observed = read_source(cur, source_retrieval["requested_start"],
                                            source_retrieval["requested_end"], source_retrieval["leagues"])
                 confirmed = confirm_window_exits(source_retrieval, observed, fetch_exit_fixture)
                 with source_conn, source_conn.cursor() as cur:
-                    cur.execute("set local statement_timeout = '20s'")
+                    cur.execute("set local transaction_timeout = '8s'")
                     cur.execute("set local lock_timeout = '5s'")
                     lock_source_writes(cur)
                     apply_window_exits(cur, confirmed)
-                    upsert_fixture_core(source_conn, core_rows, defer_commit=True)
-                    generation = build_generation(cur, source_retrieval, fixtures, args.source_generation_kind,
+                    expected_writes = upsert_fixture_core(source_conn, core_rows, defer_commit=True)
+                    generation = build_generation(cur, source_retrieval, expected_writes, args.source_generation_kind,
                                                   runtime_release=os.environ.get("FIXTURE_SOURCE_RUNTIME_RELEASE", ""),
                                                   pending_identities=pending_identities)
                     generation["confirmed_window_exits"] = confirmed
