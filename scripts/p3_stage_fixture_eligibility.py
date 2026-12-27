@@ -9,12 +9,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from jxd.db import get_engine, get_session
-from scripts.p3_identity_isolation import certify as certify_p3_isolation
-from scripts.sync_odds import (NEAR_KICKOFF_HOURS, load_fixtures,
+from scripts.p3_identity_isolation import certify as certify_p3_isolation, event_date_accepted
+from scripts.sync_odds import (load_fixtures,
                                p3_eligibility_snapshot, p3_scope_starts,
                                select_p3_source_fixtures)
-
-MAX_EVENT_SCHEDULE_DELTA = timedelta(hours=NEAR_KICKOFF_HOURS)
 
 
 def event_dates_match_source(report: dict, scope: dict) -> bool:
@@ -48,7 +46,7 @@ def event_dates_match_source(report: dict, scope: dict) -> bool:
             event_dt = datetime.fromisoformat(str(event["date"]).replace("Z", "+00:00"))
             if source_dt.tzinfo is None or event_dt.tzinfo is None:
                 return False
-            if abs(source_dt - event_dt) > MAX_EVENT_SCHEDULE_DELTA:
+            if not event_date_accepted(row, source_dt.astimezone(timezone.utc), event_dt.astimezone(timezone.utc)):
                 return False
         except (KeyError, TypeError, ValueError):
             return False

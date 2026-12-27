@@ -31,6 +31,13 @@ def write_report_atomic(path: Path, report: dict[str, Any]) -> None:
         temp_path.unlink(missing_ok=True)
 
 
+def write_rejected_report(path: Path, report: dict[str, Any], reason: str) -> Path:
+    """Keep the latest refused report for diagnosis, under a name no stage reuses."""
+    rejected = path.with_name(f"{path.stem}.rejected{path.suffix}")
+    write_report_atomic(rejected, {**report, "rejected": True, "rejection_reason": reason})
+    return rejected
+
+
 def archive_failed_report(path: Path) -> Path | None:
     """Fail closed after a fetch error while retaining the prior report for audit."""
     if not path.exists():

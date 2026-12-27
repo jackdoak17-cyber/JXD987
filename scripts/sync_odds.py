@@ -33,10 +33,11 @@ from jxd.db import get_engine, get_session
 from jxd.models import Base
 from jxd.odds_api_client import OddsApiClient, OddsApiError
 from scripts.odds_provider_run_metrics import summarize_fetch, write_run_metric
-from scripts.p3_report_handoff import write_report_atomic
+from scripts.p3_report_handoff import write_rejected_report, write_report_atomic
 from scripts.fixture_placeholder_policy import POLICY_VERSION, MAX_PENDING_REFRESH_AGE, expected_unresolved_placeholder, resolved_provider_identity
 from scripts.export_to_supabase import extract_half_time_scores
-from scripts.p3_identity_isolation import POLICY_VERSION as P3_ISOLATION_POLICY_VERSION, certify as certify_p3_isolation, scope_sha256
+from scripts.p3_identity_isolation import (POLICY_VERSION as P3_ISOLATION_POLICY_VERSION, SAME_DAY_KICKOFF_RULE,
+                                           certify as certify_p3_isolation, same_day_unannounced, scope_sha256)
 from scripts.odds_quote_verification import (
     is_verifiable_quote_row,
     observation_from_row,
@@ -1614,6 +1615,7 @@ def fetch_league_odds_payload(
     odds_response_by_event_id: Dict[int, Dict[str, object]] = {}
     provider_event_probe_by_fixture: Dict[int, Dict[str, object]] = {}
     stale_event_candidates_by_fixture: Dict[int, List[Dict[str, object]]] = {}
+    same_day_kickoff_fixture_ids: Set[int] = set()
     aliases_by_event_id: Dict[int, Set[str]] = {}
 
     try:
@@ -1706,7 +1708,8 @@ def fetch_league_odds_payload(
                             or score_name_match(str(event.get("away") or ""), candidate.get("away_alias") or []) < EXACT_TEAM_SCORE):
                         continue
                     stale_event_candidates_by_fixture.setdefault(int(candidate["fixture_id"]), []).append(
-                        {"event_id": event_id, "date": event.get("date"), "home": event.get("home"), "away": event.get("away")}
+                        {"event_id": event_id, "date": event.get("date"), "home": event.get("home"),
+                         "away": event.get("away"), "status": event.get("status")}
                     )
                 if len(result.unmatched_samples) < 20:
                     result.unmatched_samples.append(
@@ -1853,6 +1856,17 @@ def fetch_league_odds_payload(
                     "matched_event_ids": sorted(set(matched_probe_event_ids)),
                     "aliases": fixture_probe_aliases,
                 }
+
+            # Decide only after the day lookup, so a second event is visible.
+            for fixture in league_fixtures:
+                fixture_id = int(fixture["fixture_id"])
+                if event_candidates_by_fixture.get(fixture_id) or fixture_id not in provider_event_probe_by_fixture:
+                    continue
+                event = same_day_event_for_unannounced_kickoff(fixture, stale_event_candidates_by_fixture)
+                if event is not None:
+                    event_candidates_by_fixture[fixture_id] = [event]
+                    event_to_fixture[int(event["event_id"])] = fixture_id
+                    same_day_kickoff_fixture_ids.add(fixture_id)
 
         result.events_returned = len(result.raw_events)
 
@@ -2071,6 +2085,7 @@ def fetch_league_odds_payload(
                     "odds_response_status": selected["odds_response_status"],
                     "supported_moneyline_bookmakers": selected["supported_moneyline_bookmakers"],
                     "moneyline_sides_by_bookmaker": selected["moneyline_sides_by_bookmaker"],
+                    **({"kickoff_rule": SAME_DAY_KICKOFF_RULE} if fixture_id in same_day_kickoff_fixture_ids else {}),
                 }
             )
         result.fixtures_with_odds_payload = len(
@@ -2177,6 +2192,36 @@ def authoritative_event_date_match(event_dt: Optional[datetime], fixture: Dict[s
     if source_dt is None:
         return True
     return event_dt is not None and abs((source_dt - event_dt).total_seconds()) <= NEAR_KICKOFF_HOURS * 3600
+
+
+def same_day_event_for_unannounced_kickoff(
+    fixture: Dict[str, object],
+    stale_candidates_by_fixture: Dict[int, List[Dict[str, object]]],
+) -> Optional[Dict[str, object]]:
+    """Return the one provider event that must be this fixture, or None.
+
+    P3 holds every event to three hours from kickoff. A fixture stored at
+    00:00 UTC has no announced time, so that check rejects its real event.
+    Candidates already score as exact for both teams, home and away, and
+    are within 72 hours. Accept only a sole candidate, on the same UTC date,
+    still pending, that no other fixture could also claim.
+    """
+    source_dt = fixture.get("source_match_starting_at")
+    candidates = stale_candidates_by_fixture.get(int(fixture["fixture_id"]), [])
+    if not isinstance(source_dt, datetime) or len(candidates) != 1:
+        return None
+    if (str(fixture.get("status") or "").upper() != "NS"
+            or fixture.get("home_score") is not None or fixture.get("away_score") is not None):
+        return None
+    event = candidates[0]
+    if str(event.get("status") or "").strip().lower() != "pending":
+        return None
+    claims = sum(other["event_id"] == event["event_id"]
+                 for others in stale_candidates_by_fixture.values() for other in others)
+    event_dt = datetime.fromisoformat(str(event["date"]).replace("Z", "+00:00")).astimezone(timezone.utc)
+    if claims != 1 or not same_day_unannounced(source_dt, event_dt):
+        return None
+    return event
 
 
 def match_event_to_fixture(event: Dict[str, object], fixtures: List[Dict[str, object]]) -> Optional[Dict[str, object]]:
@@ -4571,6 +4616,12 @@ def main() -> None:
             except (OSError, TypeError, ValueError) as exc:
                 if stage_writer is not None:
                     stage_writer.abort()
+                unresolved = [row["fixture_id"] for row in moneyline_coverage if row["matching_status"] != "matched"]
+                log.error("P3 refused: unmatched_fixtures=%s ids=%s", len(unresolved), unresolved[:25])
+                try:
+                    write_rejected_report(Path(args.report_out), report, str(exc))
+                except OSError as write_error:
+                    log.warning("Could not keep the refused P3 report: %s", write_error)
                 raise SystemExit(f"P3 identity isolation refused: {exc}") from exc
             report["identity_isolation_conflicts"] = p3_isolation_conflicts
         write_report_atomic(Path(args.report_out), report)
