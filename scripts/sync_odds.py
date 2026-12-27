@@ -1793,6 +1793,7 @@ def fetch_league_odds_payload(
                 probe_from = probe_start.isoformat() + "Z"
                 probe_to = probe_end.isoformat() + "Z"
                 fixture_probe_events: Dict[int, Dict[str, object]] = {}
+                contradicted_event_ids: Set[int] = set()
                 fixture_probe_aliases: Dict[str, Dict[str, object]] = {}
                 for odds_league in odds_leagues:
                     probe_key = (odds_league, probe_from)
@@ -1835,14 +1836,18 @@ def fetch_league_odds_payload(
                         if not isinstance(event, dict) or event.get("id") is None:
                             continue
                         event_id = int(event["id"])
-                        fixture_probe_events.setdefault(event_id, event)
+                        if not same_provider_event(fixture_probe_events.setdefault(event_id, event), event):
+                            contradicted_event_ids.add(event_id)
                         aliases_by_event_id.setdefault(event_id, set()).add(odds_league)
                         if event_id not in events_by_id:
                             events_by_id[event_id] = event
                             result.raw_events.append(event)
                         register_event(event)
 
-                day_events_by_fixture[fixture_id] = fixture_probe_events
+                day_events_by_fixture[fixture_id] = {
+                    event_id: event for event_id, event in fixture_probe_events.items()
+                    if event_id not in contradicted_event_ids
+                }
                 probe_event_ids = set(fixture_probe_events)
                 matched_probe_event_ids = [
                     int(candidate["event_id"])
@@ -2208,7 +2213,7 @@ def attach_league_team_names(session, fixtures: List[Dict[str, object]]) -> None
         """
     ))
     for league_id, name in rows:
-        if name:
+        if name and league_id is not None:
             names.setdefault(int(league_id), []).append(str(name))
     for fixture in fixtures:
         fixture["league_team_names"] = names.get(int(fixture["league_id"]), [])
@@ -2219,7 +2224,9 @@ def names_closest_team(event_name: str, team_name: str, league_team_names: List[
 
     score_name_match gives "Dundee United" an exact score for Dundee, which is
     safe only beside a close kickoff. Here every other team in the league that
-    also scores exact must be a clearly worse fit for the whole name.
+    also scores exact must be a clearly worse fit for the whole name. When a
+    longer team name contains this one, as with Dundee, extra words such as
+    "Utd" may mean the other club, so the whole name must be the same.
     """
     def core(value: str) -> List[str]:
         return [token for token in normalize_name_tokens(value.replace("&", "and")) if token not in TEAM_TOKEN_DROP]
@@ -2233,11 +2240,29 @@ def names_closest_team(event_name: str, team_name: str, league_team_names: List[
                 difflib.SequenceMatcher(None, normalize_name(event_name), normalize_name(team)).ratio()),
         )
 
+    own_tokens = core(team_name)
+    if (any(set(own_tokens) < set(core(rival)) for rival in league_team_names)
+            and core(event_name) != own_tokens):
+        return False
     own_fit = fit(team_name)
     return team_name in league_team_names and all(
         score_name_match(event_name, team_aliases(rival)) < EXACT_TEAM_SCORE or fit(rival) < own_fit
         for rival in league_team_names if rival != team_name
     )
+
+
+def same_provider_event(first: Dict[str, object], second: Dict[str, object]) -> bool:
+    """Whether two provider observations agree on teams, status and time."""
+    def instant(value: object) -> Optional[datetime]:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
+
+    return (all(first.get(key) == second.get(key) for key in ("home", "away", "status"))
+            and instant(first.get("date")) is not None
+            and instant(first.get("date")) == instant(second.get("date")))
 
 
 def same_day_event_for_unannounced_kickoff(
@@ -2265,7 +2290,7 @@ def same_day_event_for_unannounced_kickoff(
     event = candidates[0]
     confirmed = day_events.get(int(event["event_id"])) or {}
     if (str(event.get("status") or "").strip().lower() != "pending"
-            or any(confirmed.get(key) != event.get(key) for key in ("home", "away", "date", "status"))):
+            or not same_provider_event(confirmed, event)):
         return None
     if not all(names_closest_team(str(event.get(side) or ""), str(fixture.get(f"{side}_team_name") or ""),
                                   fixture.get("league_team_names") or []) for side in ("home", "away")):

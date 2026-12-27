@@ -55,7 +55,7 @@ class FakeProvider:
             return self.bulk
         if self.fail_day:
             raise RuntimeError("provider unavailable")
-        return [row for row in self.day if row["date"][:10] == params["from"][:10]]
+        return [row for row in self.day if (row["date"] or "")[:10] in (params["from"][:10], "", "soon")]
 
 
 def fetch(fixtures, provider):
@@ -128,6 +128,7 @@ def test_similar_club_names_claimed_twice_are_refused(first, second):
 
 
 SCOTLAND = ["Dundee", "Dundee United", "Hibernian", "St. Mirren", "St. Johnstone"]
+FRANCE = ["Paris", "Paris Saint Germain", "Lens"]
 SPAIN = ["Espanyol", "FC Barcelona", "Getafe", "Real Madrid", "Atlético de Madrid"]
 TURKEY = ["İstanbul Başakşehir", "Fenerbahçe", "Beşiktaş", "Göztepe"]
 
@@ -135,6 +136,9 @@ TURKEY = ["İstanbul Başakşehir", "Fenerbahçe", "Beşiktaş", "Göztepe"]
 @pytest.mark.parametrize("teams,home,away,event_home,event_away", [
     (SCOTLAND, "Dundee", "Hibernian", "Dundee United", "Hibernian"),
     (SCOTLAND, "Hibernian", "Dundee", "Hibernian", "Dundee United"),
+    (SCOTLAND, "Dundee", "Hibernian", "Dundee Utd", "Hibernian"),
+    (SCOTLAND, "Dundee", "Hibernian", "Dundee U", "Hibernian"),
+    (FRANCE, "Paris", "Lens", "Paris SG", "RC Lens"),
     (SCOTLAND, "St. Mirren", "Hibernian", "St. Johnstone FC", "Hibernian"),
     (SPAIN, "FC Barcelona", "Getafe", "Espanyol Barcelona", "Getafe"),
     (SPAIN, "Real Madrid", "Getafe", "Atletico Madrid", "Getafe"),
@@ -150,6 +154,8 @@ def test_another_clubs_event_is_refused_when_its_own_fixture_is_not_in_scope(tea
 @pytest.mark.parametrize("teams,home,away,event_home,event_away", [
     (SCOTLAND, "Dundee", "Hibernian", "Dundee FC", "Hibernian"),
     (SCOTLAND, "Dundee United", "St. Mirren", "Dundee United", "St Mirren FC"),
+    (FRANCE, "Paris", "Lens", "Paris FC", "RC Lens"),
+    (FRANCE, "Paris Saint Germain", "Lens", "Paris Saint-Germain", "RC Lens"),
     (SPAIN, "Espanyol", "Getafe", "Espanyol Barcelona", "Getafe"),
     (SPAIN, "Atlético de Madrid", "FC Barcelona", "Atletico Madrid", "FC Barcelona"),
     (TURKEY, "Fenerbahçe", "Göztepe", "Fenerbahce Istanbul", "Goztepe"),
@@ -175,6 +181,47 @@ def test_day_lookup_must_confirm_the_event(name, day):
     provider = FakeProvider([event()], day=day)
     assert statuses(fetch([fixture()], provider)) == {1: "identity_conflict"}, name
     assert provider.odds_requests == []
+
+
+@pytest.mark.parametrize("first,second", [("pending", "cancelled"), ("cancelled", "pending")])
+def test_league_feeds_that_disagree_are_refused_in_either_order(first, second):
+    class TwoFeeds(FakeProvider):
+        def request(self, endpoint, params):
+            if endpoint == "events" and "status" not in params:
+                return [event(status=first if params["league"] == "usa-mls" else second)]
+            return super().request(endpoint, params)
+
+    provider = TwoFeeds([event()])
+    with patch("scripts.sync_odds.OddsApiClient", return_value=provider):
+        result = fetch_league_odds_payload(
+            462, ["usa-mls", "usa-mls-playoffs"], [fixture()], "football", 0, 14, ["Unibet"], 0)
+    assert statuses(result) == {1: "identity_conflict"}
+    assert provider.odds_requests == []
+
+
+def test_an_event_listed_by_one_of_two_feeds_is_accepted():
+    class OneFeed(FakeProvider):
+        def request(self, endpoint, params):
+            if endpoint == "events" and params["league"] != "usa-mls":
+                return []
+            return super().request(endpoint, params)
+
+    with patch("scripts.sync_odds.OddsApiClient", return_value=OneFeed([event()])):
+        result = fetch_league_odds_payload(
+            462, ["usa-mls", "usa-mls-playoffs"], [fixture()], "football", 0, 14, ["Unibet"], 0)
+    assert statuses(result) == {1: "matched"}
+
+
+@pytest.mark.parametrize("date", ["2027-01-10T18:00:00+00:00", "2027-01-10T18:00:00.000Z", "2027-01-10T19:00:00+01:00"])
+def test_the_same_time_written_differently_confirms_the_event(date):
+    assert statuses(fetch([fixture()], FakeProvider([event()], day=[event(date=date)]))) == {1: "matched"}
+
+
+@pytest.mark.parametrize("date", [None, "", "soon", "2027-01-10T18:00:00"])
+def test_an_unreadable_day_time_is_refused_without_failing_the_league(date):
+    result = fetch([fixture()], FakeProvider([event()], day=[event(date="2027-01-10T18:00:00Z") | {"date": date}]))
+    assert result.error is None
+    assert statuses(result) == {1: "identity_conflict"}
 
 
 def test_failed_day_lookup_cannot_use_the_rule():
@@ -345,6 +392,8 @@ def run_p3(tmp_path, monkeypatch, start, events):
         Fixture(id=fixture_id, league_id=462, starting_at=starts[fixture_id], status="NS", status_code="NS",
                 home_team_id=home, away_team_id=away, extra={"placeholder": False})
         for fixture_id, home, away in [(1, 1, 2), (2, 3, 4), (3, 5, 6)]])
+    # An unrelated record with no league must not stop the run.
+    session.add(Fixture(id=99, league_id=None, starting_at=start, home_team_id=1, away_team_id=2))
     session.commit()
 
     now = datetime.now(timezone.utc)
