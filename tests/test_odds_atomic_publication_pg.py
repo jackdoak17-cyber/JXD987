@@ -490,6 +490,90 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         self.assertEqual(self.identities(), ("2.0", "2.0", "2.0"))
         self.assertTrue((self.spool / "pending" / "p2-test.json").exists())
 
+    def publish_same_day_match(self, prices: dict[int, list[tuple]]) -> None:
+        """Publish fixture 1001, matched by the same-day rule, through the real P3 checks."""
+        from scripts.p3_identity_isolation import scope_sha256
+        from tests.test_p3_same_day_kickoff import FakeProvider, certified, event, fetch, fixture
+
+        day = (datetime.now(timezone.utc) + timedelta(days=5)).replace(hour=0, minute=0, second=0, microsecond=0)
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("update public.fixtures set starting_at=%s where id=1001", (day.replace(tzinfo=None),))
+        with sqlite3.connect(self.sqlite_db) as source:
+            source.execute("update fixtures set starting_at=? where id=1001", (day.isoformat(),))
+        header = self.csv_path.read_text().splitlines()[0]
+
+        rows = fetch([fixture(1001, start=day.replace(tzinfo=None), league_id=384)],
+                     FakeProvider([event(date=day.replace(hour=18).isoformat())])).moneyline_coverage
+        for row in rows:
+            row["league_id"] = 384
+        self.assertEqual(rows[0]["kickoff_rule"], "same_day_time_unannounced")
+        report, scope, _ = certified(rows, {"1001": day.isoformat()})
+        now = datetime.now(timezone.utc).isoformat()
+        scope["observed_at"] = report["generated_at"] = now
+        report.update(canonical_scope_sha256=scope_sha256(scope), identity_isolation_conflicts=[])
+        paths = {name: self.root / f"{name}.json" for name in ("report", "scope", "retry")}
+        paths["report"].write_text(json.dumps(report))
+        paths["scope"].write_text(json.dumps(scope))
+        paths["retry"].write_text(json.dumps(
+            {"version": 1, "generated_at": now, "active_fixture_ids": [], "retry": None}))
+        self.csv_path.write_text("\n".join([header] + [
+            f"{fixture_id},2,moneyline,{key},,{price},100,{kind},{who},{SOURCE_NEW}"
+            for fixture_id, quotes in prices.items() for key, price, kind, who in quotes]) + "\n")
+        context = AtomicOddsPublication("p3", self.url, self.sqlite_db, [384], self.spool)
+        try:
+            with patch.object(AtomicOddsPublication, "verify_writer_fd"), patch.object(
+                    AtomicOddsPublication, "release_p3_writer_lock"):
+                context.prepare()
+            with patch.dict(os.environ, {
+                "ODDS_SYNC_REPORT_PATH": str(paths["report"]),
+                "ODDS_P3_SOURCE_SCOPE_REPORT": str(paths["scope"]),
+                "ODDS_P3_ACTIVE_RETRY_REPORT": str(paths["retry"]),
+            }):
+                stage_and_upsert(self.url, self.csv_path, "test", [384], 0, 14, ["moneyline"],
+                                 False, None, None, True, atomic_context=context)
+            context.mark_committed()
+            context.finalize()
+        finally:
+            context.close()
+
+    def stored(self, table: str, fixture_id: int) -> list[tuple]:
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute(f"select selection_key, price_decimal::text from public.{table} "
+                        "where fixture_id=%s order by selection_key", (fixture_id,))
+            return cur.fetchall()
+
+    QUOTES = [("home", "2.5", "team", 11), ("draw", "3.2", "draw", 0), ("away", "2.9", "team", 22)]
+    PUBLISHED = [("away", "2.9"), ("draw", "3.2"), ("home", "2.5")]
+
+    def test_p3_publishes_prices_for_a_same_day_match(self) -> None:
+        self.observation()
+        self.publish_same_day_match({1001: self.QUOTES})
+        self.assertEqual(self.stored("odds_outcomes", 1001), self.PUBLISHED)
+        self.assertEqual(self.stored("fixture_delivery_odds", 1001), self.PUBLISHED)
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("select count(*) from public.fixture_odds_identity_observations")
+            self.assertEqual(cur.fetchone()[0], 0)
+
+    def test_p3_unpriced_same_day_match_does_not_block_other_fixtures(self) -> None:
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            for table in ("odds_outcomes", "odds_quote_verifications", "fixture_delivery_odds"):
+                cur.execute(f"delete from public.{table} where fixture_id=1001")
+            cur.execute("insert into public.fixtures(id,league_id,starting_at,status,status_code,home_team_id,away_team_id) "
+                        "values(1002,384,now()+interval '2 days','NS','NS',11,22)")
+            cur.execute("insert into public.fixture_delivery_schedule values(%s,1002,384)", (RELEASE,))
+            self.addCleanup(self.remove_fixture, 1002)
+        with sqlite3.connect(self.sqlite_db) as source:
+            source.execute("insert into fixtures values(1002,384,?)",
+                           ((datetime.now(timezone.utc) + timedelta(days=2)).isoformat(),))
+        self.publish_same_day_match({1002: self.QUOTES})
+        self.assertEqual(self.stored("odds_outcomes", 1002), self.PUBLISHED)
+        self.assertEqual(self.stored("fixture_delivery_odds", 1002), self.PUBLISHED)
+        self.assertEqual(self.stored("odds_outcomes", 1001), [])
+
+    def remove_fixture(self, fixture_id: int) -> None:
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("delete from public.fixtures where id=%s", (fixture_id,))
+
     def test_p3_moneyline_guard_blocks_partial_coverage(self) -> None:
         self.observation()
         context = AtomicOddsPublication(
