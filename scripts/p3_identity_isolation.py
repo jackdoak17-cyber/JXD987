@@ -16,7 +16,6 @@ MAX_CONFLICTS = 1
 MAX_SOURCE_AGE = timedelta(minutes=30)
 MAX_REPORT_AGE = timedelta(hours=6)
 MAX_EVENT_DRIFT = timedelta(hours=3)  # config/odds_api_matcher_contract.json
-SAME_DAY_KICKOFF_RULE = "same_day_time_unannounced"
 RECOVERY_CONTRACT_VERSION = 1
 MAX_RECONCILE_IDS = 25
 MAX_FRONTIER_ROWS = 100
@@ -53,15 +52,18 @@ def same_day_unannounced(source_start: datetime, event_start: datetime) -> bool:
         and source_start.date() == event_start.date()
 
 
-def event_date_accepted(row: dict, source_start: datetime, event_start: datetime) -> bool:
+def event_date_accepted(row: dict, source_start: datetime, event_start: datetime, same_day_ids: object) -> bool:
     """Accept a matched event near kickoff, or the recorded same-day exception.
 
-    The matcher records the exception only for a sole candidate event. Its
-    dates and single candidate are checked again here, not taken on trust.
+    The report lists the fixtures matched by that exception. Their dates,
+    event status and single candidate are checked again here. The list is kept
+    out of the fixture rows because the coverage validator rejects a fixture
+    whose P3 and P2 rows differ in any field.
     """
     if abs(event_start - source_start) <= MAX_EVENT_DRIFT:
         return True
-    return (row.get("kickoff_rule") == SAME_DAY_KICKOFF_RULE
+    return (isinstance(same_day_ids, list) and row.get("fixture_id") in same_day_ids
+            and str(row["event"].get("status") or "").strip().lower() == "pending"
             and row.get("candidate_event_ids") == [row.get("event_id")]
             and same_day_unannounced(source_start, event_start))
 
@@ -240,7 +242,8 @@ def certify(report: dict, scope: dict, now: datetime) -> list[dict]:
             if (not isinstance(event, dict) or type(row.get("event_id")) is not int
                     or row.get("odds_response_status") not in {"received", "empty"}):
                 raise ValueError("P3 matched event identity is incomplete")
-            if not event_date_accepted(row, _instant(kickoffs[str(fixture_id)]), _instant(event.get("date"))):
+            if not event_date_accepted(row, _instant(kickoffs[str(fixture_id)]), _instant(event.get("date")),
+                                       report.get("same_day_kickoff_fixture_ids")):
                 raise ValueError("P3 matched event has the wrong date")
             matched_count += 1
             continue

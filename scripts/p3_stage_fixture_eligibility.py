@@ -46,7 +46,8 @@ def event_dates_match_source(report: dict, scope: dict) -> bool:
             event_dt = datetime.fromisoformat(str(event["date"]).replace("Z", "+00:00"))
             if source_dt.tzinfo is None or event_dt.tzinfo is None:
                 return False
-            if not event_date_accepted(row, source_dt.astimezone(timezone.utc), event_dt.astimezone(timezone.utc)):
+            if not event_date_accepted(row, source_dt.astimezone(timezone.utc), event_dt.astimezone(timezone.utc),
+                                       report.get("same_day_kickoff_fixture_ids")):
                 return False
         except (KeyError, TypeError, ValueError):
             return False

@@ -17,7 +17,7 @@ from scripts.p3_identity_isolation import POLICY_VERSION, certify, scope_sha256
 from scripts.p3_report_handoff import write_rejected_report
 from scripts.p3_stage_fixture_eligibility import event_dates_match_source
 from scripts.sync_odds import fetch_league_odds_payload, match_event_to_fixture, team_aliases
-from scripts.validate_moneyline_coverage import classify_provider_evidence
+from scripts.validate_moneyline_coverage import classify_provider_evidence, load_provider_evidence
 
 MIDNIGHT = datetime(2027, 1, 10)
 
@@ -25,7 +25,9 @@ MIDNIGHT = datetime(2027, 1, 10)
 def fixture(fixture_id=1, home="Rio Ave", away="Moreirense", start=MIDNIGHT, status="NS", **extra):
     return {"fixture_id": fixture_id, "league_id": 462, "starting_at": start,
             "source_match_starting_at": start, "status": status, "status_code": status,
-            "home_score": None, "away_score": None, "is_settled": False,
+            "home_score": None, "away_score": None, "home_ht_score": None, "away_ht_score": None,
+            "has_provider_scores": False, "is_settled": False,
+            "home_team_name": home, "away_team_name": away, "league_team_names": [home, away],
             "home_alias": team_aliases(home), "away_alias": team_aliases(away),
             "has_complete_moneyline_odds": False, **extra}
 
@@ -72,11 +74,12 @@ def test_single_same_day_event_is_matched_and_priced(hour):
     assert result.error is None
     row = result.moneyline_coverage[0]
     assert (row["matching_status"], row["event_id"], row["candidate_event_ids"]) == ("matched", 900, [900])
-    assert row["kickoff_rule"] == "same_day_time_unannounced"
+    assert result.same_day_kickoff_fixture_ids == {1}
     assert row["odds_response_status"] == "received"
     assert provider.odds_requests == [900]
     assert result.events_matched == 1
-    assert [record["event_id"] for record in result.odds_records] == [900]
+    # The odds response for this event, and no other, belongs to this fixture.
+    assert [(record["fixture_id"], record["event_id"]) for record in result.odds_records] == [(1, 900)]
 
 
 @pytest.mark.parametrize("name,fixtures,events", [
@@ -87,6 +90,9 @@ def test_single_same_day_event_is_matched_and_priced(hour):
     ("real kickoff, 18 hours out", [fixture(start=datetime(2027, 1, 10, 0, 30))], [event(date="2027-01-10T18:30:00Z")]),
     ("fixture not open", [fixture(status="POSTP")], [event()]),
     ("fixture has a score", [fixture(home_score=0, away_score=0)], [event()]),
+    ("fixture is live by its status code", [fixture(status_code="LIVE")], [event()]),
+    ("fixture has a half-time score", [fixture(home_ht_score=1, away_ht_score=0)], [event()]),
+    ("fixture has provider scores", [fixture(has_provider_scores=True)], [event()]),
     ("event cancelled", [fixture()], [event(status="cancelled")]),
     ("event has no status", [fixture()], [event(status=None)]),
     ("duplicate fixture records", [fixture(1), fixture(2)], [event()]),
@@ -121,6 +127,56 @@ def test_similar_club_names_claimed_twice_are_refused(first, second):
     assert provider.odds_requests == []
 
 
+SCOTLAND = ["Dundee", "Dundee United", "Hibernian", "St. Mirren", "St. Johnstone"]
+SPAIN = ["Espanyol", "FC Barcelona", "Getafe", "Real Madrid", "Atlético de Madrid"]
+TURKEY = ["İstanbul Başakşehir", "Fenerbahçe", "Beşiktaş", "Göztepe"]
+
+
+@pytest.mark.parametrize("teams,home,away,event_home,event_away", [
+    (SCOTLAND, "Dundee", "Hibernian", "Dundee United", "Hibernian"),
+    (SCOTLAND, "Hibernian", "Dundee", "Hibernian", "Dundee United"),
+    (SCOTLAND, "St. Mirren", "Hibernian", "St. Johnstone FC", "Hibernian"),
+    (SPAIN, "FC Barcelona", "Getafe", "Espanyol Barcelona", "Getafe"),
+    (SPAIN, "Real Madrid", "Getafe", "Atletico Madrid", "Getafe"),
+    (TURKEY, "İstanbul Başakşehir", "Göztepe", "Fenerbahce Istanbul", "Goztepe"),
+])
+def test_another_clubs_event_is_refused_when_its_own_fixture_is_not_in_scope(teams, home, away, event_home, event_away):
+    provider = FakeProvider([event(home=event_home, away=event_away)])
+    result = fetch([fixture(1, home, away, league_team_names=teams)], provider)
+    assert statuses(result) == {1: "identity_conflict"}
+    assert provider.odds_requests == []
+
+
+@pytest.mark.parametrize("teams,home,away,event_home,event_away", [
+    (SCOTLAND, "Dundee", "Hibernian", "Dundee FC", "Hibernian"),
+    (SCOTLAND, "Dundee United", "St. Mirren", "Dundee United", "St Mirren FC"),
+    (SPAIN, "Espanyol", "Getafe", "Espanyol Barcelona", "Getafe"),
+    (SPAIN, "Atlético de Madrid", "FC Barcelona", "Atletico Madrid", "FC Barcelona"),
+    (TURKEY, "Fenerbahçe", "Göztepe", "Fenerbahce Istanbul", "Goztepe"),
+])
+def test_a_clubs_own_event_is_accepted_beside_similar_names(teams, home, away, event_home, event_away):
+    provider = FakeProvider([event(home=event_home, away=event_away)])
+    assert statuses(fetch([fixture(1, home, away, league_team_names=teams)], provider)) == {1: "matched"}
+
+
+def test_rule_needs_the_league_team_list():
+    without = fixture()
+    del without["league_team_names"]
+    assert statuses(fetch([without], FakeProvider([event()]))) == {1: "identity_conflict"}
+
+
+@pytest.mark.parametrize("name,day", [
+    ("cancelled", [event(status="cancelled")]),
+    ("not listed", []),
+    ("moved to another time", [event(date="2027-01-10T21:00:00Z")]),
+    ("different team", [event(home="Porto")]),
+])
+def test_day_lookup_must_confirm_the_event(name, day):
+    provider = FakeProvider([event()], day=day)
+    assert statuses(fetch([fixture()], provider)) == {1: "identity_conflict"}, name
+    assert provider.odds_requests == []
+
+
 def test_failed_day_lookup_cannot_use_the_rule():
     result = fetch([fixture()], FakeProvider([event()], fail_day=True))
     assert result.error is not None
@@ -134,16 +190,16 @@ def test_day_lookup_can_reveal_a_second_event():
 
 def test_real_midnight_kickoff_uses_the_normal_rule():
     result = fetch([fixture()], FakeProvider([event(date="2027-01-10T00:00:00Z")]))
-    row = result.moneyline_coverage[0]
-    assert row["matching_status"] == "matched"
-    assert "kickoff_rule" not in row
+    assert statuses(result) == {1: "matched"}
+    assert result.same_day_kickoff_fixture_ids == set()
 
 
 def test_announced_time_keeps_the_same_event_under_the_normal_rule():
     provider = FakeProvider([event()])
-    row = fetch([fixture(start=datetime(2027, 1, 10, 18))], provider).moneyline_coverage[0]
+    result = fetch([fixture(start=datetime(2027, 1, 10, 18))], provider)
+    row = result.moneyline_coverage[0]
     assert (row["matching_status"], row["event_id"]) == ("matched", 900)
-    assert "kickoff_rule" not in row
+    assert result.same_day_kickoff_fixture_ids == set()
 
 
 def test_faster_lanes_select_the_same_event():
@@ -155,7 +211,22 @@ def test_faster_lanes_select_the_same_event():
     assert match_event_to_fixture(event(), [lane_fixture])["fixture_id"] == 1
 
 
-def certified(rows, starts):
+def test_p3_and_p2_evidence_for_the_same_event_agree(tmp_path):
+    """Both reports are read together when a fixture moves from P3 to P2."""
+    lane_fixture = fixture()
+    del lane_fixture["source_match_starting_at"]
+    paths = []
+    for lane, source in (("p3", fixture()), ("p2", lane_fixture)):
+        paths.append(str(tmp_path / f"{lane}.json"))
+        Path(paths[-1]).write_text(json.dumps({
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "moneyline_coverage": fetch([source], FakeProvider([event()])).moneyline_coverage}))
+    evidence, errors = load_provider_evidence(paths, 6)
+    assert errors == []
+    assert classify_provider_evidence(1, evidence)[0] == "PROVIDER_GAP"  # unpriced, not a failure
+
+
+def certified(rows, starts, same_day_ids=()):
     now = datetime(2026, 12, 27, 13, 26, tzinfo=timezone.utc)
     ids = [row["fixture_id"] for row in rows]
     scope = {
@@ -173,6 +244,7 @@ def certified(rows, starts):
         "canonical_scope_sha256": scope_sha256(scope),
         "fixture_eligibility": {"eligible_fixture_ids": ids, "excluded": []},
         "moneyline_coverage": rows, "fixtures_in_scope": len(ids),
+        "same_day_kickoff_fixture_ids": list(same_day_ids),
         "events_matched": sum(row["matching_status"] == "matched" for row in rows),
         "errors": [], "warnings": [], "coverage_gaps": [], "market_parse_gaps": [],
     }
@@ -210,23 +282,25 @@ def test_the_fifteen_real_fixtures_certify_with_no_conflicts():
     rows = same_day_rows()
     assert {row["fixture_id"]: row["event_id"] for row in rows} == {case[0]: case[0] + 1 for case in REAL_CASES}
     starts = {str(row["fixture_id"]): "2027-01-10T00:00:00+00:00" for row in rows}
-    report, scope, now = certified(rows, starts)
+    report, scope, now = certified(rows, starts, [row["fixture_id"] for row in rows])
     assert certify(report, scope, now) == []
     assert event_dates_match_source(report, scope)
     assert classify_provider_evidence(19736706, {row["fixture_id"]: row for row in rows})[0] != "UPSTREAM_UNMATCHED"
 
 
 @pytest.mark.parametrize("name,change,start", [
-    ("rule not recorded", lambda row: row.pop("kickoff_rule"), "2027-01-10T00:00:00+00:00"),
-    ("unknown rule", lambda row: row.update(kickoff_rule="anything"), "2027-01-10T00:00:00+00:00"),
-    ("another day", lambda row: row["event"].update(date="2027-01-11T18:00:00Z"), "2027-01-10T00:00:00+00:00"),
-    ("more than one candidate", lambda row: row["candidate_event_ids"].append(901), "2027-01-10T00:00:00+00:00"),
-    ("kickoff is not midnight", lambda row: None, "2027-01-10T00:30:00+00:00"),
+    ("rule not recorded", lambda report, row: report.update(same_day_kickoff_fixture_ids=[]), "00:00"),
+    ("no rule field", lambda report, row: report.pop("same_day_kickoff_fixture_ids"), "00:00"),
+    ("malformed rule field", lambda report, row: report.update(same_day_kickoff_fixture_ids="19736706"), "00:00"),
+    ("another day", lambda report, row: row["event"].update(date="2027-01-11T18:00:00Z"), "00:00"),
+    ("event cancelled", lambda report, row: row["event"].update(status="cancelled"), "00:00"),
+    ("more than one candidate", lambda report, row: row["candidate_event_ids"].append(901), "00:00"),
+    ("kickoff is not midnight", lambda report, row: None, "00:30"),
 ])
 def test_later_checks_do_not_trust_the_recorded_rule_alone(name, change, start):
     rows = same_day_rows(REAL_CASES[:1])
-    change(rows[0])
-    report, scope, now = certified(rows, {"19736706": start})
+    report, scope, now = certified(rows, {"19736706": f"2027-01-10T{start}:00+00:00"}, [19736706])
+    change(report, rows[0])
     with pytest.raises(ValueError, match="wrong date"):
         certify(report, scope, now)
     assert not event_dates_match_source(report, scope), name
@@ -306,6 +380,7 @@ def test_p3_command_stages_two_unannounced_kickoffs(tmp_path, monkeypatch):
     report = json.loads((tmp_path / "p3-report.json").read_text())
     assert [row["matching_status"] for row in report["moneyline_coverage"]] == ["matched"] * 3
     assert report["identity_isolation_conflicts"] == []
+    assert report["same_day_kickoff_fixture_ids"] == [1, 2]
     assert (tmp_path / "p3.ndjson.gz").exists()
     assert not (tmp_path / "p3-report.rejected.json").exists()
 

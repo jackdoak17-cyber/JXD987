@@ -36,7 +36,7 @@ from scripts.odds_provider_run_metrics import summarize_fetch, write_run_metric
 from scripts.p3_report_handoff import write_rejected_report, write_report_atomic
 from scripts.fixture_placeholder_policy import POLICY_VERSION, MAX_PENDING_REFRESH_AGE, expected_unresolved_placeholder, resolved_provider_identity
 from scripts.export_to_supabase import extract_half_time_scores
-from scripts.p3_identity_isolation import (POLICY_VERSION as P3_ISOLATION_POLICY_VERSION, SAME_DAY_KICKOFF_RULE,
+from scripts.p3_identity_isolation import (POLICY_VERSION as P3_ISOLATION_POLICY_VERSION,
                                            certify as certify_p3_isolation, same_day_unannounced, scope_sha256)
 from scripts.odds_quote_verification import (
     is_verifiable_quote_row,
@@ -309,6 +309,7 @@ class LeagueResult:
     alias_errors: Dict[str, str] = field(default_factory=dict)
     fixtures_with_odds_payload: int = 0
     settled_prequoted_fixture_ids: Set[int] = field(default_factory=set)
+    same_day_kickoff_fixture_ids: Set[int] = field(default_factory=set)
 
 
 def normalize_slug(value: str) -> str:
@@ -1615,7 +1616,7 @@ def fetch_league_odds_payload(
     odds_response_by_event_id: Dict[int, Dict[str, object]] = {}
     provider_event_probe_by_fixture: Dict[int, Dict[str, object]] = {}
     stale_event_candidates_by_fixture: Dict[int, List[Dict[str, object]]] = {}
-    same_day_kickoff_fixture_ids: Set[int] = set()
+    day_events_by_fixture: Dict[int, Dict[int, Dict[str, object]]] = {}
     aliases_by_event_id: Dict[int, Set[str]] = {}
 
     try:
@@ -1841,6 +1842,7 @@ def fetch_league_odds_payload(
                             result.raw_events.append(event)
                         register_event(event)
 
+                day_events_by_fixture[fixture_id] = fixture_probe_events
                 probe_event_ids = set(fixture_probe_events)
                 matched_probe_event_ids = [
                     int(candidate["event_id"])
@@ -1857,16 +1859,18 @@ def fetch_league_odds_payload(
                     "aliases": fixture_probe_aliases,
                 }
 
-            # Decide only after the day lookup, so a second event is visible.
+            # Decide only after the day lookup: it must confirm the event, and
+            # it can reveal a second one.
             for fixture in league_fixtures:
                 fixture_id = int(fixture["fixture_id"])
-                if event_candidates_by_fixture.get(fixture_id) or fixture_id not in provider_event_probe_by_fixture:
+                if event_candidates_by_fixture.get(fixture_id) or fixture_id not in day_events_by_fixture:
                     continue
-                event = same_day_event_for_unannounced_kickoff(fixture, stale_event_candidates_by_fixture)
+                event = same_day_event_for_unannounced_kickoff(
+                    fixture, stale_event_candidates_by_fixture, day_events_by_fixture[fixture_id])
                 if event is not None:
                     event_candidates_by_fixture[fixture_id] = [event]
                     event_to_fixture[int(event["event_id"])] = fixture_id
-                    same_day_kickoff_fixture_ids.add(fixture_id)
+                    result.same_day_kickoff_fixture_ids.add(fixture_id)
 
         result.events_returned = len(result.raw_events)
 
@@ -2085,7 +2089,6 @@ def fetch_league_odds_payload(
                     "odds_response_status": selected["odds_response_status"],
                     "supported_moneyline_bookmakers": selected["supported_moneyline_bookmakers"],
                     "moneyline_sides_by_bookmaker": selected["moneyline_sides_by_bookmaker"],
-                    **({"kickoff_rule": SAME_DAY_KICKOFF_RULE} if fixture_id in same_day_kickoff_fixture_ids else {}),
                 }
             )
         result.fixtures_with_odds_payload = len(
@@ -2194,9 +2197,53 @@ def authoritative_event_date_match(event_dt: Optional[datetime], fixture: Dict[s
     return event_dt is not None and abs((source_dt - event_dt).total_seconds()) <= NEAR_KICKOFF_HOURS * 3600
 
 
+def attach_league_team_names(session, fixtures: List[Dict[str, object]]) -> None:
+    """Give each fixture its league's team names, for names_closest_team."""
+    names: Dict[int, List[str]] = {}
+    rows = session.execute(text(
+        """
+        select f.league_id, t.name from fixtures f join teams t on t.id = f.home_team_id
+        union
+        select f.league_id, t.name from fixtures f join teams t on t.id = f.away_team_id
+        """
+    ))
+    for league_id, name in rows:
+        if name:
+            names.setdefault(int(league_id), []).append(str(name))
+    for fixture in fixtures:
+        fixture["league_team_names"] = names.get(int(fixture["league_id"]), [])
+
+
+def names_closest_team(event_name: str, team_name: str, league_team_names: List[str]) -> bool:
+    """Whether a provider name belongs to this team and not a similar one.
+
+    score_name_match gives "Dundee United" an exact score for Dundee, which is
+    safe only beside a close kickoff. Here every other team in the league that
+    also scores exact must be a clearly worse fit for the whole name.
+    """
+    def core(value: str) -> List[str]:
+        return [token for token in normalize_name_tokens(value.replace("&", "and")) if token not in TEAM_TOKEN_DROP]
+
+    def fit(team: str) -> Tuple[bool, bool, float]:
+        event_tokens, team_tokens = core(event_name), core(team)
+        return (
+            set(team_tokens) <= set(event_tokens) or set(event_tokens) <= set(team_tokens),
+            bool(event_tokens and team_tokens) and event_tokens[0] == team_tokens[0],
+            max(difflib.SequenceMatcher(None, "".join(event_tokens), "".join(team_tokens)).ratio(),
+                difflib.SequenceMatcher(None, normalize_name(event_name), normalize_name(team)).ratio()),
+        )
+
+    own_fit = fit(team_name)
+    return team_name in league_team_names and all(
+        score_name_match(event_name, team_aliases(rival)) < EXACT_TEAM_SCORE or fit(rival) < own_fit
+        for rival in league_team_names if rival != team_name
+    )
+
+
 def same_day_event_for_unannounced_kickoff(
     fixture: Dict[str, object],
     stale_candidates_by_fixture: Dict[int, List[Dict[str, object]]],
+    day_events: Dict[int, Dict[str, object]],
 ) -> Optional[Dict[str, object]]:
     """Return the one provider event that must be this fixture, or None.
 
@@ -2204,17 +2251,24 @@ def same_day_event_for_unannounced_kickoff(
     00:00 UTC has no announced time, so that check rejects its real event.
     Candidates already score as exact for both teams, home and away, and
     are within 72 hours. Accept only a sole candidate, on the same UTC date,
-    still pending, that no other fixture could also claim.
+    that the provider's list for that day confirms as pending, whose names
+    fit no other team in the league better, and that no other fixture claims.
     """
     source_dt = fixture.get("source_match_starting_at")
     candidates = stale_candidates_by_fixture.get(int(fixture["fixture_id"]), [])
     if not isinstance(source_dt, datetime) or len(candidates) != 1:
         return None
-    if (str(fixture.get("status") or "").upper() != "NS"
-            or fixture.get("home_score") is not None or fixture.get("away_score") is not None):
+    if (any(str(fixture.get(key) or "").upper() != "NS" for key in ("status", "status_code"))
+            or any(fixture.get(key) is not None for key in ("home_score", "away_score", "home_ht_score", "away_ht_score"))
+            or fixture.get("has_provider_scores") is not False):
         return None
     event = candidates[0]
-    if str(event.get("status") or "").strip().lower() != "pending":
+    confirmed = day_events.get(int(event["event_id"])) or {}
+    if (str(event.get("status") or "").strip().lower() != "pending"
+            or any(confirmed.get(key) != event.get(key) for key in ("home", "away", "date", "status"))):
+        return None
+    if not all(names_closest_team(str(event.get(side) or ""), str(fixture.get(f"{side}_team_name") or ""),
+                                  fixture.get("league_team_names") or []) for side in ("home", "away")):
         return None
     claims = sum(other["event_id"] == event["event_id"]
                  for others in stale_candidates_by_fixture.values() for other in others)
@@ -4103,6 +4157,7 @@ def main() -> None:
         fixtures, p3_eligibility = p3_eligibility_snapshot(fixtures, datetime.now(timezone.utc), source_scope)
         if args.p3_source_scope_report:
             attach_p3_source_kickoffs(fixtures, args.p3_source_scope_report, datetime.now(timezone.utc))
+            attach_league_team_names(session, fixtures)
         log.info("P3 fixture eligibility: eligible=%s excluded_placeholders=%s",
                  len(fixtures), len(p3_eligibility["excluded"]))
     if not fixtures:
@@ -4592,7 +4647,10 @@ def main() -> None:
             "events_matched": events_matched_total,
             "events_unmatched_samples": events_unmatched_samples,
             "moneyline_coverage": moneyline_coverage,
-            **({"identity_isolation_policy_version": P3_ISOLATION_POLICY_VERSION} if args.priority == "p3" else {}),
+            **({"identity_isolation_policy_version": P3_ISOLATION_POLICY_VERSION,
+                "same_day_kickoff_fixture_ids": sorted(
+                    fixture_id for result in results_by_league.values()
+                    for fixture_id in result.same_day_kickoff_fixture_ids)} if args.priority == "p3" else {}),
             **({"fixture_eligibility": p3_eligibility} if p3_eligibility is not None else {}),
             "league_stats": league_stats,
             "outcomes_written": outcomes_total,

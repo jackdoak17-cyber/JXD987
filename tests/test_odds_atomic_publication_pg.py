@@ -506,8 +506,8 @@ class AtomicOddsPostgresTests(unittest.TestCase):
                      FakeProvider([event(date=day.replace(hour=18).isoformat())])).moneyline_coverage
         for row in rows:
             row["league_id"] = 384
-        self.assertEqual(rows[0]["kickoff_rule"], "same_day_time_unannounced")
-        report, scope, _ = certified(rows, {"1001": day.isoformat()})
+        self.assertEqual(rows[0]["matching_status"], "matched")
+        report, scope, _ = certified(rows, {"1001": day.isoformat()}, [1001])
         now = datetime.now(timezone.utc).isoformat()
         scope["observed_at"] = report["generated_at"] = now
         report.update(canonical_scope_sha256=scope_sha256(scope), identity_isolation_conflicts=[])
