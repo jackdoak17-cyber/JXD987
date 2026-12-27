@@ -16,6 +16,8 @@ MAX_CONFLICTS = 1
 MAX_SOURCE_AGE = timedelta(minutes=30)
 MAX_REPORT_AGE = timedelta(hours=6)
 MAX_EVENT_DRIFT = timedelta(hours=3)  # config/odds_api_matcher_contract.json
+MAX_HOLD_DRIFT = timedelta(hours=72)  # exactNameKickoffDriftHours in the same file
+SCHEDULE_HOLD = "schedule_unconfirmed"
 RECOVERY_CONTRACT_VERSION = 1
 MAX_RECONCILE_IDS = 25
 MAX_FRONTIER_ROWS = 100
@@ -46,10 +48,19 @@ def _instant(value: object) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def same_day_unannounced(source_start: datetime, event_start: datetime) -> bool:
+def kickoff_unannounced(source_start: datetime) -> bool:
     """SportMonks stores 00:00 UTC until a kickoff time is announced."""
-    return (source_start.hour, source_start.minute, source_start.second) == (0, 0, 0) \
-        and source_start.date() == event_start.date()
+    return (source_start.hour, source_start.minute, source_start.second) == (0, 0, 0)
+
+
+def same_day_unannounced(source_start: datetime, event_start: datetime) -> bool:
+    return kickoff_unannounced(source_start) and source_start.date() == event_start.date()
+
+
+def other_day_unannounced(source_start: datetime, event_start: datetime) -> bool:
+    """The 00:00 date is not confirmed either: the provider lists another one."""
+    return (kickoff_unannounced(source_start) and source_start.date() != event_start.date()
+            and MAX_EVENT_DRIFT < abs(event_start - source_start) <= MAX_HOLD_DRIFT)
 
 
 def event_date_accepted(row: dict, source_start: datetime, event_start: datetime, same_day_ids: object) -> bool:
@@ -130,6 +141,55 @@ def verified_frontier_collection(scope: dict, source_at: datetime) -> bool:
         )
     except (KeyError, TypeError, ValueError):
         return False
+
+
+def _unmatched_event(row: dict, report: dict, scope: dict) -> dict:
+    """Check the evidence that one provider event disagrees with the stored date."""
+    fixture_id = row["fixture_id"]
+    stale = row.get("stale_event_candidates")
+    probe = row.get("provider_event_probe")
+    source_dt = _instant(scope["canonical_p3_starting_at"][str(fixture_id)])
+    if (not isinstance(stale, list) or len(stale) != 1
+            or not isinstance(probe, dict) or probe.get("endpoint") != "events"
+            or probe.get("response_status") != "ok" or type(probe.get("events_returned")) is not int
+            or probe["events_returned"] < 0 or row.get("event_id") is not None
+            or row.get("candidate_event_ids") != [] or row.get("odds_response_status") != "not_applicable"):
+        raise ValueError("P3 identity conflict is not isolated")
+    expected_from = source_dt.strftime("%Y-%m-%dT00:00:00Z")
+    expected_to = source_dt.strftime("%Y-%m-%dT23:59:59Z")
+    if probe.get("from") != expected_from or probe.get("to") != expected_to:
+        raise ValueError("P3 conflict probe used the wrong source date")
+    candidate = stale[0]
+    if (not isinstance(candidate, dict) or type(candidate.get("event_id")) is not int
+            or not str(candidate.get("home") or "").strip() or not str(candidate.get("away") or "").strip()):
+        raise ValueError("P3 stale event identity is incomplete")
+    event_dt = _instant(candidate.get("date"))
+    if abs(event_dt - source_dt) <= MAX_EVENT_DRIFT:
+        raise ValueError("P3 stale event date is within the allowed match window")
+    return {
+        "fixture_id": fixture_id,
+        "league_id": row["league_id"],
+        "source_starting_at": source_dt.isoformat(),
+        "provider_event_id": candidate["event_id"],
+        "provider_starting_at": event_dt.isoformat(),
+        "source_observed_at": _instant(scope.get("observed_at")).isoformat(),
+        "provider_observed_at": _instant(report.get("generated_at")).isoformat(),
+    }
+
+
+def schedule_holds(report: dict, scope: dict) -> list[dict]:
+    """Return the fixtures whose odds are held back until their date is confirmed.
+
+    These are not identity conflicts: the teams are certain and only an
+    unannounced kickoff differs. They do not count towards MAX_CONFLICTS, and
+    must never be written to the conflict table, which hides the fixture.
+    """
+    holds = [_unmatched_event(row, report, scope) for row in report.get("moneyline_coverage") or []
+             if row.get("matching_status") == SCHEDULE_HOLD]
+    if not all(other_day_unannounced(_instant(row["source_starting_at"]), _instant(row["provider_starting_at"]))
+               for row in holds):
+        raise ValueError("P3 held fixture does not have an unconfirmed date")
+    return holds
 
 
 def certify(report: dict, scope: dict, now: datetime) -> list[dict]:
@@ -247,39 +307,16 @@ def certify(report: dict, scope: dict, now: datetime) -> list[dict]:
                 raise ValueError("P3 matched event has the wrong date")
             matched_count += 1
             continue
+        if status == SCHEDULE_HOLD:
+            continue  # checked together below
         if status == "provider_gap":
             raise ValueError(f"P3 unexplained provider event gap for fixture {fixture_id}")
         if status != "identity_conflict":
             raise ValueError(f"P3 unexplained event identity for fixture {fixture_id}")
-        stale = row.get("stale_event_candidates")
-        probe = row.get("provider_event_probe")
-        source_dt = _instant(kickoffs[str(fixture_id)])
-        if (len(conflicts) >= MAX_CONFLICTS or not isinstance(stale, list) or len(stale) != 1
-                or not isinstance(probe, dict) or probe.get("endpoint") != "events"
-                or probe.get("response_status") != "ok" or type(probe.get("events_returned")) is not int
-                or probe["events_returned"] < 0 or row.get("event_id") is not None
-                or row.get("candidate_event_ids") != [] or row.get("odds_response_status") != "not_applicable"):
+        if len(conflicts) >= MAX_CONFLICTS:
             raise ValueError("P3 identity conflict is not isolated")
-        expected_from = source_dt.strftime("%Y-%m-%dT00:00:00Z")
-        expected_to = source_dt.strftime("%Y-%m-%dT23:59:59Z")
-        if probe.get("from") != expected_from or probe.get("to") != expected_to:
-            raise ValueError("P3 conflict probe used the wrong source date")
-        candidate = stale[0]
-        if (not isinstance(candidate, dict) or type(candidate.get("event_id")) is not int
-                or not str(candidate.get("home") or "").strip() or not str(candidate.get("away") or "").strip()):
-            raise ValueError("P3 stale event identity is incomplete")
-        event_dt = _instant(candidate.get("date"))
-        if abs(event_dt - source_dt) <= MAX_EVENT_DRIFT:
-            raise ValueError("P3 stale event date is within the allowed match window")
-        conflicts.append({
-            "fixture_id": fixture_id,
-            "league_id": row["league_id"],
-            "source_starting_at": source_dt.isoformat(),
-            "provider_event_id": candidate["event_id"],
-            "provider_starting_at": event_dt.isoformat(),
-            "source_observed_at": source_at.isoformat(),
-            "provider_observed_at": report_at.isoformat(),
-        })
+        conflicts.append(_unmatched_event(row, report, scope))
+    schedule_holds(report, scope)
     if matched_count != report.get("events_matched"):
         raise ValueError("P3 matched-event count disagrees with coverage")
     return conflicts

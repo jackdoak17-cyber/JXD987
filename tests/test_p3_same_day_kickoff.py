@@ -83,8 +83,6 @@ def test_single_same_day_event_is_matched_and_priced(hour):
 
 
 @pytest.mark.parametrize("name,fixtures,events", [
-    ("previous day", [fixture()], [event(date="2027-01-09T20:00:00Z")]),
-    ("next day", [fixture()], [event(date="2027-01-11T00:00:00Z")]),
     ("two same-day events", [fixture()], [event(), event(901, date="2027-01-10T20:00:00Z")]),
     ("second event within 72 hours", [fixture()], [event(), event(901, date="2027-01-12T20:00:00Z")]),
     ("real kickoff, 18 hours out", [fixture(start=datetime(2027, 1, 10, 0, 30))], [event(date="2027-01-10T18:30:00Z")]),

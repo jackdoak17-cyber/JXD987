@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from jxd.db import get_engine, get_session
-from scripts.p3_identity_isolation import certify as certify_p3_isolation, event_date_accepted
+from scripts.p3_identity_isolation import certify as certify_p3_isolation, event_date_accepted, schedule_holds
 from scripts.sync_odds import (load_fixtures,
                                p3_eligibility_snapshot, p3_scope_starts,
                                select_p3_source_fixtures)
@@ -23,6 +23,11 @@ def event_dates_match_source(report: dict, scope: dict) -> bool:
     if not isinstance(starts, dict) or not isinstance(scope_ids, list) or not isinstance(rows, list):
         return False
     if set(starts) != {str(value) for value in scope_ids if type(value) is int and value > 0}:
+        return False
+    try:
+        if (report.get("schedule_holds") or []) != schedule_holds(report, scope):
+            return False
+    except (AttributeError, KeyError, TypeError, ValueError):
         return False
     for row in rows:
         if not isinstance(row, dict) or type(row.get("fixture_id")) is not int:

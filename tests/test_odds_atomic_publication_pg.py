@@ -490,9 +490,13 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         self.assertEqual(self.identities(), ("2.0", "2.0", "2.0"))
         self.assertTrue((self.spool / "pending" / "p2-test.json").exists())
 
-    def publish_same_day_match(self, prices: dict[int, list[tuple]]) -> None:
-        """Publish fixture 1001, matched by the same-day rule, through the real P3 checks."""
-        from scripts.p3_identity_isolation import scope_sha256
+    def publish_same_day_match(self, prices: dict[int, list[tuple]], *, event_day_offset: int = 0,
+                               before_commit: str | None = None) -> None:
+        """Publish through the real P3 checks. Fixture 1001 has no announced time.
+
+        Its event is on the same date, or held back on another one.
+        """
+        from scripts.p3_identity_isolation import schedule_holds, scope_sha256
         from tests.test_p3_same_day_kickoff import FakeProvider, certified, event, fetch, fixture
 
         day = (datetime.now(timezone.utc) + timedelta(days=5)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -503,14 +507,16 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         header = self.csv_path.read_text().splitlines()[0]
 
         rows = fetch([fixture(1001, start=day.replace(tzinfo=None), league_id=384)],
-                     FakeProvider([event(date=day.replace(hour=18).isoformat())])).moneyline_coverage
+                     FakeProvider([event(date=(day.replace(hour=18) + timedelta(days=event_day_offset)).isoformat())])
+                     ).moneyline_coverage
         for row in rows:
             row["league_id"] = 384
-        self.assertEqual(rows[0]["matching_status"], "matched")
-        report, scope, _ = certified(rows, {"1001": day.isoformat()}, [1001])
+        self.assertEqual(rows[0]["matching_status"], "schedule_unconfirmed" if event_day_offset else "matched")
+        report, scope, _ = certified(rows, {"1001": day.isoformat()}, [] if event_day_offset else [1001])
         now = datetime.now(timezone.utc).isoformat()
         scope["observed_at"] = report["generated_at"] = now
-        report.update(canonical_scope_sha256=scope_sha256(scope), identity_isolation_conflicts=[])
+        report.update(canonical_scope_sha256=scope_sha256(scope), identity_isolation_conflicts=[],
+                      schedule_holds=schedule_holds(report, scope))
         paths = {name: self.root / f"{name}.json" for name in ("report", "scope", "retry")}
         paths["report"].write_text(json.dumps(report))
         paths["scope"].write_text(json.dumps(scope))
@@ -524,6 +530,9 @@ class AtomicOddsPostgresTests(unittest.TestCase):
             with patch.object(AtomicOddsPublication, "verify_writer_fd"), patch.object(
                     AtomicOddsPublication, "release_p3_writer_lock"):
                 context.prepare()
+            if before_commit:
+                with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+                    cur.execute(before_commit)
             with patch.dict(os.environ, {
                 "ODDS_SYNC_REPORT_PATH": str(paths["report"]),
                 "ODDS_P3_SOURCE_SCOPE_REPORT": str(paths["scope"]),
@@ -569,6 +578,63 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         self.assertEqual(self.stored("odds_outcomes", 1002), self.PUBLISHED)
         self.assertEqual(self.stored("fixture_delivery_odds", 1002), self.PUBLISHED)
         self.assertEqual(self.stored("odds_outcomes", 1001), [])
+
+    def add_priced_neighbour(self) -> None:
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("insert into public.fixtures(id,league_id,starting_at,status,status_code,home_team_id,away_team_id) "
+                        "values(1002,384,now()+interval '2 days','NS','NS',11,22)")
+            cur.execute("insert into public.fixture_delivery_schedule values(%s,1002,384)", (RELEASE,))
+            self.addCleanup(self.remove_fixture, 1002)
+        with sqlite3.connect(self.sqlite_db) as source:
+            source.execute("insert into fixtures values(1002,384,?)",
+                           ((datetime.now(timezone.utc) + timedelta(days=2)).isoformat(),))
+
+    def assert_only_the_neighbour_is_priced(self) -> None:
+        for table in ("odds_outcomes", "fixture_delivery_odds"):
+            self.assertEqual(self.stored(table, 1001), [], table)
+            self.assertEqual(self.stored(table, 1002), self.PUBLISHED, table)
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            # The website hides a fixture that has a row here. A held one stays visible.
+            cur.execute("select count(*) from public.fixture_odds_identity_observations")
+            self.assertEqual(cur.fetchone()[0], 0)
+            cur.execute("select count(*) from public.fixtures where id=1001")
+            self.assertEqual(cur.fetchone()[0], 1)
+
+    def test_p3_hold_removes_stored_prices_and_publishes_the_rest(self) -> None:
+        self.assertNotEqual(self.stored("odds_outcomes", 1001), [])
+        self.assertNotEqual(self.stored("fixture_delivery_odds", 1001), [])
+        self.add_priced_neighbour()
+        self.publish_same_day_match({1002: self.QUOTES}, event_day_offset=-1)
+        self.assert_only_the_neighbour_is_priced()
+
+    def test_p3_hold_of_an_unpriced_fixture_publishes_the_rest(self) -> None:
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            for table in ("odds_outcomes", "odds_quote_verifications", "fixture_delivery_odds"):
+                cur.execute(f"delete from public.{table} where fixture_id=1001")
+        self.add_priced_neighbour()
+        self.publish_same_day_match({1002: self.QUOTES}, event_day_offset=1)
+        self.assert_only_the_neighbour_is_priced()
+
+    def test_p3_hold_survives_the_kickoff_being_announced_during_the_run(self) -> None:
+        self.add_priced_neighbour()
+        self.publish_same_day_match({1002: self.QUOTES}, event_day_offset=-1, before_commit=
+                                    "update public.fixtures set starting_at=starting_at - interval '6 hours' where id=1001")
+        self.assert_only_the_neighbour_is_priced()
+
+    def test_p3_held_fixture_is_priced_again_once_the_dates_agree(self) -> None:
+        self.add_priced_neighbour()
+        self.publish_same_day_match({1002: self.QUOTES}, event_day_offset=-1)
+        self.assert_only_the_neighbour_is_priced()
+        self.observation()
+        self.publish_same_day_match({1001: self.QUOTES, 1002: self.QUOTES})
+        self.assertEqual(self.stored("odds_outcomes", 1001), self.PUBLISHED)
+        self.assertEqual(self.stored("fixture_delivery_odds", 1001), self.PUBLISHED)
+
+    def test_p3_refuses_a_report_whose_holds_were_changed(self) -> None:
+        with patch("scripts.p3_identity_isolation.schedule_holds", return_value=[]), self.assertRaisesRegex(
+                RuntimeError, "schedule holds differ"):
+            self.publish_same_day_match({}, event_day_offset=-1)
+        self.assertEqual(self.identities(), ("2.0", "2.0", "2.0"))
 
     def remove_fixture(self, fixture_id: int) -> None:
         with psycopg2.connect(self.url) as conn, conn.cursor() as cur:

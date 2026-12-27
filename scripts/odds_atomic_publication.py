@@ -23,9 +23,9 @@ from typing import Any
 import psycopg2
 
 try:
-    from .p3_identity_isolation import certify as certify_p3_isolation
+    from .p3_identity_isolation import certify as certify_p3_isolation, schedule_holds
 except ImportError:
-    from p3_identity_isolation import certify as certify_p3_isolation
+    from p3_identity_isolation import certify as certify_p3_isolation, schedule_holds
 
 try:
     from .odds_delivery_quote_verification import (
@@ -133,6 +133,7 @@ class AtomicOddsPublication:
         self.quote_report: dict[str, int] | None = None
         self.identity_report: dict[str, Any] | None = None
         self.identity_conflicts: list[dict[str, Any]] = []
+        self.schedule_holds: list[dict[str, Any]] = []
         self.identity_source_report: dict[str, Any] | None = None
         self.identity_source_scope: dict[str, Any] | None = None
         self.identity_active_before: dict[int, dict[str, Any]] = {}
@@ -299,7 +300,8 @@ class AtomicOddsPublication:
         coverage = moneyline.fetch_league_coverage(
             self.connection, leagues, days_forward, min_price, max_price, placeholder_candidates,
             identity_conflicts=list({row["fixture_id"]: row for row in
-                                     [*self.identity_active_before.values(), *self.identity_conflicts]}.values()),
+                                     [*self.identity_active_before.values(), *self.identity_conflicts,
+                                      *self.schedule_holds]}.values()),
         )
         evidence, errors = moneyline.load_provider_evidence(
             reports, max_evidence_age_hours
@@ -320,6 +322,7 @@ class AtomicOddsPublication:
             "provider_report_max_age_hours": float(os.environ.get("MONEYLINE_PROVIDER_REPORT_MAX_AGE_HOURS", "6")),
             "placeholder_exclusion_candidates": placeholder_candidates,
             "identity_conflict_exclusion_ids": sorted({*self.identity_active_before, *(row["fixture_id"] for row in self.identity_conflicts)}),
+            "schedule_hold_fixture_ids": [row["fixture_id"] for row in self.schedule_holds],
             "provider_evidence_fixture_count": len(evidence),
             "provider_evidence_errors": errors,
             "provider_gaps": gaps,
@@ -339,6 +342,9 @@ class AtomicOddsPublication:
         conflicts = certify_p3_isolation(report, scope, datetime.now(timezone.utc))
         if report.get("identity_isolation_conflicts") != conflicts:
             raise RuntimeError("P3 identity isolation report differs from certified scope")
+        holds = schedule_holds(report, scope)
+        if (report.get("schedule_holds") or []) != holds:
+            raise RuntimeError("P3 schedule holds differ from certified scope")
         self.identity_source_report = report
         self.identity_source_scope = scope
         self.identity_conflicts = conflicts
@@ -376,6 +382,8 @@ class AtomicOddsPublication:
             "resolved_fixture_ids": [],
             "deleted_conflict_odds_rows": 0,
             "retried_fixture_ids": [],
+            "schedule_hold_fixture_ids": [row["fixture_id"] for row in holds],
+            "deleted_schedule_hold_odds_rows": 0,
         }
         # A fixture with no CSV rows has no exporter deletion scope. Remove its
         # prior live odds explicitly, inside this same publication transaction.
@@ -407,6 +415,27 @@ class AtomicOddsPublication:
                     (conflict["fixture_id"], conflict["league_id"], source_start),
                 )
                 self.identity_report["deleted_conflict_odds_rows"] += cur.rowcount
+            for hold in holds:
+                # Remove prices published before the dates disagreed. Nothing is
+                # written to the conflict table, so the fixture stays visible.
+                # A kickoff announced during this run is no reason to stop it:
+                # the next scan prices the fixture again.
+                cur.execute(
+                    """select f.starting_at from public.fixtures f
+                       where f.id = %s and f.league_id = %s
+                         and upper(regexp_replace(coalesce(f.status, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
+                         and upper(regexp_replace(coalesce(f.status_code, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
+                         and f.home_score is null and f.away_score is null
+                         and f.home_ht_score is null and f.away_ht_score is null""",
+                    (hold["fixture_id"], hold["league_id"]),
+                )
+                current = cur.fetchone()
+                if current is None:
+                    continue
+                starting_at = current[0] if current[0].tzinfo else current[0].replace(tzinfo=timezone.utc)
+                cur.execute("delete from public.odds_outcomes where fixture_id = %s", (hold["fixture_id"],))
+                self.identity_report["deleted_schedule_hold_odds_rows"] += cur.rowcount
+                self.schedule_holds.append({**hold, "source_starting_at": starting_at.isoformat()})
 
     @staticmethod
     def _next_p3_tick(now: datetime) -> datetime:
@@ -473,6 +502,10 @@ class AtomicOddsPublication:
                      self.identity_report["source_scope_sha256"],
                      self.identity_report["provider_report_sha256"], next_tick),
                 )
+            cur.execute("select count(*) from public.odds_outcomes where fixture_id = any(%s)",
+                        ([row["fixture_id"] for row in self.schedule_holds],))
+            if int(cur.fetchone()[0]) != 0:
+                raise RuntimeError("held fixture retained canonical odds")
             cur.execute("select fixture_id from public.fixture_odds_active_conflicts")
             active_ids = {int(row[0]) for row in cur.fetchall()}
             if len(active_ids) > 1:

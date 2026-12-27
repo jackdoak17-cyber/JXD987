@@ -214,6 +214,58 @@ class OddsStageTests(unittest.TestCase):
         self.assertEqual(self.prices(1006), [])
         self.assertEqual(self.prices(1007), [2.4])
 
+    def seed_prices(self, *fixture_ids: int) -> None:
+        seed = Path(self.temp_dir.name) / "seed.ndjson.gz"
+        writer = OddsStageWriter(seed, priority="p3", calendar_history=False)
+        for fixture_id in fixture_ids:
+            writer.write_operation(fixture_id=fixture_id, bookmaker_id=2, market_keys=["player_shots"],
+                                   rows=[self.row(fixture_id, 2.2)])
+        writer.complete()
+        apply_odds_stage(seed, 60)
+
+    def test_p3_schedule_holds_remove_every_held_fixture_and_no_other(self) -> None:
+        for fixture_id in (1008, 1009, 1010, 1011):
+            self.add_fixture(fixture_id, 48)
+        self.seed_prices(1008, 1009, 1010, 1011)
+        stage = Path(self.temp_dir.name) / "held.ndjson.gz"
+        writer = OddsStageWriter(stage, priority="p3", calendar_history=False)
+        writer.write_schedule_hold(1008)
+        writer.write_schedule_hold(1009)
+        writer.write_identity_exclusion(1010)
+        writer.complete()
+        self.assertEqual(apply_odds_stage(stage, 60)["operations_applied"], 3)
+        self.assertEqual([self.prices(fixture_id) for fixture_id in (1008, 1009, 1010, 1011)], [[], [], [], [2.2]])
+
+    def test_p3_schedule_hold_leaves_a_fixture_another_lane_now_owns(self) -> None:
+        self.add_fixture(1012, 48)
+        self.seed_prices(1012)
+        self.add_fixture(1013, 5)
+        stage = Path(self.temp_dir.name) / "moved.ndjson.gz"
+        writer = OddsStageWriter(stage, priority="p3", calendar_history=False)
+        writer.write_schedule_hold(1013)
+        writer.write_schedule_hold(1012)
+        writer.complete()
+        result = apply_odds_stage(stage, 60)
+        self.assertEqual((result["operations_applied"], result["operations_skipped_out_of_scope"]), (1, 1))
+        self.assertEqual(self.prices(1012), [])
+
+    def test_schedule_hold_is_refused_outside_p3_or_with_a_changed_trailer(self) -> None:
+        self.add_fixture(1014, 48)
+        self.seed_prices(1014)
+        stage = Path(self.temp_dir.name) / "wrong.ndjson.gz"
+        writer = OddsStageWriter(stage, priority="p2", calendar_history=False)
+        writer.write_schedule_hold(1014)
+        writer.complete()
+        with self.assertRaisesRegex(SystemExit, "schedule hold"):
+            apply_odds_stage(stage, 60)
+        writer = OddsStageWriter(stage, priority="p3", calendar_history=False)
+        writer.write_schedule_hold(1014)
+        writer.schedule_hold_ids.append(1015)
+        writer.complete()
+        with self.assertRaisesRegex(SystemExit, "schedule hold"):
+            apply_odds_stage(stage, 60)
+        self.assertEqual(self.prices(1014), [2.2])
+
 
 if __name__ == "__main__":
     unittest.main()

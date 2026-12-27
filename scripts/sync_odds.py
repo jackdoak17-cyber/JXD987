@@ -37,7 +37,8 @@ from scripts.p3_report_handoff import write_rejected_report, write_report_atomic
 from scripts.fixture_placeholder_policy import POLICY_VERSION, MAX_PENDING_REFRESH_AGE, expected_unresolved_placeholder, resolved_provider_identity
 from scripts.export_to_supabase import extract_half_time_scores
 from scripts.p3_identity_isolation import (POLICY_VERSION as P3_ISOLATION_POLICY_VERSION,
-                                           certify as certify_p3_isolation, same_day_unannounced, scope_sha256)
+                                           SCHEDULE_HOLD, certify as certify_p3_isolation, other_day_unannounced,
+                                           same_day_unannounced, schedule_holds, scope_sha256)
 from scripts.odds_quote_verification import (
     is_verifiable_quote_row,
     observation_from_row,
@@ -1617,6 +1618,7 @@ def fetch_league_odds_payload(
     provider_event_probe_by_fixture: Dict[int, Dict[str, object]] = {}
     stale_event_candidates_by_fixture: Dict[int, List[Dict[str, object]]] = {}
     day_events_by_fixture: Dict[int, Dict[int, Dict[str, object]]] = {}
+    schedule_hold_ids: Set[int] = set()
     aliases_by_event_id: Dict[int, Set[str]] = {}
 
     try:
@@ -1876,6 +1878,8 @@ def fetch_league_odds_payload(
                     event_candidates_by_fixture[fixture_id] = [event]
                     event_to_fixture[int(event["event_id"])] = fixture_id
                     result.same_day_kickoff_fixture_ids.add(fixture_id)
+                elif other_day_event_for_unannounced_kickoff(fixture, stale_event_candidates_by_fixture):
+                    schedule_hold_ids.add(fixture_id)
 
         result.events_returned = len(result.raw_events)
 
@@ -2009,6 +2013,7 @@ def fetch_league_odds_payload(
                     "league_id": league_id,
                     "odds_api_leagues": list(odds_leagues),
                     "matching_status": (
+                        SCHEDULE_HOLD if fixture_id in schedule_hold_ids else
                         "identity_conflict" if identity_conflict else
                         "identity_unresolved" if fixture.get("source_match_starting_at") is not None and not provider_feed_empty else
                         "provider_gap" if provider_probe_valid else "unmatched"
@@ -2265,6 +2270,50 @@ def same_provider_event(first: Dict[str, object], second: Dict[str, object]) -> 
             and instant(first.get("date")) == instant(second.get("date")))
 
 
+def sole_event_for_open_fixture(
+    fixture: Dict[str, object],
+    stale_candidates_by_fixture: Dict[int, List[Dict[str, object]]],
+) -> Optional[Dict[str, object]]:
+    """Return the one provider event that names exactly these teams, or None.
+
+    Candidates already score as exact for both teams, home and away, and are
+    within 72 hours. The fixture must not have started, the names must fit no
+    other team in the league better, and no other fixture may claim the event.
+    """
+    candidates = stale_candidates_by_fixture.get(int(fixture["fixture_id"]), [])
+    if not isinstance(fixture.get("source_match_starting_at"), datetime) or len(candidates) != 1:
+        return None
+    if (any(str(fixture.get(key) or "").upper() != "NS" for key in ("status", "status_code"))
+            or any(fixture.get(key) is not None for key in ("home_score", "away_score", "home_ht_score", "away_ht_score"))
+            or fixture.get("has_provider_scores") is not False):
+        return None
+    event = candidates[0]
+    if not all(names_closest_team(str(event.get(side) or ""), str(fixture.get(f"{side}_team_name") or ""),
+                                  fixture.get("league_team_names") or []) for side in ("home", "away")):
+        return None
+    claims = sum(other["event_id"] == event["event_id"]
+                 for others in stale_candidates_by_fixture.values() for other in others)
+    return event if claims == 1 else None
+
+
+def _event_start(event: Dict[str, object]) -> datetime:
+    return datetime.fromisoformat(str(event["date"]).replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def other_day_event_for_unannounced_kickoff(
+    fixture: Dict[str, object],
+    stale_candidates_by_fixture: Dict[int, List[Dict[str, object]]],
+) -> bool:
+    """Whether this 00:00 fixture is certain but its date is not confirmed.
+
+    Its odds are held back. Accepting the other date could publish in-play
+    prices: a match played the day before would still look unplayed here.
+    """
+    event = sole_event_for_open_fixture(fixture, stale_candidates_by_fixture)
+    return event is not None and other_day_unannounced(
+        fixture["source_match_starting_at"].replace(tzinfo=timezone.utc), _event_start(event))
+
+
 def same_day_event_for_unannounced_kickoff(
     fixture: Dict[str, object],
     stale_candidates_by_fixture: Dict[int, List[Dict[str, object]]],
@@ -2274,31 +2323,17 @@ def same_day_event_for_unannounced_kickoff(
 
     P3 holds every event to three hours from kickoff. A fixture stored at
     00:00 UTC has no announced time, so that check rejects its real event.
-    Candidates already score as exact for both teams, home and away, and
-    are within 72 hours. Accept only a sole candidate, on the same UTC date,
-    that the provider's list for that day confirms as pending, whose names
-    fit no other team in the league better, and that no other fixture claims.
+    Accept only a sole clear event, on the same UTC date, that the provider's
+    list for that day confirms as pending.
     """
-    source_dt = fixture.get("source_match_starting_at")
-    candidates = stale_candidates_by_fixture.get(int(fixture["fixture_id"]), [])
-    if not isinstance(source_dt, datetime) or len(candidates) != 1:
+    event = sole_event_for_open_fixture(fixture, stale_candidates_by_fixture)
+    if event is None:
         return None
-    if (any(str(fixture.get(key) or "").upper() != "NS" for key in ("status", "status_code"))
-            or any(fixture.get(key) is not None for key in ("home_score", "away_score", "home_ht_score", "away_ht_score"))
-            or fixture.get("has_provider_scores") is not False):
-        return None
-    event = candidates[0]
     confirmed = day_events.get(int(event["event_id"])) or {}
     if (str(event.get("status") or "").strip().lower() != "pending"
             or not same_provider_event(confirmed, event)):
         return None
-    if not all(names_closest_team(str(event.get(side) or ""), str(fixture.get(f"{side}_team_name") or ""),
-                                  fixture.get("league_team_names") or []) for side in ("home", "away")):
-        return None
-    claims = sum(other["event_id"] == event["event_id"]
-                 for others in stale_candidates_by_fixture.values() for other in others)
-    event_dt = datetime.fromisoformat(str(event["date"]).replace("Z", "+00:00")).astimezone(timezone.utc)
-    if claims != 1 or not same_day_unannounced(source_dt, event_dt):
+    if not same_day_unannounced(fixture["source_match_starting_at"], _event_start(event)):
         return None
     return event
 
@@ -2721,6 +2756,7 @@ class OddsStageWriter:
         self.operation_count = 0
         self.row_count = 0
         self.identity_exclusion_ids: List[int] = []
+        self.schedule_hold_ids: List[int] = []
         self.handle.write(json.dumps({
             "type": "header",
             "schema_version": ODDS_STAGE_SCHEMA_VERSION,
@@ -2760,6 +2796,11 @@ class OddsStageWriter:
         }, separators=(",", ":")) + "\n")
         self.operation_count += 1
 
+    def write_schedule_hold(self, fixture_id: int) -> None:
+        self.schedule_hold_ids.append(int(fixture_id))
+        self.handle.write(json.dumps({"type": "schedule_hold", "fixture_id": int(fixture_id)}, separators=(",", ":")) + "\n")
+        self.operation_count += 1
+
     def complete(self) -> None:
         self.handle.write(json.dumps({
             "type": "trailer",
@@ -2767,6 +2808,7 @@ class OddsStageWriter:
             "operation_count": self.operation_count,
             "row_count": self.row_count,
             **({"identity_exclusion_ids": self.identity_exclusion_ids} if self.identity_exclusion_ids else {}),
+            **({"schedule_hold_ids": self.schedule_hold_ids} if self.schedule_hold_ids else {}),
         }, separators=(",", ":")) + "\n")
         self.handle.flush()
         self.handle.close()
@@ -2829,8 +2871,28 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
     staged_row_count = 0
     skipped_out_of_scope = 0
     identity_exclusion_ids: List[int] = []
+    schedule_hold_ids: List[int] = []
     fixture_scope_cache: Dict[int, bool] = {}
     now_utc = datetime.now(timezone.utc)
+
+    def p3_owns_fixture(fixture_id: int) -> bool:
+        owned = fixture_scope_cache.get(fixture_id)
+        if owned is None:
+            starting_at = session.execute(
+                text("select starting_at from fixtures where id = :fixture_id"),
+                {"fixture_id": fixture_id},
+            ).scalar_one_or_none()
+            if isinstance(starting_at, str):
+                starting_at = parse_timestamp(starting_at)
+            if isinstance(starting_at, datetime) and starting_at.tzinfo is not None:
+                starting_at = starting_at.astimezone(timezone.utc).replace(tzinfo=None)
+            owned = fixture_priority_bucket(
+                starting_at if isinstance(starting_at, datetime) else None,
+                now_utc.replace(tzinfo=None),
+            ) == "p3"
+            fixture_scope_cache[fixture_id] = owned
+        return owned
+
     try:
         with opener(path, "rt", encoding="utf-8") as handle:
             for line_number, raw_line in enumerate(handle, start=1):
@@ -2858,7 +2920,7 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
                         raise ValueError("stage has an invalid trailer")
                     trailer = record
                     continue
-                if header is None or trailer is not None or record_type not in {"operation", "identity_exclusion"}:
+                if header is None or trailer is not None or record_type not in {"operation", "identity_exclusion", "schedule_hold"}:
                     raise ValueError(f"invalid odds stage record at line {line_number}")
                 if record_type == "identity_exclusion":
                     fixture_id = record.get("fixture_id")
@@ -2879,6 +2941,17 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
                     identity_exclusion_ids.append(fixture_id)
                     operation_count += 1
                     continue
+                if record_type == "schedule_hold":
+                    fixture_id = record.get("fixture_id")
+                    if header.get("priority") != "p3" or type(fixture_id) is not int or fixture_id in schedule_hold_ids:
+                        raise ValueError("invalid P3 schedule hold")
+                    schedule_hold_ids.append(fixture_id)
+                    if p3_owns_fixture(fixture_id):
+                        session.execute(text("delete from odds_outcomes where fixture_id = :fixture_id"), {"fixture_id": fixture_id})
+                        operation_count += 1
+                    else:
+                        skipped_out_of_scope += 1
+                    continue
                 fixture_id = int(record["fixture_id"])
                 bookmaker_id = int(record["bookmaker_id"])
                 market_keys = [str(key) for key in record.get("market_keys") or [] if key]
@@ -2893,25 +2966,9 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
                 if any(str(row.get("market_key") or "") not in market_keys for row in rows):
                     raise ValueError(f"undeclared market key in stage operation at line {line_number}")
 
-                if header.get("priority") == "p3":
-                    owned = fixture_scope_cache.get(fixture_id)
-                    if owned is None:
-                        starting_at = session.execute(
-                            text("select starting_at from fixtures where id = :fixture_id"),
-                            {"fixture_id": fixture_id},
-                        ).scalar_one_or_none()
-                        if isinstance(starting_at, str):
-                            starting_at = parse_timestamp(starting_at)
-                        if isinstance(starting_at, datetime) and starting_at.tzinfo is not None:
-                            starting_at = starting_at.astimezone(timezone.utc).replace(tzinfo=None)
-                        owned = fixture_priority_bucket(
-                            starting_at if isinstance(starting_at, datetime) else None,
-                            now_utc.replace(tzinfo=None),
-                        ) == "p3"
-                        fixture_scope_cache[fixture_id] = owned
-                    if not owned:
-                        skipped_out_of_scope += 1
-                        continue
+                if header.get("priority") == "p3" and not p3_owns_fixture(fixture_id):
+                    skipped_out_of_scope += 1
+                    continue
 
                 preserve_existing = bool(header.get("calendar_history"))
                 if not preserve_existing:
@@ -2932,6 +2989,8 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
             raise ValueError("odds stage operation count does not match trailer")
         if trailer.get("identity_exclusion_ids", []) != identity_exclusion_ids:
             raise ValueError("P3 identity exclusion trailer does not match")
+        if trailer.get("schedule_hold_ids", []) != schedule_hold_ids:
+            raise ValueError("P3 schedule hold trailer does not match")
         expected_rows = int(trailer.get("row_count", -1))
         if expected_rows != staged_row_count:
             raise ValueError("odds stage row count does not match trailer")
@@ -4644,6 +4703,7 @@ def main() -> None:
             log.warning("Failed to write debug odds %s: %s", args.debug_odds_out, exc)
 
     p3_isolation_conflicts: List[Dict[str, object]] | None = None
+    p3_schedule_holds: List[Dict[str, object]] = []
     if args.report_out:
         report = {
             "generated_at": utc_now_iso(),
@@ -4696,10 +4756,12 @@ def main() -> None:
                 source_scope = json.loads(args.p3_source_scope_report.read_text(encoding="utf-8"))
                 report["canonical_scope_sha256"] = scope_sha256(source_scope)
                 p3_isolation_conflicts = certify_p3_isolation(report, source_scope, datetime.now(timezone.utc))
+                p3_schedule_holds = schedule_holds(report, source_scope)
             except (OSError, TypeError, ValueError) as exc:
                 if stage_writer is not None:
                     stage_writer.abort()
-                unresolved = [row["fixture_id"] for row in moneyline_coverage if row["matching_status"] != "matched"]
+                unresolved = [row["fixture_id"] for row in moneyline_coverage
+                              if row["matching_status"] not in {"matched", SCHEDULE_HOLD}]
                 log.error("P3 refused: unmatched_fixtures=%s ids=%s", len(unresolved), unresolved[:25])
                 try:
                     write_rejected_report(Path(args.report_out), report, str(exc))
@@ -4707,6 +4769,10 @@ def main() -> None:
                     log.warning("Could not keep the refused P3 report: %s", write_error)
                 raise SystemExit(f"P3 identity isolation refused: {exc}") from exc
             report["identity_isolation_conflicts"] = p3_isolation_conflicts
+            report["schedule_holds"] = p3_schedule_holds
+            if p3_schedule_holds:
+                log.warning("P3 holding back odds for %s fixtures with an unconfirmed date: ids=%s",
+                            len(p3_schedule_holds), [row["fixture_id"] for row in p3_schedule_holds])
         write_report_atomic(Path(args.report_out), report)
 
     observation_run_id = None
@@ -4765,6 +4831,8 @@ def main() -> None:
                 raise SystemExit("P3 stage requires a certified identity isolation report")
             for conflict in p3_isolation_conflicts:
                 stage_writer.write_identity_exclusion(int(conflict["fixture_id"]))
+            for hold in p3_schedule_holds:
+                stage_writer.write_schedule_hold(int(hold["fixture_id"]))
         stage_writer.complete()
         log.info(
             "Wrote complete odds stage %s operations=%s rows=%s",
