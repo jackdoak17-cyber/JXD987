@@ -1576,6 +1576,11 @@ def league_coverage_gap(
                     for row in result.moneyline_coverage
                 )):
             return None
+        # Every fixture is held back for an unconfirmed date. Each one has its
+        # own event, so the league mapping works and nothing is missing.
+        if (len(result.moneyline_coverage) == result.fixtures_fetched
+                and all(row.get("matching_status") == SCHEDULE_HOLD for row in result.moneyline_coverage)):
+            return None
         return {
             "league_id": result.league_id,
             "reason": "provider_events_but_no_fixture_matches",

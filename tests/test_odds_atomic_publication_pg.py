@@ -615,6 +615,11 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         self.publish_same_day_match({1002: self.QUOTES}, event_day_offset=1)
         self.assert_only_the_neighbour_is_priced()
 
+    def test_p3_publishes_a_league_with_only_a_held_fixture(self) -> None:
+        self.publish_same_day_match({}, event_day_offset=-1)
+        self.assertEqual(self.stored("odds_outcomes", 1001), [])
+        self.assertEqual(self.stored("fixture_delivery_odds", 1001), [])
+
     def test_p3_hold_survives_the_kickoff_being_announced_during_the_run(self) -> None:
         self.add_priced_neighbour()
         self.publish_same_day_match({1002: self.QUOTES}, event_day_offset=-1, before_commit=

@@ -373,7 +373,7 @@ def test_rejected_report_survives_the_wrapper_archiving_the_previous_one(tmp_pat
     assert saved.exists() and not report_path.exists()
 
 
-def run_p3(tmp_path, monkeypatch, start, events):
+def run_p3(tmp_path, monkeypatch, start, events, third_start=None):
     """Run the real P3 fetch command against a disposable SQLite file."""
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
@@ -385,7 +385,7 @@ def run_p3(tmp_path, monkeypatch, start, events):
     session = sessionmaker(bind=engine)()
     names = ["Rio Ave", "Moreirense", "Arouca", "Benfica", "Porto", "Nacional"]
     session.add_all([Team(id=n + 1, name=name) for n, name in enumerate(names)])
-    starts = {1: start, 2: start, 3: upcoming(20)}  # the third always has a normal event
+    starts = {1: start, 2: start, 3: third_start or upcoming(20)}  # the third normally has a normal event
     session.add_all([
         Fixture(id=fixture_id, league_id=462, starting_at=starts[fixture_id], status="NS", status_code="NS",
                 home_team_id=home, away_team_id=away, extra={"placeholder": False})
