@@ -390,7 +390,7 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         p2_report = {"priority": "p2", "generated_at": observed, "errors": [],
             "coverage_gaps": [], "market_parse_gaps": [], "moneyline_coverage": [{
                 "fixture_id": 1001, "matching_status": "matched", "event_id": 9001,
-                "event": {"date": corrected.isoformat()}, "odds_response_status": "received",
+                "event": {"date": corrected.isoformat(), "status": "pending"}, "odds_response_status": "received",
                 "supported_moneyline_bookmakers": ["bet365"]}]}
         self.publish_p3_identity([], retry, p2_report=p2_report)
         with psycopg2.connect(self.url) as conn:
@@ -720,6 +720,31 @@ class AtomicOddsPostgresTests(unittest.TestCase):
             reconcile(conn)
         self.assertEqual(self.stored("odds_outcomes",1001),[])
         self.assertEqual(self.stored("fixture_delivery_odds",1001),[])
+
+    def test_p2_hold_keeps_the_neighbour_in_p3_coverage_without_hiding_it(self):
+        self.add_priced_neighbour()
+        start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=9)
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("update public.fixtures set starting_at=%s where id=1002", (start.replace(tzinfo=None),))
+        with sqlite3.connect(self.sqlite_db) as db:
+            db.execute("update fixtures set starting_at=? where id=1002", (start.isoformat(),))
+            db.execute("create table odds_prematch_holds(fixture_id integer primary key)")
+            db.execute("insert into odds_prematch_holds values(1002)")
+        self.observation()
+        self.publish_same_day_match({1001: self.QUOTES})
+        self.assertEqual(self.stored("fixture_delivery_odds", 1001), self.PUBLISHED)
+        self.assertEqual(self.stored("fixture_delivery_odds", 1002), [])
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("select fixture_id from public.fixture_odds_active_conflicts")
+            self.assertEqual(cur.fetchall(), [])
+
+    def test_near_hold_cannot_delete_settled_history(self):
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("update public.fixtures set status='FT',status_code='FT',home_score=1,away_score=0 where id=1001")
+        self.csv_path.write_text(self.csv_path.read_text().splitlines()[0] + "\n")
+        stage_and_upsert(self.url, self.csv_path, "test", [384], 0, 14, ["moneyline"],
+                         False, None, None, True, held_fixture_ids=[1001])
+        self.assertEqual(self.stored("odds_outcomes", 1001), [("home", "2.0")])
 
     def test_p3_held_fixture_is_priced_again_once_the_dates_agree(self) -> None:
         self.add_priced_neighbour()

@@ -1895,6 +1895,19 @@ def fetch_league_odds_payload(
                     schedule_hold_ids.add(fixture_id)
 
         # Decide once, before any price request, including events found by a day lookup.
+        # Never award a duplicated local pairing to the first row by iteration order.
+        for eid, fid in event_to_fixture.items():
+            if fid not in prematch:
+                continue
+            source = prematch[fid]
+            candidate = next(e for e in event_candidates_by_fixture[fid] if e["event_id"] == eid)
+            event_dt = _event_start(candidate).replace(tzinfo=None)
+            for other_id, other in prematch.items():
+                if (other_id != fid and other["home_team_name"] == source["home_team_name"]
+                        and other["away_team_name"] == source["away_team_name"]
+                        and authoritative_event_date_match(event_dt, other)):
+                    withheld[fid] = withheld[other_id] = "ambiguous"
+                    event_candidates_by_fixture.setdefault(other_id, []).append(candidate)
         for fid, source in prematch.items():
             candidates = event_candidates_by_fixture.get(fid, [])
             if not candidates:
@@ -2326,7 +2339,8 @@ def same_provider_event(first: Dict[str, object], second: Dict[str, object]) -> 
 
 
 def open_fixture(fixture: dict) -> bool:
-    return (all(str(fixture.get(key) or "").upper() == "NS" for key in ("status", "status_code"))
+    return (not fixture.get("provider_placeholder") and not fixture.get("provider_participant_placeholder")
+            and all(str(fixture.get(key) or "").upper() == "NS" for key in ("status", "status_code"))
             and all(fixture.get(key) is None for key in ("home_score", "away_score", "home_ht_score", "away_ht_score"))
             and fixture.get("has_provider_scores") is False)
 
@@ -4607,7 +4621,7 @@ def main() -> None:
         if args.priority in {"p1", "p2"}:
             for coverage in result.moneyline_coverage:
                 fid = coverage["fixture_id"]
-                if (fixtures_by_id[fid]["_priority_write_owned"]
+                if (fixtures_by_id[fid]["_priority_write_owned"] and not fixtures_by_id[fid]["is_settled"]
                         and coverage["matching_status"] in {SCHEDULE_HOLD, "prematch_withheld", "identity_conflict"}):
                     set_prematch_hold(session, fid, True)
             session.commit()

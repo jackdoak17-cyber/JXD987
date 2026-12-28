@@ -26,7 +26,8 @@ def evidence():
     }
     matched = lambda fixture_id: {
         "fixture_id": fixture_id, "league_id": 591, "matching_status": "matched",
-        "event_id": 800 + fixture_id, "event": {"date": "2026-12-20T15:30:00Z"},
+        "event_id": 800 + fixture_id, "candidate_event_ids": [800 + fixture_id],
+        "event": {"date": "2026-12-20T15:30:00Z", "status": "pending"},
         "odds_response_status": "received",
     }
     conflict = {

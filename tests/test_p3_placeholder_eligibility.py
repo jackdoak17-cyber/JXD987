@@ -153,7 +153,8 @@ def test_canonical_placeholder_resolved_only_in_targeted_provider_refresh_is_def
     matched = lambda fixture_id: {
         "fixture_id": fixture_id, "league_id": 8, "matching_status": "matched",
         "event_id": 76760660 if fixture_id == 19914176 else 800,
-        "event": {"date": provider_start.isoformat()}, "odds_response_status": "received",
+        "candidate_event_ids": [76760660 if fixture_id == 19914176 else 800],
+        "event": {"date": provider_start.isoformat(), "status": "pending"}, "odds_response_status": "received",
     }
     report = {
         "priority": "p3", "generated_at": (now + timedelta(minutes=1)).isoformat(),

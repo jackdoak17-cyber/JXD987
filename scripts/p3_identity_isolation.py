@@ -50,7 +50,7 @@ def _instant(value: object) -> datetime:
 
 def kickoff_unannounced(source_start: datetime) -> bool:
     """SportMonks stores 00:00 UTC until a kickoff time is announced."""
-    return (source_start.hour, source_start.minute, source_start.second) == (0, 0, 0)
+    return source_start.time() == datetime.min.time()
 
 
 def same_day_unannounced(source_start: datetime, event_start: datetime) -> bool:
@@ -71,15 +71,13 @@ def event_date_accepted(row: dict, source_start: datetime, event_start: datetime
     out of the fixture rows because the coverage validator rejects a fixture
     whose P3 and P2 rows differ in any field.
     """
-    if str(row["event"].get("status", "pending")).strip().lower() != "pending":
+    if str(row["event"].get("status")).strip().lower() != "pending":
         return False
-    if row.get("candidate_event_ids", [row.get("event_id")]) != [row.get("event_id")]:
+    if type(row.get("event_id")) is not int or row.get("candidate_event_ids") != [row["event_id"]]:
         return False
     if abs(event_start - source_start) <= MAX_EVENT_DRIFT:
         return not other_day_unannounced(source_start, event_start)
     return (isinstance(same_day_ids, list) and row.get("fixture_id") in same_day_ids
-            and str(row["event"].get("status") or "").strip().lower() == "pending"
-            and row.get("candidate_event_ids") == [row.get("event_id")]
             and same_day_unannounced(source_start, event_start))
 
 

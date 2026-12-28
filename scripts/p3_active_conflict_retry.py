@@ -19,7 +19,7 @@ import psycopg2
 from jxd import SportMonksClient
 from jxd.odds_api_client import OddsApiClient
 from scripts.p3_identity_isolation import other_day_unannounced
-from scripts.sync_odds import EXACT_TEAM_SCORE, load_league_map, score_name_match, team_aliases
+from scripts.sync_odds import EXACT_TEAM_SCORE, load_league_map, same_provider_event, score_name_match, team_aliases
 from scripts.validate_moneyline_coverage import get_db_url
 
 MAX_EVENT_DRIFT = timedelta(hours=3)
@@ -56,7 +56,7 @@ def matching_events(events: list, fixture: dict) -> list[dict]:
             continue
         if (abs(event_at - source_at) <= MAX_EVENT_DRIFT
                 and not other_day_unannounced(source_at, event_at)
-                and str(event.get("status", "pending")).strip().lower() == "pending"
+                and str(event.get("status")).strip().lower() == "pending"
                 and score_name_match(str(event.get("home") or ""), home_aliases) >= EXACT_TEAM_SCORE
                 and score_name_match(str(event.get("away") or ""), away_aliases) >= EXACT_TEAM_SCORE):
             matches.append({"event_id": int(event["id"]), "date": event_at.isoformat(),
@@ -85,7 +85,7 @@ def capture(active: dict, fixture: dict, scope: dict, sportmonks: SportMonksClie
         if state in FINAL_STATES:
             report["status"] = "official_final"
             return report
-        if state != "NS":
+        if state != "NS" or data.get("scores"):
             report["status"] = "source_not_open"
             return report
         aliases = load_league_map(Path(__file__).resolve().parents[1] / "config" / "odds_api_leagues.json").get(fixture["league_id"], [])
@@ -101,7 +101,9 @@ def capture(active: dict, fixture: dict, scope: dict, sportmonks: SportMonksClie
                 raise ValueError("date-scoped provider events were not a list")
             for event in events:
                 if isinstance(event, dict) and str(event.get("id", "")).isdigit():
-                    events_by_id[int(event["id"])] = event
+                    previous = events_by_id.setdefault(int(event["id"]), event)
+                    if not same_provider_event(previous, event):
+                        raise ValueError("conflicting exact fixture observations")
         report["provider_observed_at"] = datetime.now(timezone.utc).isoformat()
         candidates = matching_events(list(events_by_id.values()), fixture)
         report["candidate_event_ids"] = [row["event_id"] for row in candidates]
@@ -119,6 +121,9 @@ def capture(active: dict, fixture: dict, scope: dict, sportmonks: SportMonksClie
                          and str(row.get("id")) == str(event["event_id"])]
         if response and (len(matching_odds) != 1 or len(response) != 1):
             raise ValueError("exact provider odds response did not identify only the selected event")
+        original = events_by_id[event["event_id"]]
+        if matching_odds and not same_provider_event(original, {**original, **matching_odds[0]}):
+            raise ValueError("exact fixture status or identity changed during pricing")
         report["odds_response_status"] = "received" if matching_odds else "empty"
         report["status"] = "matched"
         return report

@@ -478,7 +478,7 @@ class AtomicOddsPublication:
                         and row.get("odds_response_status") == "received" and event_at is not None
                         and event_at.tzinfo is not None and abs(event_at - expected) <= timedelta(hours=3)
                         and not other_day_unannounced(expected, event_at.astimezone(timezone.utc))
-                        and str(event.get("status", "pending")).strip().lower() == "pending"):
+                        and str(event.get("status")).strip().lower() == "pending"):
                     supported = row.get("supported_moneyline_bookmakers")
                     if not isinstance(supported, list) or not all(isinstance(value, str) for value in supported):
                         continue

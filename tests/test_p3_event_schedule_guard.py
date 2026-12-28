@@ -13,7 +13,8 @@ def scope(starts):
 
 
 def matched(fixture_id, date):
-    return {"fixture_id": fixture_id, "matching_status": "matched", "event": {"date": date.isoformat()}}
+    return {"fixture_id": fixture_id, "matching_status": "matched", "event_id": 900, "candidate_event_ids": [900],
+            "event": {"date": date.isoformat(), "status": "pending"}}
 
 
 def test_current_provider_event_and_small_kickoff_change_pass():
