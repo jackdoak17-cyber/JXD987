@@ -285,6 +285,7 @@ def fetch_league_coverage(
             [row["fixture_id"] for row in (identity_conflicts or [])],
             [row["league_id"] for row in (identity_conflicts or [])],
             [row["source_starting_at"] for row in (identity_conflicts or [])],
+            [row.get("schedule_hold") is True for row in (identity_conflicts or [])],
             min_price,
             max_price,
             min_price,
@@ -323,13 +324,13 @@ with visible_fixtures as (
     )
     and not exists (
       select 1
-      from unnest(%s::bigint[], %s::bigint[], %s::timestamptz[])
-        as conflict(fixture_id, league_id, source_starting_at)
+      from unnest(%s::bigint[], %s::bigint[], %s::timestamptz[], %s::boolean[])
+        as conflict(fixture_id, league_id, source_starting_at, schedule_hold)
       where conflict.fixture_id = {fixture_id_column}
         and conflict.league_id = f.league_id
         and conflict.source_starting_at = f.starting_at
-        and upper(regexp_replace(coalesce(f.status, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
-        and upper(regexp_replace(coalesce(f.status_code, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
+        and (f.status = 'NS' or (conflict.schedule_hold and f.status = 'SCHEDULED'))
+        and (f.status_code = 'NS' or (conflict.schedule_hold and f.status_code = 'SCHEDULED'))
         and f.home_score is null and f.away_score is null
         and f.home_ht_score is null and f.away_ht_score is null
     )

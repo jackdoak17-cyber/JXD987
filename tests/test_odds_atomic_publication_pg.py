@@ -86,7 +86,12 @@ create table public.fixture_odds_identity_observations (
   provider_event_id bigint, provider_starting_at timestamptz,
   source_observed_at timestamptz not null, provider_observed_at timestamptz not null,
   source_scope_sha256 text not null, provider_report_sha256 text not null,
-  next_retry_at timestamptz, recorded_at timestamptz default now()
+  next_retry_at timestamptz, recorded_at timestamptz default now(),
+  constraint fixture_odds_identity_observations_check check (
+    (state in ('conflict','retry') and provider_event_id is not null and provider_starting_at is not null
+     and next_retry_at is not null and resolution_reason is null)
+    or (state='resolved' and next_retry_at is null
+        and resolution_reason in ('matched_fresh_quote','matched_no_price','official_final_no_odds')))
 );
 create function public.reject_fixture_odds_identity_observation_mutation()
 returns trigger language plpgsql as $$ begin
@@ -136,6 +141,7 @@ class AtomicOddsPostgresTests(unittest.TestCase):
             with conn.cursor() as cur:
                 cur.execute("drop schema if exists operations cascade; drop schema public cascade; create schema public;")
                 cur.execute(SCHEMA)
+                cur.execute((ROOT / "supabase/migrations/20261228003500_p3_schedule_hold_resolution.sql").read_text())
                 cur.execute((ROOT / "tests/fixtures/odds_quote_verifications_record.sql").read_text())
 
     def setUp(self) -> None:
@@ -491,12 +497,13 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         self.assertTrue((self.spool / "pending" / "p2-test.json").exists())
 
     def publish_same_day_match(self, prices: dict[int, list[tuple]], *, event_day_offset: int = 0,
-                               before_commit: str | None = None) -> None:
+                               before_commit: str | None = None, prior_conflict: bool = False,
+                               new_conflict: bool = False) -> None:
         """Publish through the real P3 checks. Fixture 1001 has no announced time.
 
         Its event is on the same date, or held back on another one.
         """
-        from scripts.p3_identity_isolation import schedule_holds, scope_sha256
+        from scripts.p3_identity_isolation import certify, schedule_holds, scope_sha256
         from tests.test_p3_same_day_kickoff import FakeProvider, certified, event, fetch, fixture
 
         day = (datetime.now(timezone.utc) + timedelta(days=5)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -509,19 +516,31 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         rows = fetch([fixture(1001, start=day.replace(tzinfo=None), league_id=384)],
                      FakeProvider([event(date=(day.replace(hour=18) + timedelta(days=event_day_offset)).isoformat())])
                      ).moneyline_coverage
+        starts = {"1001": day.isoformat()}
+        if new_conflict:
+            with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+                cur.execute("select starting_at from public.fixtures where id=1002")
+                start = cur.fetchone()[0]
+            starts["1002"] = start.replace(tzinfo=timezone.utc).isoformat()
+            rows += fetch([fixture(1002, "Porto", "Nacional", start=start, league_id=384)],
+                          FakeProvider([event(901, "FC Porto", "CD Nacional",
+                                              (start - timedelta(days=1)).isoformat() + "Z")])).moneyline_coverage
         for row in rows:
             row["league_id"] = 384
         self.assertEqual(rows[0]["matching_status"], "schedule_unconfirmed" if event_day_offset else "matched")
-        report, scope, _ = certified(rows, {"1001": day.isoformat()}, [] if event_day_offset else [1001])
+        report, scope, _ = certified(rows, starts, [] if event_day_offset else [1001])
         now = datetime.now(timezone.utc).isoformat()
         scope["observed_at"] = report["generated_at"] = now
         report.update(canonical_scope_sha256=scope_sha256(scope), identity_isolation_conflicts=[],
                       schedule_holds=schedule_holds(report, scope))
+        if new_conflict:
+            report["identity_isolation_conflicts"] = certify(report, scope, datetime.now(timezone.utc))
         paths = {name: self.root / f"{name}.json" for name in ("report", "scope", "retry")}
         paths["report"].write_text(json.dumps(report))
         paths["scope"].write_text(json.dumps(scope))
         paths["retry"].write_text(json.dumps(
-            {"version": 1, "generated_at": now, "active_fixture_ids": [], "retry": None}))
+            {"version": 1, "generated_at": now, "active_fixture_ids": [1001] if prior_conflict else [],
+             "retry": {"fixture_id": 1001, "status": "in_p3_scope"} if prior_conflict else None}))
         self.csv_path.write_text("\n".join([header] + [
             f"{fixture_id},2,moneyline,{key},,{price},100,{kind},{who},{SOURCE_NEW}"
             for fixture_id, quotes in prices.items() for key, price, kind, who in quotes]) + "\n")
@@ -625,6 +644,64 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         self.publish_same_day_match({1002: self.QUOTES}, event_day_offset=-1, before_commit=
                                     "update public.fixtures set starting_at=starting_at - interval '6 hours' where id=1001")
         self.assert_only_the_neighbour_is_priced()
+
+    def test_p3_hold_survives_scheduled_status_during_publication(self) -> None:
+        self.add_priced_neighbour()
+        self.publish_same_day_match({1002: self.QUOTES}, event_day_offset=-1, before_commit=
+                                    "update public.fixtures set status='SCHEDULED',status_code='SCHEDULED' where id=1001")
+        self.assert_only_the_neighbour_is_priced()
+
+    def test_p3_hold_clears_old_prices_if_postponed_during_publication(self) -> None:
+        self.add_priced_neighbour()
+        self.publish_same_day_match({1002: self.QUOTES}, event_day_offset=-1, before_commit=
+                                    "update public.fixtures set status='POST',status_code='POSTPONED' where id=1001")
+        self.assert_only_the_neighbour_is_priced()
+
+    def seed_prior_conflict(self) -> None:
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("""insert into public.fixture_odds_identity_observations
+                (fixture_id,league_id,state,source_starting_at,provider_event_id,provider_starting_at,
+                 source_observed_at,provider_observed_at,source_scope_sha256,provider_report_sha256,next_retry_at)
+                select id,league_id,'conflict',starting_at,900,starting_at-interval '1 day',
+                       now(),now(),repeat('a',64),repeat('b',64),now() from public.fixtures where id=1001""")
+
+    def test_p3_hold_resolves_prior_conflict_without_claiming_a_price(self) -> None:
+        self.seed_prior_conflict()
+        self.add_priced_neighbour()
+        self.publish_same_day_match({1002: self.QUOTES}, event_day_offset=-1, prior_conflict=True)
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("select fixture_id from public.fixture_odds_active_conflicts")
+            self.assertEqual(cur.fetchall(), [])
+            cur.execute("select state,resolution_reason from public.fixture_odds_identity_observations order by id")
+            self.assertEqual(cur.fetchall(), [("conflict", None), ("resolved", "schedule_unconfirmed")])
+        for table in ("odds_outcomes", "fixture_delivery_odds"):
+            self.assertEqual(self.stored(table, 1001), [])
+            self.assertEqual(self.stored(table, 1002), self.PUBLISHED)
+
+    def test_p3_hold_frees_the_single_conflict_slot(self) -> None:
+        self.seed_prior_conflict()
+        self.add_priced_neighbour()
+        self.publish_same_day_match({}, event_day_offset=-1, prior_conflict=True, new_conflict=True)
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("select fixture_id from public.fixture_odds_active_conflicts")
+            self.assertEqual(cur.fetchall(), [(1002,)])
+
+    def test_p3_hold_visibility_and_prices_roll_back_together(self) -> None:
+        self.seed_prior_conflict()
+        original = AtomicOddsPublication._record_p3_identity
+
+        def fail_after_resolution(context):
+            original(context)
+            self.assertEqual(context.identity_report["resolved_fixture_ids"], [1001])
+            raise RuntimeError("injected after resolution")
+
+        with patch.object(AtomicOddsPublication, "_record_p3_identity", fail_after_resolution), \
+                self.assertRaisesRegex(RuntimeError, "injected after resolution"):
+            self.publish_same_day_match({}, event_day_offset=-1, prior_conflict=True)
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("select fixture_id from public.fixture_odds_active_conflicts")
+            self.assertEqual(cur.fetchall(), [(1001,)])
+        self.assertEqual(self.identities(), ("2.0", "2.0", "2.0"))
 
     def test_p3_held_fixture_is_priced_again_once_the_dates_agree(self) -> None:
         self.add_priced_neighbour()

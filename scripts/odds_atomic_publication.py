@@ -416,15 +416,14 @@ class AtomicOddsPublication:
                 )
                 self.identity_report["deleted_conflict_odds_rows"] += cur.rowcount
             for hold in holds:
-                # Remove prices published before the dates disagreed. Nothing is
-                # written to the conflict table, so the fixture stays visible.
+                # Clear prior prices even if scheduling changed while fetching.
                 # A kickoff announced during this run is no reason to stop it:
                 # the next scan prices the fixture again.
                 cur.execute(
                     """select f.starting_at from public.fixtures f
                        where f.id = %s and f.league_id = %s
-                         and upper(regexp_replace(coalesce(f.status, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
-                         and upper(regexp_replace(coalesce(f.status_code, ''), '[^A-Z0-9]+', '_', 'g')) = 'NS'
+                         and f.status in ('NS', 'SCHEDULED', 'POST', 'POSTP', 'POSTPONED')
+                         and f.status_code in ('NS', 'SCHEDULED', 'POST', 'POSTP', 'POSTPONED')
                          and f.home_score is null and f.away_score is null
                          and f.home_ht_score is null and f.away_ht_score is null""",
                     (hold["fixture_id"], hold["league_id"]),
@@ -432,10 +431,12 @@ class AtomicOddsPublication:
                 current = cur.fetchone()
                 if current is None:
                     continue
-                starting_at = current[0] if current[0].tzinfo else current[0].replace(tzinfo=timezone.utc)
+                starting_at = current[0] or datetime.fromisoformat(hold["source_starting_at"])
+                if starting_at.tzinfo is None:
+                    starting_at = starting_at.replace(tzinfo=timezone.utc)
                 cur.execute("delete from public.odds_outcomes where fixture_id = %s", (hold["fixture_id"],))
                 self.identity_report["deleted_schedule_hold_odds_rows"] += cur.rowcount
-                self.schedule_holds.append({**hold, "source_starting_at": starting_at.isoformat()})
+                self.schedule_holds.append({**hold, "source_starting_at": starting_at.isoformat(), "schedule_hold": True})
 
     @staticmethod
     def _next_p3_tick(now: datetime) -> datetime:
@@ -506,6 +507,24 @@ class AtomicOddsPublication:
                         ([row["fixture_id"] for row in self.schedule_holds],))
             if int(cur.fetchone()[0]) != 0:
                 raise RuntimeError("held fixture retained canonical odds")
+            # A previous conflict hides the fixture until its identity is resolved.
+            # Resolve it before counting this scan's genuinely uncertain matches.
+            for hold in self.schedule_holds:
+                if hold["fixture_id"] not in self.identity_active_before:
+                    continue
+                cur.execute(
+                    """insert into public.fixture_odds_identity_observations
+                       (fixture_id, league_id, state, resolution_reason, source_starting_at,
+                        provider_event_id, provider_starting_at, source_observed_at, provider_observed_at,
+                        source_scope_sha256, provider_report_sha256)
+                       values (%s, %s, 'resolved', 'schedule_unconfirmed', %s, %s, %s, %s, %s, %s, %s)""",
+                    (hold["fixture_id"], hold["league_id"],
+                     self.identity_source_scope["canonical_p3_starting_at"][str(hold["fixture_id"])],
+                     hold["provider_event_id"], hold["provider_starting_at"], hold["source_observed_at"],
+                     hold["provider_observed_at"], self.identity_report["source_scope_sha256"],
+                     self.identity_report["provider_report_sha256"]),
+                )
+                self.identity_report["resolved_fixture_ids"].append(hold["fixture_id"])
             cur.execute("select fixture_id from public.fixture_odds_active_conflicts")
             active_ids = {int(row[0]) for row in cur.fetchall()}
             if len(active_ids) > 1:
