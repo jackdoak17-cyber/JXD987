@@ -210,3 +210,19 @@ def test_only_match_moved_four_hours(db, tmp_path, monkeypatch, lane):
     result = run(tmp_path, monkeypatch, lane, Provider([event(date="2032-01-10T04:15:00Z")]))
     assert result == {1: "identity_conflict"}
     assert not prices(db)
+
+
+@pytest.mark.parametrize("boundary", ["events", "odds/multi"])
+def test_p1_kickoff_during_request_preserves_previous_prices(db, tmp_path, monkeypatch, boundary):
+    class CrossingProvider(Provider):
+        def request(self, endpoint, params):
+            rows = super().request(endpoint, params)
+            if endpoint == boundary:
+                monkeypatch.setattr(sync, "utc_now_naive", lambda: START)
+            return rows
+
+    provider = CrossingProvider([event(date="2032-01-10T00:00:00Z"), neighbour()])
+    result = run(tmp_path, monkeypatch, "p1", provider)
+    assert result[1] == "prematch_withheld"
+    assert prices(db) == [1.2]
+    assert not json.load(gzip.open(tmp_path/"quotes.json.gz"))["quotes"]

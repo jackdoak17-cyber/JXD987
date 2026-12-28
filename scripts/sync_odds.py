@@ -4630,7 +4630,11 @@ def main() -> None:
         if args.priority in {"p1", "p2"}:
             for coverage in result.moneyline_coverage:
                 fid = coverage["fixture_id"]
-                if (fixtures_by_id[fid]["_priority_write_owned"] and not fixtures_by_id[fid]["is_settled"]
+                # A request can straddle kickoff. Discard that observation,
+                # but preserve the final pre-match snapshot for history.
+                source = fixtures_by_id[fid]
+                if (source["_priority_write_owned"] and not source["is_settled"]
+                        and source["starting_at"] > utc_now_naive()
                         and coverage["matching_status"] in {SCHEDULE_HOLD, "prematch_withheld", "identity_conflict"}):
                     set_prematch_hold(session, fid, True)
             session.commit()
