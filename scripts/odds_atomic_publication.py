@@ -14,8 +14,9 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -23,9 +24,9 @@ from typing import Any
 import psycopg2
 
 try:
-    from .p3_identity_isolation import certify as certify_p3_isolation, schedule_holds
+    from .p3_identity_isolation import certify as certify_p3_isolation, other_day_unannounced, schedule_holds
 except ImportError:
-    from p3_identity_isolation import certify as certify_p3_isolation, schedule_holds
+    from p3_identity_isolation import certify as certify_p3_isolation, other_day_unannounced, schedule_holds
 
 try:
     from .odds_delivery_quote_verification import (
@@ -297,14 +298,18 @@ class AtomicOddsPublication:
         placeholder_candidates = moneyline.p3_placeholder_candidates(
             os.environ.get("ODDS_SYNC_REPORT_PATH", ""), datetime.now(timezone.utc), max_evidence_age_hours
         )
+        from scripts.export_odds_to_supabase_psql import prematch_holds
+        with closing(sqlite3.connect(f"file:{self.sqlite_db}?mode=ro", uri=True)) as source:
+            near_holds = prematch_holds(source)
         coverage = moneyline.fetch_league_coverage(
             self.connection, leagues, days_forward, min_price, max_price, placeholder_candidates,
             identity_conflicts=list({row["fixture_id"]: row for row in
                                      [*self.identity_active_before.values(), *self.identity_conflicts,
-                                      *self.schedule_holds]}.values()),
+                                      *near_holds, *self.schedule_holds]}.values()),
         )
         evidence, errors = moneyline.load_provider_evidence(
-            reports, max_evidence_age_hours
+            reports, max_evidence_age_hours,
+            held_ids={row["fixture_id"] for row in [*near_holds, *self.schedule_holds]},
         )
         failures, gaps, pipeline_failures, unresolved = moneyline.evaluate_provider_aware_failures(
             coverage, evidence, fail_below_pct
@@ -323,6 +328,7 @@ class AtomicOddsPublication:
             "placeholder_exclusion_candidates": placeholder_candidates,
             "identity_conflict_exclusion_ids": sorted({*self.identity_active_before, *(row["fixture_id"] for row in self.identity_conflicts)}),
             "schedule_hold_fixture_ids": [row["fixture_id"] for row in self.schedule_holds],
+            "near_hold_fixture_ids": [row["fixture_id"] for row in near_holds],
             "provider_evidence_fixture_count": len(evidence),
             "provider_evidence_errors": errors,
             "provider_gaps": gaps,
@@ -470,7 +476,9 @@ class AtomicOddsPublication:
                 event_at = datetime.fromisoformat(str(event["date"]).replace("Z", "+00:00")) if isinstance(event, dict) else None
                 if (row.get("matching_status") == "matched" and row.get("event_id") == event_id
                         and row.get("odds_response_status") == "received" and event_at is not None
-                        and event_at.tzinfo is not None and abs(event_at - expected) <= timedelta(hours=3)):
+                        and event_at.tzinfo is not None and abs(event_at - expected) <= timedelta(hours=3)
+                        and not other_day_unannounced(expected, event_at.astimezone(timezone.utc))
+                        and str(event.get("status", "pending")).strip().lower() == "pending"):
                     supported = row.get("supported_moneyline_bookmakers")
                     if not isinstance(supported, list) or not all(isinstance(value, str) for value in supported):
                         continue
@@ -510,7 +518,7 @@ class AtomicOddsPublication:
             # A previous conflict hides the fixture until its identity is resolved.
             # Resolve it before counting this scan's genuinely uncertain matches.
             for hold in self.schedule_holds:
-                if hold["fixture_id"] not in self.identity_active_before:
+                if hold.get("unsafe_event") or hold["fixture_id"] not in self.identity_active_before:
                     continue
                 cur.execute(
                     """insert into public.fixture_odds_identity_observations
@@ -565,6 +573,7 @@ class AtomicOddsPublication:
                             try:
                                 event_at = datetime.fromisoformat(str(event["date"]).replace("Z", "+00:00"))
                                 valid_event = (event_at.tzinfo is not None and abs(event_at - current_start) <= timedelta(hours=3)
+                                               and not other_day_unannounced(current_start, event_at.astimezone(timezone.utc))
                                                and type(event.get("event_id")) is int)
                             except (KeyError, TypeError, ValueError):
                                 valid_event = False

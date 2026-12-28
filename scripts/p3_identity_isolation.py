@@ -11,7 +11,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from scripts.fixture_placeholder_policy import MAX_PENDING_REFRESH_AGE, expected_unresolved_placeholder, resolved_provider_identity
 
-POLICY_VERSION = "p3-identity-isolation-v1"
+POLICY_VERSION = "p3-identity-isolation-v2"
 MAX_CONFLICTS = 1
 MAX_SOURCE_AGE = timedelta(minutes=30)
 MAX_REPORT_AGE = timedelta(hours=6)
@@ -71,6 +71,10 @@ def event_date_accepted(row: dict, source_start: datetime, event_start: datetime
     out of the fixture rows because the coverage validator rejects a fixture
     whose P3 and P2 rows differ in any field.
     """
+    if str(row["event"].get("status", "pending")).strip().lower() != "pending":
+        return False
+    if row.get("candidate_event_ids", [row.get("event_id")]) != [row.get("event_id")]:
+        return False
     if abs(event_start - source_start) <= MAX_EVENT_DRIFT:
         return not other_day_unannounced(source_start, event_start)
     return (isinstance(same_day_ids, list) and row.get("fixture_id") in same_day_ids
@@ -189,6 +193,26 @@ def schedule_holds(report: dict, scope: dict) -> list[dict]:
     if not all(other_day_unannounced(_instant(row["source_starting_at"]), _instant(row["provider_starting_at"]))
                for row in holds):
         raise ValueError("P3 held fixture does not have an unconfirmed date")
+    # A pending fixture may also have an unsafe normal-window event. Withhold
+    # its prices, but never use this as proof to clear an identity conflict.
+    for row in report.get("moneyline_coverage") or []:
+        if row.get("matching_status") != "prematch_withheld":
+            continue
+        events = row.get("withheld_events")
+        fid = row["fixture_id"]
+        if (row.get("reason") not in {"not_prematch", "ambiguous", "team_identity", "source_not_open", "quote_changed"}
+                or row.get("event_id") is not None or row.get("candidate_event_ids") != []
+                or row.get("odds_response_status") != "discarded" or row.get("supported_moneyline_bookmakers") != []
+                or not isinstance(events, list) or not events
+                or any(not isinstance(e, dict) or type(e.get("event_id")) is not int for e in events)):
+            raise ValueError("invalid withheld pre-match event")
+        start = _instant(scope["canonical_p3_starting_at"][str(fid)])
+        for event in events:
+            when = _instant(event.get("date"))
+            if abs(when - start) > MAX_EVENT_DRIFT and not same_day_unannounced(start, when):
+                raise ValueError("withheld event outside pre-match scope")
+        holds.append({"fixture_id": fid, "league_id": row["league_id"], "unsafe_event": True,
+                      "source_starting_at": start.isoformat()})
     return holds
 
 
@@ -307,7 +331,7 @@ def certify(report: dict, scope: dict, now: datetime) -> list[dict]:
                 raise ValueError("P3 matched event has the wrong date")
             matched_count += 1
             continue
-        if status == SCHEDULE_HOLD:
+        if status in {SCHEDULE_HOLD, "prematch_withheld"}:
             continue  # checked together below
         if status == "provider_gap":
             raise ValueError(f"P3 unexplained provider event gap for fixture {fixture_id}")

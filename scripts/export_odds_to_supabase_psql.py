@@ -652,6 +652,20 @@ def fetch_sqlite_bookmaker_counts(
     return {str(row[0]): int(row[1]) for row in cur.fetchall()}
 
 
+def prematch_holds(conn: sqlite3.Connection) -> list[dict]:
+    """Only explicit, current P1/P2 removals can widen the ordinary delivery delete scope."""
+    if not conn.execute("select 1 from sqlite_master where type='table' and name='odds_prematch_holds'").fetchone():
+        return []
+    rows = conn.execute("""
+        select f.id, f.league_id, f.starting_at
+        from odds_prematch_holds h join fixtures f on f.id=h.fixture_id
+        where datetime(f.starting_at) between datetime('now') and datetime('now','+24 hours')
+          and not exists (select 1 from odds_outcomes o where o.fixture_id=h.fixture_id)
+    """)
+    return [{"fixture_id": int(fid), "league_id": int(league), "source_starting_at": start,
+             "schedule_hold": True} for fid, league, start in rows]
+
+
 def stage_and_upsert(
     db_url: str,
     csv_path: Path,
@@ -667,6 +681,7 @@ def stage_and_upsert(
     atomic_context=None,
     complete_snapshot: bool = False,
     publication_bookmaker_ids: Optional[Iterable[int]] = None,
+    held_fixture_ids: Optional[Iterable[int]] = None,
 ) -> Dict[str, int]:
     cols = [
         "fixture_id",
@@ -731,6 +746,21 @@ where not fw.is_settled
         publication_scope_sql = """
 select distinct fixture_id, bookmaker_id, market_key
 from odds_outcomes_stage
+"""
+    # A held match has no CSV rows. Include its existing markets in the same
+    # transaction, preserving settled history and unrelated empty snapshots.
+    held_ids = sorted({int(fid) for fid in (held_fixture_ids or [])})
+    if held_ids and not complete_snapshot:
+        publication_scope_sql += f"""
+union
+select o.fixture_id, o.bookmaker_id, o.market_key
+from public.odds_outcomes o join public.fixtures f on f.id=o.fixture_id
+where o.fixture_id = any({sql_array(held_ids)})
+  and f.starting_at > (now() at time zone 'utc')
+  and f.home_score is null and f.away_score is null
+  and f.home_ht_score is null and f.away_ht_score is null
+  and f.status in ('NS','SCHEDULED','POST','POSTP','POSTPONED')
+  and f.status_code in ('NS','SCHEDULED','POST','POSTP','POSTPONED')
 """
     create_source_tables_sql = f"""
 create temp table odds_outcomes_scopes on commit drop as
@@ -1745,6 +1775,7 @@ def main() -> None:
     effective_leagues = sorted({*league_ids, *fixture_league_ids})
     publication_bookmaker_ids = load_publication_bookmaker_ids() if atomic_mode else []
 
+    held_fixture_ids = [row["fixture_id"] for row in prematch_holds(conn)] if args.calendar_window else []
     fixture_count = 0
     shot_market_threshold = float(os.environ.get("SHOT_MARKET_MIN_FIXTURE_PCT", "0.5"))
     shot_market_keys = ("team_shots", "team_shots_on_target", "match_shots", "match_shots_on_target")
@@ -2084,6 +2115,7 @@ def main() -> None:
             atomic_context=atomic_context,
             complete_snapshot=bool(atomic_mode),
             publication_bookmaker_ids=publication_bookmaker_ids,
+            held_fixture_ids=held_fixture_ids,
         )
         if atomic_context is not None:
             atomic_context.mark_committed()
@@ -2319,6 +2351,7 @@ def main() -> None:
         "allowlist_dropped_rows": allowlist_dropped_rows,
         "publication_bookmaker_ids": publication_bookmaker_ids,
         "complete_snapshot_reconciliation": bool(atomic_mode),
+        "prematch_hold_fixture_ids": held_fixture_ids,
         "dropped_by_allowlist": dropped_by_allowlist,
         "stored_by_market": stored_by_market,
         "sync_report": sync_report,

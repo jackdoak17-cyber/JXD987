@@ -1576,10 +1576,10 @@ def league_coverage_gap(
                     for row in result.moneyline_coverage
                 )):
             return None
-        # Every fixture is held back for an unconfirmed date. Each one has its
-        # own event, so the league mapping works and nothing is missing.
+        # Explicitly withheld events account for the entire league. A missing
+        # provider feed still fails above.
         if (len(result.moneyline_coverage) == result.fixtures_fetched
-                and all(row.get("matching_status") == SCHEDULE_HOLD for row in result.moneyline_coverage)):
+                and all(row.get("matching_status") in {SCHEDULE_HOLD, "prematch_withheld"} for row in result.moneyline_coverage)):
             return None
         return {
             "league_id": result.league_id,
@@ -1624,6 +1624,9 @@ def fetch_league_odds_payload(
     stale_event_candidates_by_fixture: Dict[int, List[Dict[str, object]]] = {}
     day_events_by_fixture: Dict[int, Dict[int, Dict[str, object]]] = {}
     schedule_hold_ids: Set[int] = set()
+    withheld: Dict[int, str] = {}
+    conflicting_events: Set[int] = set()
+    prematch = {int(f["fixture_id"]): f for f in league_fixtures if f.get("_prematch_lane")}
     aliases_by_event_id: Dict[int, Set[str]] = {}
 
     try:
@@ -1666,6 +1669,8 @@ def fetch_league_odds_payload(
                 if not isinstance(event, dict) or event.get("id") is None:
                     continue
                 event_id = int(event["id"])
+                if event_id in events_by_id and not same_provider_event(events_by_id[event_id], event):
+                    conflicting_events.add(event_id)
                 events_by_id.setdefault(event_id, event)
                 aliases_by_event_id.setdefault(event_id, set()).add(odds_league)
 
@@ -1750,7 +1755,7 @@ def fetch_league_odds_payload(
                 )
 
             event_status = str(event.get("status") or "").strip().lower()
-            if calendar_history or event_status in SETTLED_EVENT_STATUSES:
+            if calendar_history or (fixture_id not in prematch and event_status in SETTLED_EVENT_STATUSES):
                 if not bool(fixture.get("has_complete_moneyline_odds")):
                     if (event_id, fixture_id) not in historical_backfill:
                         historical_backfill.append((event_id, fixture_id))
@@ -1847,6 +1852,8 @@ def fetch_league_odds_payload(
                         if not same_provider_event(fixture_probe_events.setdefault(event_id, event), event):
                             contradicted_event_ids.add(event_id)
                         aliases_by_event_id.setdefault(event_id, set()).add(odds_league)
+                        if event_id in events_by_id and not same_provider_event(events_by_id[event_id], event):
+                            conflicting_events.add(event_id)
                         if event_id not in events_by_id:
                             events_by_id[event_id] = event
                             result.raw_events.append(event)
@@ -1886,6 +1893,25 @@ def fetch_league_odds_payload(
                     result.same_day_kickoff_fixture_ids.add(fixture_id)
                 elif other_day_event_for_unannounced_kickoff(fixture, stale_event_candidates_by_fixture):
                     schedule_hold_ids.add(fixture_id)
+
+        # Decide once, before any price request, including events found by a day lookup.
+        for fid, source in prematch.items():
+            candidates = event_candidates_by_fixture.get(fid, [])
+            if not candidates:
+                continue
+            candidate = candidates[0]
+            if len(candidates) > 1 or candidate["event_id"] in conflicting_events:
+                withheld[fid] = "ambiguous"
+            elif (source["source_match_starting_at"].time() == datetime.min.time()
+                  and fid not in result.same_day_kickoff_fixture_ids and stale_event_candidates_by_fixture.get(fid)):
+                withheld[fid] = "ambiguous"
+            elif not open_fixture(source):
+                withheld[fid] = "source_not_open"
+            elif not names_match_fixture(candidate, source):
+                withheld[fid] = "team_identity"
+            elif not future_pending(candidate, source):
+                withheld[fid] = "not_prematch"
+        event_to_fixture = {eid: fid for eid, fid in event_to_fixture.items() if fid not in withheld}
 
         result.events_returned = len(result.raw_events)
 
@@ -1939,8 +1965,17 @@ def fetch_league_odds_payload(
                         continue
                     event_id = int(event_id)
                     fixture_id = event_to_fixture.get(int(event_id))
-                    if not fixture_id:
+                    if not fixture_id or event_id not in batch:
                         continue
+                    if fixture_id in prematch:
+                        candidate = event_candidates_by_fixture[fixture_id][0]
+                        # Odds responses may omit event fields. Any returned fields must agree.
+                        observed = {**candidate, **odds_event}
+                        if (not same_provider_event(candidate, observed)
+                                or not future_pending(observed, prematch[fixture_id])
+                                or odds_response_by_event_id[event_id]["received"]):
+                            withheld[fixture_id] = "quote_changed"
+                            continue
                     if event_id in odds_response_by_event_id:
                         odds_response_by_event_id[event_id]["received"] = True
                     bookmakers_payload = odds_event.get("bookmakers") or {}
@@ -1994,9 +2029,22 @@ def fetch_league_odds_payload(
                         }
                     )
 
+        if withheld:
+            result.odds_records = [r for r in result.odds_records if r["fixture_id"] not in withheld]
+            result.events_matched = sum(fid not in withheld for fid in event_to_fixture.values())
+            result.same_day_kickoff_fixture_ids.difference_update(withheld)
         for fixture in league_fixtures:
             fixture_id = int(fixture["fixture_id"])
             candidates = event_candidates_by_fixture.get(fixture_id, [])
+            if fixture_id in withheld:
+                result.moneyline_coverage.append({
+                    "fixture_id": fixture_id, "league_id": league_id,
+                    "matching_status": "prematch_withheld", "reason": withheld[fixture_id],
+                    "withheld_events": candidates, "event_id": None, "candidate_event_ids": [],
+                    "odds_response_status": "discarded", "supported_moneyline_bookmakers": [],
+                    "moneyline_sides_by_bookmaker": {},
+                })
+                continue
             if not candidates:
                 provider_probe = provider_event_probe_by_fixture.get(fixture_id)
                 identity_conflict = stale_event_candidates_by_fixture.get(fixture_id, [])
@@ -2277,6 +2325,24 @@ def same_provider_event(first: Dict[str, object], second: Dict[str, object]) -> 
             and instant(first.get("date")) == instant(second.get("date")))
 
 
+def open_fixture(fixture: dict) -> bool:
+    return (all(str(fixture.get(key) or "").upper() == "NS" for key in ("status", "status_code"))
+            and all(fixture.get(key) is None for key in ("home_score", "away_score", "home_ht_score", "away_ht_score"))
+            and fixture.get("has_provider_scores") is False)
+
+
+def names_match_fixture(event: dict, fixture: dict) -> bool:
+    return all(names_closest_team(str(event.get(side) or ""), str(fixture.get(f"{side}_team_name") or ""),
+                                  fixture.get("league_team_names") or []) for side in ("home", "away"))
+
+
+def future_pending(event: dict, fixture: dict) -> bool:
+    now = utc_now_naive()
+    return (str(event.get("status") or "").strip().lower() == "pending"
+            and fixture["source_match_starting_at"] > now
+            and _event_start(event).replace(tzinfo=None) > now)
+
+
 def sole_event_for_open_fixture(
     fixture: Dict[str, object],
     stale_candidates_by_fixture: Dict[int, List[Dict[str, object]]],
@@ -2290,13 +2356,8 @@ def sole_event_for_open_fixture(
     candidates = stale_candidates_by_fixture.get(int(fixture["fixture_id"]), [])
     if not isinstance(fixture.get("source_match_starting_at"), datetime) or len(candidates) != 1:
         return None
-    if (any(str(fixture.get(key) or "").upper() != "NS" for key in ("status", "status_code"))
-            or any(fixture.get(key) is not None for key in ("home_score", "away_score", "home_ht_score", "away_ht_score"))
-            or fixture.get("has_provider_scores") is not False):
-        return None
     event = candidates[0]
-    if not all(names_closest_team(str(event.get(side) or ""), str(fixture.get(f"{side}_team_name") or ""),
-                                  fixture.get("league_team_names") or []) for side in ("home", "away")):
+    if not open_fixture(fixture) or not names_match_fixture(event, fixture):
         return None
     claims = sum(other["event_id"] == event["event_id"]
                  for others in stale_candidates_by_fixture.values() for other in others)
@@ -3065,6 +3126,17 @@ def dedupe_outcome_rows(rows: List[Dict[str, object]]) -> List[Dict[str, object]
             rows[0].get("bookmaker_id"),
         )
     return list(deduped.values())
+
+
+def set_prematch_hold(session, fixture_id: int, hold: bool) -> None:
+    """Persist removal across delivery retries. Only the owning lane can clear a hold."""
+    session.execute(text("create table if not exists odds_prematch_holds (fixture_id integer primary key)"))
+    params = {"id": fixture_id}
+    if hold:
+        session.execute(text("delete from odds_outcomes where fixture_id=:id"), params)
+        session.execute(text("insert or ignore into odds_prematch_holds values (:id)"), params)
+    else:
+        session.execute(text("delete from odds_prematch_holds where fixture_id=:id"), params)
 
 
 def delete_fixture_market_rows(
@@ -4248,9 +4320,14 @@ def main() -> None:
         fixtures, p3_eligibility = p3_eligibility_snapshot(fixtures, datetime.now(timezone.utc), source_scope)
         if args.p3_source_scope_report:
             attach_p3_source_kickoffs(fixtures, args.p3_source_scope_report, datetime.now(timezone.utc))
-            attach_league_team_names(session, fixtures)
         log.info("P3 fixture eligibility: eligible=%s excluded_placeholders=%s",
                  len(fixtures), len(p3_eligibility["excluded"]))
+    if fixtures and args.priority in {"p1", "p2", "p3"}:
+        attach_league_team_names(session, fixtures)
+        for fixture in fixtures:
+            # P3 already attached its canonical kickoff. P1/P2 use their locked SQLite snapshot.
+            fixture.setdefault("source_match_starting_at", fixture["starting_at"])
+            fixture["_prematch_lane"] = args.priority
     if not fixtures:
         log.info("No fixtures found for odds window")
         if args.stage_out:
@@ -4527,6 +4604,14 @@ def main() -> None:
             coverage_gaps.append(gap)
             log.error("Odds coverage gap: %s", gap)
 
+        if args.priority in {"p1", "p2"}:
+            for coverage in result.moneyline_coverage:
+                fid = coverage["fixture_id"]
+                if (fixtures_by_id[fid]["_priority_write_owned"]
+                        and coverage["matching_status"] in {SCHEDULE_HOLD, "prematch_withheld", "identity_conflict"}):
+                    set_prematch_hold(session, fid, True)
+            session.commit()
+
         selected_event_by_fixture = {
             int(item["fixture_id"]): item.get("event_id")
             for item in result.moneyline_coverage
@@ -4665,6 +4750,8 @@ def main() -> None:
                 if rows:
                     bookmaker_names_saved.add(canonical_name)
             if stage_writer is None:
+                if write_owned and args.priority in {"p1", "p2"}:
+                    set_prematch_hold(session, fixture_id, False)
                 session.commit()
 
     removed_invalid = 0
@@ -4778,7 +4865,7 @@ def main() -> None:
             report["identity_isolation_conflicts"] = p3_isolation_conflicts
             report["schedule_holds"] = p3_schedule_holds
             if p3_schedule_holds:
-                log.warning("P3 holding back odds for %s fixtures with an unconfirmed date: ids=%s",
+                log.warning("P3 withholding odds for %s fixtures: ids=%s",
                             len(p3_schedule_holds), [row["fixture_id"] for row in p3_schedule_holds])
         write_report_atomic(Path(args.report_out), report)
 

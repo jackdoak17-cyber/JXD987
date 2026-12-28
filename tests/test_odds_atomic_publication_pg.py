@@ -703,6 +703,24 @@ class AtomicOddsPostgresTests(unittest.TestCase):
             self.assertEqual(cur.fetchall(), [(1001,)])
         self.assertEqual(self.identities(), ("2.0", "2.0", "2.0"))
 
+    def test_near_hold_with_no_csv_rows_removes_prices_in_ordinary_delivery(self):
+        from scripts.export_odds_to_supabase_psql import prematch_holds
+        with sqlite3.connect(self.sqlite_db) as db:
+            self.assertEqual(prematch_holds(db), [])
+            db.execute("create table odds_prematch_holds(fixture_id integer primary key)")
+            db.execute("insert into odds_prematch_holds values(1001)")
+            self.assertEqual(prematch_holds(db), [])  # a newer price supersedes the withdrawal
+            db.execute("delete from odds_outcomes where fixture_id=1001")
+            ids = [r["fixture_id"] for r in prematch_holds(db)]
+            self.assertEqual(ids, [1001])
+        self.csv_path.write_text(self.csv_path.read_text().splitlines()[0] + "\n")
+        stage_and_upsert(self.url, self.csv_path, "test", [384], 0, 14, ["moneyline"],
+                         False, None, None, True, held_fixture_ids=ids)
+        with psycopg2.connect(self.url) as conn:
+            reconcile(conn)
+        self.assertEqual(self.stored("odds_outcomes",1001),[])
+        self.assertEqual(self.stored("fixture_delivery_odds",1001),[])
+
     def test_p3_held_fixture_is_priced_again_once_the_dates_agree(self) -> None:
         self.add_priced_neighbour()
         self.publish_same_day_match({1002: self.QUOTES}, event_day_offset=-1)

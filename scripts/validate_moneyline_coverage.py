@@ -156,6 +156,7 @@ def load_provider_evidence(
     report_paths: List[str],
     max_age_hours: float,
     now: datetime | None = None,
+    held_ids: set[int] | None = None,
 ) -> Tuple[Dict[int, Dict[str, object]], List[str]]:
     """Load fresh, compact per-fixture evidence emitted by sync_odds.py.
 
@@ -217,6 +218,10 @@ def load_provider_evidence(
                 errors.append(f"provider evidence row has invalid fixture_id={fixture_id}: {path}")
                 continue
 
+            # Held fixtures cannot be priced. A stale overlapping lane must
+            # neither supply a quote nor veto a newer explicit withdrawal.
+            if held_ids and fixture_id in held_ids:
+                continue
             normalized = dict(row)
             normalized["fixture_id"] = fixture_id
             normalized["_generated_at"] = generated_at.isoformat()

@@ -18,6 +18,7 @@ import psycopg2
 
 from jxd import SportMonksClient
 from jxd.odds_api_client import OddsApiClient
+from scripts.p3_identity_isolation import other_day_unannounced
 from scripts.sync_odds import EXACT_TEAM_SCORE, load_league_map, score_name_match, team_aliases
 from scripts.validate_moneyline_coverage import get_db_url
 
@@ -54,6 +55,8 @@ def matching_events(events: list, fixture: dict) -> list[dict]:
         except (TypeError, ValueError):
             continue
         if (abs(event_at - source_at) <= MAX_EVENT_DRIFT
+                and not other_day_unannounced(source_at, event_at)
+                and str(event.get("status", "pending")).strip().lower() == "pending"
                 and score_name_match(str(event.get("home") or ""), home_aliases) >= EXACT_TEAM_SCORE
                 and score_name_match(str(event.get("away") or ""), away_aliases) >= EXACT_TEAM_SCORE):
             matches.append({"event_id": int(event["id"]), "date": event_at.isoformat(),
