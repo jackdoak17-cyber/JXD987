@@ -651,6 +651,12 @@ class AtomicOddsPostgresTests(unittest.TestCase):
                                     "update public.fixtures set status='SCHEDULED',status_code='SCHEDULED' where id=1001")
         self.assert_only_the_neighbour_is_priced()
 
+    def test_p3_hold_survives_tba_status_during_publication(self) -> None:
+        self.add_priced_neighbour()
+        self.publish_same_day_match({1002: self.QUOTES}, event_day_offset=-1, before_commit=
+                                    "update public.fixtures set status='TBA',status_code='TBA' where id=1001")
+        self.assert_only_the_neighbour_is_priced()
+
     def test_p3_hold_clears_old_prices_if_postponed_during_publication(self) -> None:
         self.add_priced_neighbour()
         self.publish_same_day_match({1002: self.QUOTES}, event_day_offset=-1, before_commit=

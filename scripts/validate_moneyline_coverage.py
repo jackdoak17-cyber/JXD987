@@ -336,8 +336,8 @@ with visible_fixtures as (
         and conflict.league_id = f.league_id
         and (conflict.near_hold or (
           conflict.source_starting_at = f.starting_at
-          and (f.status = 'NS' or (conflict.schedule_hold and f.status = 'SCHEDULED'))
-          and (f.status_code = 'NS' or (conflict.schedule_hold and f.status_code = 'SCHEDULED'))
+          and (f.status = 'NS' or (conflict.schedule_hold and f.status in ('SCHEDULED','TBA')))
+          and (f.status_code = 'NS' or (conflict.schedule_hold and f.status_code in ('SCHEDULED','TBA')))
         ))
         and f.home_score is null and f.away_score is null
         and f.home_ht_score is null and f.away_ht_score is null

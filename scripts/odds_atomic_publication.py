@@ -428,8 +428,8 @@ class AtomicOddsPublication:
                 cur.execute(
                     """select f.starting_at from public.fixtures f
                        where f.id = %s and f.league_id = %s
-                         and f.status in ('NS', 'SCHEDULED', 'POST', 'POSTP', 'POSTPONED')
-                         and f.status_code in ('NS', 'SCHEDULED', 'POST', 'POSTP', 'POSTPONED')
+                         and f.status in ('NS', 'SCHEDULED', 'TBA', 'POST', 'POSTP', 'POSTPONED')
+                         and f.status_code in ('NS', 'SCHEDULED', 'TBA', 'POST', 'POSTP', 'POSTPONED')
                          and f.home_score is null and f.away_score is null
                          and f.home_ht_score is null and f.away_ht_score is null""",
                     (hold["fixture_id"], hold["league_id"]),
