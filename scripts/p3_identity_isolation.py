@@ -60,7 +60,7 @@ def same_day_unannounced(source_start: datetime, event_start: datetime) -> bool:
 def other_day_unannounced(source_start: datetime, event_start: datetime) -> bool:
     """The 00:00 date is not confirmed either: the provider lists another one."""
     return (kickoff_unannounced(source_start) and source_start.date() != event_start.date()
-            and MAX_EVENT_DRIFT < abs(event_start - source_start) <= MAX_HOLD_DRIFT)
+            and abs(event_start - source_start) <= MAX_HOLD_DRIFT)
 
 
 def event_date_accepted(row: dict, source_start: datetime, event_start: datetime, same_day_ids: object) -> bool:
@@ -72,7 +72,7 @@ def event_date_accepted(row: dict, source_start: datetime, event_start: datetime
     whose P3 and P2 rows differ in any field.
     """
     if abs(event_start - source_start) <= MAX_EVENT_DRIFT:
-        return True
+        return not other_day_unannounced(source_start, event_start)
     return (isinstance(same_day_ids, list) and row.get("fixture_id") in same_day_ids
             and str(row["event"].get("status") or "").strip().lower() == "pending"
             and row.get("candidate_event_ids") == [row.get("event_id")]
@@ -164,7 +164,7 @@ def _unmatched_event(row: dict, report: dict, scope: dict) -> dict:
             or not str(candidate.get("home") or "").strip() or not str(candidate.get("away") or "").strip()):
         raise ValueError("P3 stale event identity is incomplete")
     event_dt = _instant(candidate.get("date"))
-    if abs(event_dt - source_dt) <= MAX_EVENT_DRIFT:
+    if abs(event_dt - source_dt) <= MAX_EVENT_DRIFT and not other_day_unannounced(source_dt, event_dt):
         raise ValueError("P3 stale event date is within the allowed match window")
     return {
         "fixture_id": fixture_id,

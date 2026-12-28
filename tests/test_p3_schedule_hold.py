@@ -175,3 +175,45 @@ def test_p3_command_accepts_a_league_with_only_held_fixtures(tmp_path, monkeypat
 def test_a_league_with_any_other_unmatched_fixture_is_still_reported(name, fixtures, events):
     gap = league_coverage_gap(fetch(fixtures, FakeProvider(events)))
     assert gap and gap["reason"] == "provider_events_but_no_fixture_matches", name
+
+
+@pytest.mark.parametrize("date", ["2027-01-09T21:00:00Z", "2027-01-10T00:59:59+01:00"])
+def test_near_midnight_previous_utc_date_is_held(date):
+    provider = FakeProvider([event(date=date)])
+    rows = fetch([fixture()], provider).moneyline_coverage
+    assert rows[0]["matching_status"] == "schedule_unconfirmed"
+    assert provider.odds_requests == []
+    report, scope, now = report_for(rows)
+    report.update(identity_isolation_conflicts=certify(report, scope, now), schedule_holds=schedule_holds(report, scope))
+    assert event_dates_match_source(report, scope)
+
+
+def test_previous_evening_rival_is_never_priced_or_treated_as_a_clear_hold():
+    provider = FakeProvider([event(home="Dundee United", away="Hibernian", date="2027-01-09T23:00:00Z")])
+    source = fixture(home="Dundee", away="Hibernian", league_team_names=["Dundee", "Dundee United", "Hibernian"])
+    assert statuses(fetch([source], provider)) == {1: "identity_conflict"}
+    assert provider.odds_requests == []
+
+
+def test_near_midnight_previous_date_match_cannot_be_reused():
+    rows = same_day_rows()[:1]
+    rows[0]["event"]["date"] = "2027-01-09T23:00:00Z"
+    report, scope, now = report_for(rows)
+    report.update(identity_isolation_conflicts=[], schedule_holds=[])
+    assert not event_dates_match_source(report, scope)
+    with pytest.raises(ValueError):
+        certify(report, scope, now)
+
+
+@pytest.mark.parametrize("start,date", [
+    (datetime(2027, 1, 10), "2027-01-09T23:00:00-01:00"),
+    (datetime(2027, 1, 10, 0, 30), "2027-01-09T23:00:00Z"),
+])
+def test_real_midnight_and_announced_cross_date_matches_keep_normal_window(start, date):
+    provider = FakeProvider([event(date=date)])
+    rows = fetch([fixture(start=start)], provider).moneyline_coverage
+    assert rows[0]["matching_status"] == "matched"
+    assert provider.odds_requests == [900]
+    report, scope, now = report_for(rows, _1=start.isoformat() + "Z")
+    assert certify(report, scope, now) == []
+    assert event_dates_match_source(report, scope)

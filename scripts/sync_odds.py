@@ -1710,7 +1710,8 @@ def fetch_league_odds_payload(
                     if not isinstance(source_dt, datetime) or event_dt is None:
                         continue
                     delta_hours = abs((source_dt - event_dt).total_seconds()) / 3600
-                    if not NEAR_KICKOFF_HOURS < delta_hours <= EXACT_NAME_KICKOFF_DRIFT_HOURS:
+                    if (delta_hours > EXACT_NAME_KICKOFF_DRIFT_HOURS
+                            or authoritative_event_date_match(event_dt, candidate)):
                         continue
                     if (score_name_match(str(event.get("home") or ""), candidate.get("home_alias") or []) < EXACT_TEAM_SCORE
                             or score_name_match(str(event.get("away") or ""), candidate.get("away_alias") or []) < EXACT_TEAM_SCORE):
@@ -2209,7 +2210,8 @@ def authoritative_event_date_match(event_dt: Optional[datetime], fixture: Dict[s
     source_dt = fixture.get("source_match_starting_at")
     if source_dt is None:
         return True
-    return event_dt is not None and abs((source_dt - event_dt).total_seconds()) <= NEAR_KICKOFF_HOURS * 3600
+    return (event_dt is not None and not other_day_unannounced(source_dt, event_dt)
+            and abs((source_dt - event_dt).total_seconds()) <= NEAR_KICKOFF_HOURS * 3600)
 
 
 def attach_league_team_names(session, fixtures: List[Dict[str, object]]) -> None:
