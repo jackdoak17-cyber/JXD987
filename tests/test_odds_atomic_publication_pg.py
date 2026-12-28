@@ -704,6 +704,8 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         self.assertEqual(self.identities(), ("2.0", "2.0", "2.0"))
 
     def test_near_hold_with_no_csv_rows_removes_prices_in_ordinary_delivery(self):
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("update public.fixtures set status='TBA',status_code='TBA' where id=1001")
         from scripts.export_odds_to_supabase_psql import prematch_holds
         with sqlite3.connect(self.sqlite_db) as db:
             self.assertEqual(prematch_holds(db), [])
@@ -721,11 +723,38 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         self.assertEqual(self.stored("odds_outcomes",1001),[])
         self.assertEqual(self.stored("fixture_delivery_odds",1001),[])
 
+    def test_p2_gap_from_nonempty_day_does_not_block_p3(self):
+        from scripts import validate_moneyline_coverage as validator
+        from tests.test_p3_same_day_kickoff import FakeProvider, event, fetch, fixture
+
+        self.add_priced_neighbour()
+        now = datetime.now(timezone.utc)
+        start = (now + timedelta(hours=9)).replace(tzinfo=None)
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("update public.fixtures set starting_at=%s where id=1002", (start,))
+        result = fetch([fixture(1002, start=start, league_id=384, _prematch_lane="p2")],
+                       FakeProvider([event(901, "Porto", "Nacional", start.isoformat()+"Z")]))
+        row, = result.moneyline_coverage
+        row["league_id"] = 384
+        self.assertEqual(row["matching_status"], "provider_gap")
+        path = Path(self.sqlite_db).parent / "p2-gap.json"
+        path.write_text(json.dumps({"generated_at": now.isoformat(), "moneyline_coverage": [row]}))
+        load = validator.load_provider_evidence
+
+        def with_p2(paths, *args, **kwargs):
+            return load([paths[0], str(path)], *args, **kwargs)
+
+        self.observation()
+        with patch.object(validator, "load_provider_evidence", side_effect=with_p2):
+            self.publish_same_day_match({1001: self.QUOTES})
+        self.assertEqual(self.stored("fixture_delivery_odds", 1001), self.PUBLISHED)
+        self.assertEqual(self.stored("fixture_delivery_odds", 1002), [])
+
     def test_p2_hold_keeps_the_neighbour_in_p3_coverage_without_hiding_it(self):
         self.add_priced_neighbour()
         start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=9)
         with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
-            cur.execute("update public.fixtures set starting_at=%s where id=1002", (start.replace(tzinfo=None),))
+            cur.execute("update public.fixtures set starting_at=%s + interval '15 minutes',status='TBA',status_code='TBA' where id=1002", (start.replace(tzinfo=None),))
         with sqlite3.connect(self.sqlite_db) as db:
             db.execute("update fixtures set starting_at=? where id=1002", (start.isoformat(),))
             db.execute("create table odds_prematch_holds(fixture_id integer primary key)")
@@ -737,6 +766,22 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
             cur.execute("select fixture_id from public.fixture_odds_active_conflicts")
             self.assertEqual(cur.fetchall(), [])
+
+    def test_near_hold_delivery_after_kickoff_still_clears_unstarted_match(self):
+        from scripts.export_odds_to_supabase_psql import prematch_holds
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("update public.fixtures set starting_at=now()-interval '5 minutes' where id=1001")
+        with sqlite3.connect(self.sqlite_db) as db:
+            db.execute("create table odds_prematch_holds(fixture_id integer primary key)")
+            db.execute("insert into odds_prematch_holds values(1001)")
+            db.execute("update fixtures set starting_at=datetime('now','-5 minutes') where id=1001")
+            db.execute("delete from odds_outcomes where fixture_id=1001")
+            ids = [r["fixture_id"] for r in prematch_holds(db)]
+            self.assertEqual(ids, [1001])
+        self.csv_path.write_text(self.csv_path.read_text().splitlines()[0] + "\n")
+        stage_and_upsert(self.url, self.csv_path, "test", [384], 1, 14, ["moneyline"],
+                         False, None, None, True, held_fixture_ids=ids)
+        self.assertEqual(self.stored("odds_outcomes", 1001), [])
 
     def test_near_hold_cannot_delete_settled_history(self):
         with psycopg2.connect(self.url) as conn, conn.cursor() as cur:

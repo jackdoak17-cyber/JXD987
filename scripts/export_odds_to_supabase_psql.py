@@ -659,11 +659,11 @@ def prematch_holds(conn: sqlite3.Connection) -> list[dict]:
     rows = conn.execute("""
         select f.id, f.league_id, f.starting_at
         from odds_prematch_holds h join fixtures f on f.id=h.fixture_id
-        where datetime(f.starting_at) between datetime('now') and datetime('now','+24 hours')
+        where datetime(f.starting_at) between datetime('now','-2 hours') and datetime('now','+24 hours')
           and not exists (select 1 from odds_outcomes o where o.fixture_id=h.fixture_id)
     """)
     return [{"fixture_id": int(fid), "league_id": int(league), "source_starting_at": start,
-             "schedule_hold": True} for fid, league, start in rows]
+             "near_hold": True} for fid, league, start in rows]
 
 
 def stage_and_upsert(
@@ -756,11 +756,13 @@ union
 select o.fixture_id, o.bookmaker_id, o.market_key
 from public.odds_outcomes o join public.fixtures f on f.id=o.fixture_id
 where o.fixture_id = any({sql_array(held_ids)})
-  and f.starting_at > (now() at time zone 'utc')
+  and (f.starting_at > (now() at time zone 'utc')
+       or (f.starting_at >= (now() at time zone 'utc') - interval '2 hours'
+           and f.status in ('NS','SCHEDULED','TBA') and f.status_code in ('NS','SCHEDULED','TBA')))
   and f.home_score is null and f.away_score is null
   and f.home_ht_score is null and f.away_ht_score is null
-  and f.status in ('NS','SCHEDULED','POST','POSTP','POSTPONED')
-  and f.status_code in ('NS','SCHEDULED','POST','POSTP','POSTPONED')
+  and upper(coalesce(f.status,'')) not in ({SETTLED_FIXTURE_STATUSES_SQL})
+  and upper(coalesce(f.status_code,'')) not in ({SETTLED_FIXTURE_STATUSES_SQL})
 """
     create_source_tables_sql = f"""
 create temp table odds_outcomes_scopes on commit drop as

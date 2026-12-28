@@ -1545,6 +1545,7 @@ def league_coverage_gap(
     result: LeagueResult,
     *,
     calendar_history: bool = False,
+    priority: Optional[str] = None,
 ) -> Optional[Dict[str, object]]:
     # The live events catalogue is intentionally used to discover upcoming
     # matches. During the settled-history pre-step it can contain unrelated
@@ -1578,8 +1579,14 @@ def league_coverage_gap(
             return None
         # Explicitly withheld events account for the entire league. A missing
         # provider feed still fails above.
+        holds = {SCHEDULE_HOLD, "prematch_withheld"}
+        statuses = {row.get("matching_status") for row in result.moneyline_coverage}
+        allowed = holds
+        if priority in {"p1", "p2"}:
+            holds.add("identity_conflict")
+            allowed = holds | {"provider_gap"}
         if (len(result.moneyline_coverage) == result.fixtures_fetched
-                and all(row.get("matching_status") in {SCHEDULE_HOLD, "prematch_withheld"} for row in result.moneyline_coverage)):
+                and statuses & holds and statuses <= allowed):
             return None
         return {
             "league_id": result.league_id,
@@ -2082,7 +2089,9 @@ def fetch_league_odds_payload(
                     "matching_status": (
                         SCHEDULE_HOLD if fixture_id in schedule_hold_ids else
                         "identity_conflict" if identity_conflict else
-                        "identity_unresolved" if fixture.get("source_match_starting_at") is not None and not provider_feed_empty else
+                        "identity_unresolved" if (fixture.get("_prematch_lane") not in {"p1", "p2"}
+                                                  and fixture.get("source_match_starting_at") is not None
+                                                  and not provider_feed_empty) else
                         "provider_gap" if provider_probe_valid else "unmatched"
                     ),
                     "event_id": None,
@@ -4613,7 +4622,7 @@ def main() -> None:
             )
             log.warning(message)
             fetch_warnings.append(message)
-        gap = league_coverage_gap(result, calendar_history=calendar_history)
+        gap = league_coverage_gap(result, calendar_history=calendar_history, priority=args.priority)
         if gap is not None:
             coverage_gaps.append(gap)
             log.error("Odds coverage gap: %s", gap)

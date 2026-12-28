@@ -102,6 +102,7 @@ def exporter_report(total_rows):
         out_path="/tmp/output.txt",
         verification_outputs={},
         publication_bookmaker_ids=[],
+        held_fixture_ids=[],
     )
     return eval(REPORT_EXPRESSION, {"os": os}, context)  # noqa: S307 - trusted checked-in AST
 

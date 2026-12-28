@@ -191,3 +191,22 @@ def test_p1_does_not_remove_the_record_for_a_finished_fixture(db, tmp_path, monk
     run(tmp_path, monkeypatch, "p1", provider)
     assert provider.odds_requests == [901]
     assert prices(db) == [1.2]
+
+
+@pytest.mark.parametrize("lane", ["p1", "p2"])
+def test_held_event_beside_valid_day_gap(db, tmp_path, monkeypatch, lane):
+    result = run(tmp_path, monkeypatch, lane, Provider([event(date="2032-01-10T00:00:00Z", status="live")]))
+    assert result == {1: "prematch_withheld", 2: "provider_gap"}
+    rows = json.loads((tmp_path/"report.json").read_text())["moneyline_coverage"]
+    assert rows[1]["provider_gap_reason"] == "no_matching_event_for_fixture_date"
+    assert not prices(db)
+
+
+@pytest.mark.parametrize("lane", ["p1", "p2"])
+def test_only_match_moved_four_hours(db, tmp_path, monkeypatch, lane):
+    with db.begin() as conn:
+        conn.execute(text("delete from fixtures where id=2"))
+        conn.execute(text("update fixtures set starting_at='2032-01-10 00:15:00' where id=1"))
+    result = run(tmp_path, monkeypatch, lane, Provider([event(date="2032-01-10T04:15:00Z")]))
+    assert result == {1: "identity_conflict"}
+    assert not prices(db)

@@ -170,7 +170,8 @@ def test_three_new_p3_fixtures_require_exact_final_recovery(
               "fixture_eligibility": {"eligible_fixture_ids": ids, "excluded": []},
               "moneyline_coverage": [{"fixture_id": fixture_id, "league_id": leagues[fixture_id],
                                       "matching_status": "matched", "event_id": 800 + index,
-                                      "event": {"date": starts[fixture_id].isoformat()},
+                                      "candidate_event_ids": [800 + index],
+                                      "event": {"date": starts[fixture_id].isoformat(), "status": "pending"},
                                       "odds_response_status": "received"}
                                      for index, fixture_id in enumerate(ids)],
               "fixtures_in_scope": 3, "events_matched": 3,

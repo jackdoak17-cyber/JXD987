@@ -291,6 +291,7 @@ def fetch_league_coverage(
             [row["league_id"] for row in (identity_conflicts or [])],
             [row["source_starting_at"] for row in (identity_conflicts or [])],
             [row.get("schedule_hold") is True for row in (identity_conflicts or [])],
+            [row.get("near_hold") is True for row in (identity_conflicts or [])],
             min_price,
             max_price,
             min_price,
@@ -329,13 +330,15 @@ with visible_fixtures as (
     )
     and not exists (
       select 1
-      from unnest(%s::bigint[], %s::bigint[], %s::timestamptz[], %s::boolean[])
-        as conflict(fixture_id, league_id, source_starting_at, schedule_hold)
+      from unnest(%s::bigint[], %s::bigint[], %s::timestamptz[], %s::boolean[], %s::boolean[])
+        as conflict(fixture_id, league_id, source_starting_at, schedule_hold, near_hold)
       where conflict.fixture_id = {fixture_id_column}
         and conflict.league_id = f.league_id
-        and conflict.source_starting_at = f.starting_at
-        and (f.status = 'NS' or (conflict.schedule_hold and f.status = 'SCHEDULED'))
-        and (f.status_code = 'NS' or (conflict.schedule_hold and f.status_code = 'SCHEDULED'))
+        and (conflict.near_hold or (
+          conflict.source_starting_at = f.starting_at
+          and (f.status = 'NS' or (conflict.schedule_hold and f.status = 'SCHEDULED'))
+          and (f.status_code = 'NS' or (conflict.schedule_hold and f.status_code = 'SCHEDULED'))
+        ))
         and f.home_score is null and f.away_score is null
         and f.home_ht_score is null and f.away_ht_score is null
     )
