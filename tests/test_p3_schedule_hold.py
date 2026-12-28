@@ -217,3 +217,15 @@ def test_real_midnight_and_announced_cross_date_matches_keep_normal_window(start
     report, scope, now = report_for(rows, _1=start.isoformat() + "Z")
     assert certify(report, scope, now) == []
     assert event_dates_match_source(report, scope)
+
+
+@pytest.mark.parametrize("events,reason", [
+    ([event(away="Moreirensa", date="2027-01-09T23:00:00Z")], "provider event gap"),
+    ([event(date="2027-01-09T23:00:00Z"), event(901)], "identity conflict is not isolated"),
+])
+def test_previous_evening_does_not_relax_name_or_uniqueness_checks(events, reason):
+    provider = FakeProvider(events)
+    rows = fetch([fixture()], provider).moneyline_coverage
+    assert provider.odds_requests == []
+    with pytest.raises(ValueError, match=reason):
+        certify(*report_for(rows))
