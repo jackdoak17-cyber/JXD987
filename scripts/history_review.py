@@ -79,7 +79,7 @@ def event_conflict(data):
     return None
 
 
-def compare(cur, data):
+def compare(cur, data, changes=None):
     """Only run the normal importer on a disposable in-memory store after a change."""
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
@@ -118,7 +118,17 @@ def compare(cur, data):
                     proposed.append(tuple(Decimal(str(row[k])) if k == "value" and row[k] is not None
                                           else row[k] for k in columns))
                 if len(actual) != len(proposed) or set(actual) != set(proposed):
-                    return table
+                    if changes is None:
+                        return table
+                    # Record counts by stat, not player identities or biographies.
+                    if table == "fixture_players":
+                        changes[table] = len(set(actual) ^ set(proposed))
+                    else:
+                        for row in set(actual) ^ set(proposed):
+                            key = f"{table}:{row[-2]}"
+                            changes[key] = changes.get(key, 0) + 1
+            if changes:
+                return "published values differ"
     finally:
         engine.dispose()
     return None

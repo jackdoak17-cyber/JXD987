@@ -1071,6 +1071,22 @@ def candidate_target_fixture_ids(
             f.id asc
             """,
         )
+        # Do not depend on comparison tables to run urgent delivery. Leave
+        # broken imports, protected reviews and pending retries in this queue.
+        separate_history = ""
+        if os.environ.get("STATS_HISTORY_ROTATION") == "1" and not (force or season_ids):
+            separate_history = """
+              and not coalesce((
+                f.starting_at < date_trunc('day',now())-interval '30 days'
+                and d.reason_code='accepted' and d.provider_finished
+                and d.accepted_snapshot_id is not null and d.next_revalidation_at is not null
+                and d.next_attempt_at is null and d.delivery_contract_version>=2
+                and d.player_stat_parity and d.lineup_parity
+                and d.target_player_stat_count>0 and d.target_lineup_count>0
+                and not exists(select from operations.player_history_review h where h.fixture_id=f.id)
+                and not exists(select from public.fixture_stats_quality_exclusions x where x.fixture_id=f.id)
+              ),false)
+            """
         revalidation_candidates = fetch_candidates(
             target_conn,
             """
@@ -1092,7 +1108,7 @@ def candidate_target_fixture_ids(
               or coalesce(d.target_player_stat_count, 0) <= 0
               or coalesce(d.target_lineup_count, 0) <= 0
             )
-            """,
+            """ + separate_history,
             """
             case when f.starting_at >= date_trunc('day', now()) - interval '30 days'
               then 0 else 1 end,

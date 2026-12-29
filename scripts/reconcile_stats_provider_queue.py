@@ -699,11 +699,14 @@ def main() -> int:
     if acquire_process_lock() is None:
         LOG.info("Another stats reconciliation worker owns the shared SQLite spool; exiting")
         return 0
+    started = time.monotonic()
     leagues = parse_csv_ints(args.leagues)
     season_ids = parse_csv_ints(args.season_ids)
     if not leagues:
         raise SystemExit("At least one league is required")
 
+    rotate = os.environ.get("STATS_HISTORY_ROTATION") == "1" and not (
+        args.force or args.short_window_due_only or season_ids)
     configured_fetch_concurrency = args.fetch_concurrency
     if configured_fetch_concurrency is None:
         configured_fetch_concurrency = int(os.environ.get("STATS_RECONCILE_FETCH_CONCURRENCY", "4"))
@@ -856,11 +859,11 @@ def main() -> int:
                 - stage_started,
                 3,
             )
-            if not fixture_ids:
-                break
             due = []
-            if not args.short_window_due_only and not args.force and not season_ids and batch_size >= 20:
+            if (fixture_ids or rotate) and not args.short_window_due_only and not args.force and not season_ids and batch_size >= 20:
                 due = due_rechecks(shared_target_connection(), leagues)
+            if not fixture_ids and not due:
+                break
             stage_started = time.perf_counter()
             target_metadata = target_fixture_metadata(target_url, list(dict.fromkeys(fixture_ids + due)))
             original_fixture_count = len(fixture_ids)
@@ -1361,6 +1364,13 @@ def main() -> int:
         }
     )
     Path(args.report_json).write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    # The delivery report and its exit status are independent of optional comparisons.
+    if rotate and not report["failed"] and time.monotonic() - started < 180:
+        try:
+            subprocess.run([sys.executable, "-B", "-m", "scripts.history_refresh", args.leagues],
+                           timeout=30, check=True, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as exc:
+            LOG.warning("History comparison skipped (%s)", type(exc).__name__)
     print(json.dumps(report, default=str))
     return 1 if report["status"] == "failed" else 0
 
