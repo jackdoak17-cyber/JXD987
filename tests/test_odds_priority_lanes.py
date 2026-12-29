@@ -28,11 +28,11 @@ class OddsPriorityLaneTests(unittest.TestCase):
         self.assertTrue(fixture_priority_in_scope(kickoff, self.now, "p2"))
         self.assertTrue(fixture_priority_in_scope(kickoff, self.now, "p3"))
 
-    def test_overlap_is_marked_evidence_only(self) -> None:
+    def test_overlap_is_eligible_for_ordered_publication(self) -> None:
         fixtures = [{"starting_at": datetime.now() + timedelta(hours=25)}]
         filtered = filter_fixtures_by_priority(fixtures, "p2")
         self.assertEqual(len(filtered), 1)
-        self.assertFalse(filtered[0]["_priority_write_owned"])
+        self.assertTrue(filtered[0]["_priority_write_owned"])
 
     def test_overlap_is_bounded(self) -> None:
         kickoff = self.now + timedelta(hours=27, seconds=1)

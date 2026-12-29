@@ -28,6 +28,7 @@ class DeliveryRunnerTest(unittest.TestCase):
                 "odds_quote_verification.py",
                 "reconcile_fixture_delivery_odds.py",
                 "refresh_fixture_delivery.py",
+                "fixture_source_generation.py",
                 "validate_odds_delivery_source.py",
             ):
                 shutil.copy2(RUNNER.parents[1] / name, root / "scripts" / name)

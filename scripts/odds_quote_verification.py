@@ -218,11 +218,20 @@ def current_customer_quotes(
     """Keep only observations that are still the local canonical customer quote."""
     fixture_ids = sorted({int(quote["fixture_id"]) for quote in quotes})
     canonical: set[tuple[Any, ...]] = set()
+    accepted = {}
     uri = f"file:{sqlite_db.resolve(strict=True)}?mode=ro"
     with sqlite3.connect(uri, uri=True) as connection:
+        has_clock = connection.execute(
+            "select 1 from sqlite_master where type='table' and name='odds_snapshot_clock'"
+        ).fetchone()
         for offset in range(0, len(fixture_ids), 400):
             chunk = fixture_ids[offset : offset + 400]
             fixture_slots = ",".join("?" for _ in chunk)
+            if has_clock:
+                for fixture, book, started in connection.execute(
+                    f"select fixture_id, book, requested_at from odds_snapshot_clock where fixture_id in ({fixture_slots})", chunk
+                ):
+                    accepted[fixture, book] = started
             league_slots = ",".join("?" for _ in league_ids)
             league_clause = f"and f.league_id in ({league_slots})" if league_ids else ""
             rows = connection.execute(
@@ -246,7 +255,13 @@ def current_customer_quotes(
                     int(row[5] or 0), _decimal_key(row[6]) if row[6] is not None else "-9999",
                     _decimal_key(row[7]), _timestamp_key(row[8]),
                 ))
-    return [quote for quote in quotes if quote.get("market_key") in CUSTOMER_MARKETS and _quote_key(quote) in canonical]
+    # A delayed stage may carry the same decimal and revision. Only its own
+    # accepted poll can renew evidence, never the time it was replayed.
+    return [
+        quote for quote in quotes
+        if quote.get("market_key") in CUSTOMER_MARKETS and _quote_key(quote) in canonical
+        and accepted.get((quote["fixture_id"], quote["bookmaker_id"])) == quote.get("requested_at")
+    ]
 
 
 def partition_customer_quotes(

@@ -46,7 +46,7 @@ from scripts.odds_quote_verification import (
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger(__name__)
 
-ODDS_STAGE_SCHEMA_VERSION = 1
+ODDS_STAGE_SCHEMA_VERSION = 2
 
 BOOKMAKER_NAME_TO_ID = {
     "bet365": 2,
@@ -505,12 +505,8 @@ def load_default_bookmakers() -> List[str]:
 
 DEFAULT_BOOKMAKERS = load_default_bookmakers()
 
-# P2 runs every two hours.  Its upper edge deliberately overlaps P3 by three
-# hours so a fixture cannot disappear from all fresh provider reports while it
-# crosses the 24-hour ownership boundary between scheduled runs.  P2 also
-# observes the P1 window.  Overlap fixtures are evidence-only, preserving the
-# existing single-writer ownership contract while giving the coverage validator
-# continuous evidence at kickoff.
+# The faster poll covers both handovers. A shared snapshot clock serializes
+# overlapping replacements, including bookmaker withdrawals.
 P2_EVIDENCE_MAX_HOURS = 27.0
 
 
@@ -1358,12 +1354,7 @@ def fixture_priority_in_scope(
     now_utc: datetime,
     priority: str,
 ) -> bool:
-    """Return whether a lane should observe a fixture.
-
-    ``fixture_priority_bucket`` remains the single-writer ownership contract.
-    This scope adds a bounded read/fetch overlap for the faster P2 lane so
-    provider evidence remains continuous as fixtures move between cadences.
-    """
+    """Return whether a lane should observe a fixture."""
     if starting_at is None:
         return False
     hours_to_kickoff = (starting_at - now_utc).total_seconds() / 3600.0
@@ -1397,7 +1388,7 @@ def filter_fixtures_by_priority(
             continue
         if fixture_priority_in_scope(fixture.get("starting_at"), now_utc, priority) or int(fixture["fixture_id"]) in forced:
             fixture["_priority_write_owned"] = (
-                fixture_priority_bucket(fixture.get("starting_at"), now_utc) == priority
+                priority == "p2" or fixture_priority_bucket(fixture.get("starting_at"), now_utc) == priority
             )
             filtered.append(fixture)
     return filtered
@@ -1882,6 +1873,7 @@ def fetch_league_odds_payload(
 
             for batch in batches:
                 try:
+                    requested_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
                     odds_batch = client.request(
                         "odds/multi",
                         params={
@@ -1901,22 +1893,27 @@ def fetch_league_odds_payload(
                 for event_id in batch:
                     odds_response_by_event_id[event_id]["valid"] = True
                 for odds_event in odds_batch:
-                    event_id = odds_event.get("id")
+                    event_id = odds_event.get("id") if isinstance(odds_event, dict) else None
                     if event_id is None:
                         continue
                     event_id = int(event_id)
                     fixture_id = event_to_fixture.get(int(event_id))
                     if not fixture_id:
                         continue
-                    if event_id in odds_response_by_event_id:
-                        odds_response_by_event_id[event_id]["received"] = True
-                    bookmakers_payload = odds_event.get("bookmakers") or {}
+                    if event_id not in batch:
+                        continue
+                    odds_response_by_event_id[event_id]["received"] = True
+                    bookmakers_payload = odds_event.get("bookmakers")
+                    if not complete_book_snapshot(odds_event):
+                        odds_response_by_event_id[event_id].update(received=False, valid=False)
+                        continue
                     result.raw_odds_payloads[event_id] = bookmakers_payload
                     result.odds_records.append(
                         {
                             "event_id": event_id,
                             "fixture_id": int(fixture_id),
                             "bookmakers_payload": bookmakers_payload,
+                            "requested_at": requested_at,
                             "observed_at": batch_observed_at,
                         }
                     )
@@ -2589,6 +2586,7 @@ class OddsStageWriter:
 
     def __init__(self, path: Path, *, priority: Optional[str], calendar_history: bool) -> None:
         self.path = path
+        self.started_at = datetime.now(timezone.utc).isoformat()
         self.temp_path = path.with_name(f".{path.name}.tmp")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.temp_path.unlink(missing_ok=True)
@@ -2613,6 +2611,8 @@ class OddsStageWriter:
         bookmaker_id: int,
         market_keys: Iterable[str],
         rows: List[Dict[str, object]],
+        requested_at: Optional[str] = None,
+        kickoff: Optional[datetime] = None,
     ) -> None:
         serialized_rows = [_stage_json_row(row) for row in rows]
         self.handle.write(json.dumps({
@@ -2621,6 +2621,8 @@ class OddsStageWriter:
             "bookmaker_id": int(bookmaker_id),
             "market_keys": sorted({str(key) for key in market_keys if key}),
             "rows": serialized_rows,
+            "requested_at": requested_at or datetime.now(timezone.utc).isoformat(),
+            "kickoff": kickoff.isoformat() if kickoff else None,
         }, separators=(",", ":")) + "\n")
         self.operation_count += 1
         self.row_count += len(serialized_rows)
@@ -2631,6 +2633,7 @@ class OddsStageWriter:
         self.identity_exclusion_ids.append(int(fixture_id))
         self.handle.write(json.dumps({
             "type": "identity_exclusion",
+            "requested_at": self.started_at,
             "fixture_id": int(fixture_id),
             "reason": "identity_conflict",
         }, separators=(",", ":")) + "\n")
@@ -2686,6 +2689,101 @@ def _verify_stage_checksum(path: Path) -> None:
         raise ValueError("odds stage checksum does not match")
 
 
+def complete_book_snapshot(event: dict) -> bool:
+    # A missing or malformed payload cannot certify withdrawals. An explicit
+    # empty object is a complete event with no requested books on offer.
+    books = event.get("bookmakers")
+    return (isinstance(books, dict) and not event.get("partial")
+            and event.get("complete") is not False and not event.get("error")
+            and all(isinstance(markets, list) and all(
+                isinstance(m, dict) and m.get("name") and not m.get("partial")
+                and m.get("complete") is not False and isinstance(m.get("odds"), list)
+                and all(isinstance(q, dict) for q in m["odds"])
+                for m in markets) for markets in books.values()))
+
+
+def available_markets(markets):
+    """Explicit suspensions are withdrawals, including the last offer in a market."""
+    def active(item):
+        return not item.get("suspended") and item.get("active") is not False and str(
+            item.get("status", "")
+        ).lower() not in {"suspended", "withdrawn", "closed"}
+
+    result = []
+    for market in markets:
+        if active(market):
+            odds = [quote for quote in market["odds"] if active(quote)]
+            if odds:
+                result.append({**market, "odds": odds})
+    return result
+
+
+def claim_snapshot(session, fixture_id: int, book: int, requested_at: str, *, exclusion=False) -> bool:
+    """Advance in the same transaction as replacement, even if no prices remain."""
+    started = _parse_stage_generated_at(requested_at)
+    if started > datetime.now(timezone.utc):
+        raise ValueError("future odds request")
+    session.execute(text("""
+        create table if not exists odds_snapshot_clock (
+            fixture_id integer not null, book integer not null, requested_at text not null,
+            primary key (fixture_id, book)
+        )
+    """))
+    result = session.execute(text("""
+        insert into odds_snapshot_clock values (:fixture, :book, :started)
+        on conflict(fixture_id, book) do update set requested_at = excluded.requested_at
+        where excluded.requested_at > odds_snapshot_clock.requested_at
+          or (:exclusion and excluded.requested_at = odds_snapshot_clock.requested_at)
+    """), {"fixture": fixture_id, "book": book, "started": started.isoformat(timespec="microseconds"),
+           "exclusion": exclusion})
+    return result.rowcount == 1
+
+
+def unambiguous_prices(rows):
+    # Two names resolving to one player must never compete for best price.
+    def key(row):
+        market = row["market_key"]
+        # Preserve distinct score / assist submarkets and under selections.
+        selection = row["selection_key"]
+        variant = next((suffix for suffix in ("_score_or_assist", "_assist", "_score", "_under", "_no")
+                        if selection.endswith(suffix)), "")
+        return (row["participant_id"], market, row.get("line"), variant)
+
+    prices = {}
+    conflicts = set()
+    for row in rows:
+        if row.get("participant_type") != "player" or not row.get("participant_id"):
+            continue
+        price = row["price_decimal"]
+        if prices.setdefault(key(row), price) != price:
+            conflicts.add(key(row))
+    return [r for r in rows if not r.get("participant_id") or key(r) not in conflicts]
+
+
+def replace_snapshot(session, fixture_id, book, markets, rows, requested_at):
+    if not claim_snapshot(session, fixture_id, book, requested_at):
+        return False
+    # A changed price with a backwards provider revision is ambiguous.
+    # Remove the old version and wait for another independent poll.
+    previous = session.execute(text("""
+        select market_key, selection_key, line, price_decimal, last_updated_at
+        from odds_outcomes where fixture_id=:fixture and bookmaker_id=:book
+    """), {"fixture": fixture_id, "book": book})
+    prior = {(m, k, line): (price, stamp) for m, k, line, price, stamp in previous}
+    accepted = []
+    for row in unambiguous_prices(rows):
+        key = (row["market_key"], row["selection_key"], row.get("line"))
+        price, stamp = prior.get(key, (None, None))
+        updated = row.get("last_updated_at")
+        if (stamp and updated and price != row["price_decimal"]
+                and _parse_stage_generated_at(updated) < _parse_stage_generated_at(stamp)):
+            continue
+        accepted.append(row)
+    delete_fixture_market_rows(session, fixture_id, book, markets)
+    upsert_outcomes(session, accepted)
+    return True
+
+
 def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
     """Apply one complete staged bundle in a single SQLite transaction."""
     if not path.is_file():
@@ -2705,7 +2803,7 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
     staged_row_count = 0
     skipped_out_of_scope = 0
     identity_exclusion_ids: List[int] = []
-    fixture_scope_cache: Dict[int, bool] = {}
+    fixture_scope_cache: Dict[int, Optional[datetime]] = {}
     now_utc = datetime.now(timezone.utc)
     try:
         with opener(path, "rt", encoding="utf-8") as handle:
@@ -2736,6 +2834,8 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
                     continue
                 if header is None or trailer is not None or record_type not in {"operation", "identity_exclusion"}:
                     raise ValueError(f"invalid odds stage record at line {line_number}")
+                if not header.get("calendar_history") and not record.get("requested_at"):
+                    raise ValueError("missing request time in odds stage")
                 if record_type == "identity_exclusion":
                     fixture_id = record.get("fixture_id")
                     if (header.get("priority") != "p3" or type(fixture_id) is not int or fixture_id <= 0
@@ -2751,6 +2851,11 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
                         local_start = local_start.astimezone(timezone.utc).replace(tzinfo=None)
                     if not isinstance(local_start, datetime) or fixture_priority_bucket(local_start, now_utc.replace(tzinfo=None)) != "p3":
                         raise ValueError("P3 identity exclusion is outside its owned fixture scope")
+                    # Never let a delayed exclusion erase a later snapshot. Abort
+                    # the whole stage so its conflict report cannot be published.
+                    for book in sorted(set(BOOKMAKER_NAME_TO_ID.values())):
+                        if not claim_snapshot(session, fixture_id, book, record["requested_at"], exclusion=True):
+                            raise ValueError("P3 identity exclusion superseded by a newer snapshot")
                     session.execute(text("delete from odds_outcomes where fixture_id = :fixture_id"), {"fixture_id": fixture_id})
                     identity_exclusion_ids.append(fixture_id)
                     operation_count += 1
@@ -2770,8 +2875,7 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
                     raise ValueError(f"undeclared market key in stage operation at line {line_number}")
 
                 if header.get("priority") == "p3":
-                    owned = fixture_scope_cache.get(fixture_id)
-                    if owned is None:
+                    if fixture_id not in fixture_scope_cache:
                         starting_at = session.execute(
                             text("select starting_at from fixtures where id = :fixture_id"),
                             {"fixture_id": fixture_id},
@@ -2780,25 +2884,19 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
                             starting_at = parse_timestamp(starting_at)
                         if isinstance(starting_at, datetime) and starting_at.tzinfo is not None:
                             starting_at = starting_at.astimezone(timezone.utc).replace(tzinfo=None)
-                        owned = fixture_priority_bucket(
-                            starting_at if isinstance(starting_at, datetime) else None,
-                            now_utc.replace(tzinfo=None),
-                        ) == "p3"
-                        fixture_scope_cache[fixture_id] = owned
-                    if not owned:
+                        fixture_scope_cache[fixture_id] = starting_at
+                    kickoff = fixture_scope_cache[fixture_id]
+                    if (fixture_priority_bucket(kickoff, now_utc.replace(tzinfo=None)) != "p3"
+                            or (record.get("kickoff") and parse_timestamp(record["kickoff"]) != kickoff)):
                         skipped_out_of_scope += 1
                         continue
 
-                preserve_existing = bool(header.get("calendar_history"))
-                if not preserve_existing:
-                    delete_fixture_market_rows(
-                        session,
-                        fixture_id,
-                        bookmaker_id,
-                        market_keys,
-                    )
-                if rows:
-                    upsert_outcomes(session, rows, preserve_existing=preserve_existing)
+                if header.get("calendar_history"):
+                    upsert_outcomes(session, rows, preserve_existing=True)
+                elif not replace_snapshot(session, fixture_id, bookmaker_id, market_keys, rows,
+                                          record["requested_at"]):
+                    skipped_out_of_scope += 1
+                    continue
                 operation_count += 1
                 row_count += len(rows)
 
@@ -4347,9 +4445,8 @@ def main() -> None:
             fixture = fixtures_by_id.get(fixture_id)
             if fixture is None:
                 continue
-            # P2 deliberately fetches a small boundary overlap to emit fresh
-            # provider evidence. Only the owning lane may mutate odds rows,
-            # but a directly observed exact quote remains valid evidence.
+            if not calendar_history and selected_event_by_fixture.get(fixture_id) != event_id:
+                continue
             write_owned = not args.priority or fixture.get("_priority_write_owned", True)
             bookmakers_payload = odds_record.get("bookmakers_payload") or {}
             if args.debug_odds_out:
@@ -4377,6 +4474,8 @@ def main() -> None:
                 merged_markets: List[Dict[str, object]] = []
                 for market_list in market_lists:
                     merged_markets.extend(market_list)
+                if not calendar_history:
+                    merged_markets = available_markets(merged_markets)
                 observed_market_keys = observed_canonical_market_keys(
                     merged_markets,
                     market_allowlist,
@@ -4437,14 +4536,15 @@ def main() -> None:
                             event_id,
                         )
                     gap["occurrences"] = int(gap["occurrences"]) + 1
+                if parse_gap_keys or not write_owned:
+                    continue
                 if rows:
                     verified_quotes.extend(
-                        observation_from_row(row, str(odds_record["observed_at"]))
+                        {**observation_from_row(row, str(odds_record["observed_at"])),
+                         "requested_at": odds_record.get("requested_at")}
                         for row in rows
                         if is_verifiable_quote_row(row)
                     )
-                if not write_owned:
-                    continue
                 market_keys = authoritative_replacement_market_keys(
                     observed_market_keys,
                     rows,
@@ -4459,17 +4559,14 @@ def main() -> None:
                         bookmaker_id=BOOKMAKER_NAME_TO_ID[book_key],
                         market_keys=market_keys,
                         rows=rows,
+                        requested_at=odds_record.get("requested_at"),
+                        kickoff=fixture.get("starting_at"),
                     )
-                else:
-                    if not calendar_history:
-                        delete_fixture_market_rows(
-                            session,
-                            fixture_id,
-                            BOOKMAKER_NAME_TO_ID[book_key],
-                            market_keys,
-                        )
-                    if rows:
-                        upsert_outcomes(session, rows, preserve_existing=calendar_history)
+                elif calendar_history:
+                    upsert_outcomes(session, rows, preserve_existing=True)
+                elif not replace_snapshot(session, fixture_id, BOOKMAKER_NAME_TO_ID[book_key],
+                                          market_keys, rows, odds_record["requested_at"]):
+                    continue
                 outcomes_total += len(rows)
                 if rows:
                     bookmaker_names_saved.add(canonical_name)
