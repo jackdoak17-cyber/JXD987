@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,6 +17,11 @@ from scripts.sync_odds import (
 class OddsPriorityLaneTests(unittest.TestCase):
     def setUp(self) -> None:
         self.now = datetime(2026, 9, 8, 18, 0, 0)
+
+    def test_all_lanes_use_the_configured_bookmakers(self):
+        for name in ("run_p1", "run_p2", "run_odds_p3"):
+            wrapper = Path(f"scripts/vps/{name}.sh").read_text()
+            self.assertIn("${ODDS_BOOKMAKERS:-$(odds_bookmaker_csv)}", wrapper)
 
     def test_single_writer_ownership_boundaries_are_unchanged(self) -> None:
         self.assertEqual(fixture_priority_bucket(self.now + timedelta(hours=2), self.now), "p1")

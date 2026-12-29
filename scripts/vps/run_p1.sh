@@ -7,6 +7,7 @@ source "${SCRIPT_DIR}/common.sh"
 verify_runtime_manifest_or_exit "$0"
 require_runtime_manifest_entries_or_exit "$0" \
   "config/league_ids.txt" \
+  "config/odds_api_bookmakers.json" \
   "config/odds_api_leagues.json" \
   "config/odds_api_sync_excluded_leagues.json" \
   "jxd/__init__.py" \
@@ -20,7 +21,7 @@ require_runtime_manifest_entries_or_exit "$0" \
 export REPO_ROOT
 export ODDS_LEAGUES="${ODDS_LEAGUE_IDS:-$(odds_league_csv)}"
 export DAYS_FORWARD="${ODDS_DAYS_FORWARD:-14}"
-export ODDS_BOOKMAKERS="${ODDS_BOOKMAKERS:-Bet365,Paddy Power}"
+export ODDS_BOOKMAKERS="${ODDS_BOOKMAKERS:-$(odds_bookmaker_csv)}"
 export ODDS_SYNC_LOCK_RETRY_ATTEMPTS="${P1_LOCK_RETRY_ATTEMPTS:-40}"
 export ODDS_SYNC_LOCK_RETRY_DELAY_SECONDS="${P1_LOCK_RETRY_DELAY_SECONDS:-15}"
 export PIPELINE_EVIDENCE_FILE="${PIPELINE_EVIDENCE_FILE:-/tmp/odds_sync_report_p1.json}"
