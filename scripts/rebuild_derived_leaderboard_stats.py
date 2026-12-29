@@ -144,7 +144,7 @@ def insert_player_ratio_stat(
             type_id,
             max(cast(value as real)) as value
           from fixture_player_statistics
-          where type_id in (?, ?){fixture_filter}
+          where type_id in (?, ?, 1533){fixture_filter}
           group by fixture_id, player_id, type_id
         ),
         agg as (
@@ -152,6 +152,8 @@ def insert_player_ratio_stat(
             fixture_id,
             player_id,
             max(team_id) as team_id,
+            max(case when type_id = 1533 then value end) as crossing_pct,
+            max(case when type_id = 99 then value end) as accurate_crosses,
             sum(case when type_id = ? then value else 0 end) as numerator_value,
             sum(case when type_id = ? then value else 0 end) as denominator_value
           from base
@@ -175,6 +177,7 @@ def insert_player_ratio_stat(
           )
         from agg
         where denominator_value > 0
+          and not ({type_id} = 200012 and accurate_crosses is null and coalesce(crossing_pct, 0) > 0)
         """,
         params,
     )

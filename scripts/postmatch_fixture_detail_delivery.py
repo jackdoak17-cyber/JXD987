@@ -41,9 +41,11 @@ from jxd import SportMonksClient, SyncService
 from jxd.models import FixturePlayer, FixturePlayerStatistic, FixtureStatistic
 from jxd.sync import _extract_stat_value
 try:
+    from scripts.history_review import keeper_conflict, review
     from scripts.leaderboard_shadow_capture import capture_fixture_id
     from scripts.fixture_source_generation import begin_core_revision, finish_core_revision
 except ModuleNotFoundError:  # Direct script execution with repository PYTHONPATH.
+    from history_review import keeper_conflict, review
     from leaderboard_shadow_capture import capture_fixture_id
     from fixture_source_generation import begin_core_revision, finish_core_revision
 
@@ -231,6 +233,7 @@ def normalized_provider_payload(data: dict[str, Any]) -> dict[str, Any]:
     # fact. Keep the existing bulk revision hash when the normal fetch starts
     # requesting periods; persist the full payload as source evidence.
     normalized.pop("periods", None)
+    normalized.pop("events", None)  # tracked separately in the history key
     statistics = [item for item in data.get("statistics") or [] if isinstance(item, dict)]
     normalized["statistics"] = sorted(
         statistics,
@@ -1092,6 +1095,8 @@ def candidate_target_fixture_ids(
             """,
             """
             case when f.starting_at >= date_trunc('day', now()) - interval '30 days'
+              then 0 else 1 end,
+            case when f.id in (select fixture_id from operations.player_history_review)
               then 0 else 1 end,
             case when d.accepted_snapshot_id is null then 0 else 1 end,
             coalesce(d.last_successful_at, d.updated_at, f.starting_at),
@@ -2287,6 +2292,16 @@ def accepted_key_recheck(
     return (iso(next_at), message)
 
 
+def recheck_history(conn, target, fixture_id, data, assessment, report):
+    result = review(target, fixture_id, data, assessment)
+    if result is None:
+        return False
+    status, due, disposition = result
+    update_ledger(conn, fixture_id, status, 0, next_revalidation_at=iso(due))
+    report.setdefault("history", []).append({"fixture_id": fixture_id, "decision": disposition})
+    return True
+
+
 def evaluate_accepted_key_loss(
     conn: sqlite3.Connection, target_conn: Any, fixture_id: int,
     data: dict[str, Any] | None, assessment: ProviderAssessment | None,
@@ -2437,6 +2452,9 @@ def assess_provider_payload(data: dict[str, Any]) -> ProviderAssessment:
             "provider fixture structure pending "
             f"(status={status or 'unknown'}, teams={len(teams)})"
         )
+    elif keeper_conflict(data):
+        assessment_status = "provider_pending"
+        assessment_error = "conflicting goalkeeper minutes"
     elif not lineups_list or any(
         lineup_counts.get(team_id, 0) <= 0
         or lineup_identity_counts.get(team_id, 0) < lineup_counts.get(team_id, 0)
@@ -3392,6 +3410,7 @@ def main() -> int:
             prior_player_count = max(prior_player_count, target_meta[4])
         prior_normalized_hash = str(prior[2]) if prior and prior[2] else None
         prior_stable_count = int(prior[3] or 0) if prior and str(prior[4] or "").upper() in FINISHED_STATUSES else 0
+        reviewed = False
         attempt = ledger_attempt_start(conn, fixture_id, utc_now(), league_id, season_id)
         assessment: ProviderAssessment | None = None
         snapshot_id: int | None = None
@@ -3408,6 +3427,7 @@ def main() -> int:
                             "scores",
                             "state",
                             "periods",
+                            "events",
                             "statistics",
                             "statistics.type",
                             "lineups.details",
@@ -3466,6 +3486,9 @@ def main() -> int:
                         report["failed"].append({"fixture_id": fixture_id, "stage": "projection", "error": str(projection_exc)[-4000:]})
                 continue
             with closing(psycopg2.connect(target_url, connect_timeout=20)) as target_conn:
+                reviewed = recheck_history(conn, target_conn, fixture_id, data, assessment, report)
+                if reviewed:
+                    continue
                 accepted_baseline, hold = evaluate_accepted_key_loss(
                     conn, target_conn, fixture_id, data, assessment, attempt,
                 )
@@ -3690,7 +3713,8 @@ def main() -> int:
             LOG.exception("Fixture detail delivery failed for %s", fixture_id)
         finally:
             try:
-                publish_delivery_status(target_url, conn, fixture_id)
+                if not reviewed:
+                    publish_delivery_status(target_url, conn, fixture_id)
             except Exception as status_exc:
                 message = f"delivery status projection failed: {status_exc}"[-4000:]
                 report["status_sync_failures"].append({"fixture_id": fixture_id, "error": message})

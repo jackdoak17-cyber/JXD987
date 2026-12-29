@@ -44,6 +44,7 @@ from scripts.postmatch_fixture_detail_delivery import (
     compare_snapshots,
     ensure_ledger,
     evaluate_accepted_key_loss,
+    recheck_history,
     export_lock_retry_decision,
     iso,
     normalized_provider_hash,
@@ -83,6 +84,7 @@ DETAIL_INCLUDE = ";".join(
         "scores",
         "state",
         "periods",
+        "events",
         "statistics",
         "statistics.type",
         "lineups.details",
@@ -1008,6 +1010,8 @@ def main() -> int:
                         if meta:
                             excluded_seasons.add((int(meta[0]), int(meta[1])))
                         report["excluded"].append({"fixture_id": fixture_id, "next_review_at": review_at, "reason": reason})
+                        continue
+                    if recheck_history(conn, shared_target_connection(), fixture_id, data, assessment, report):
                         continue
                     accepted_baseline, hold = evaluate_accepted_key_loss(
                         conn, shared_target_connection(), fixture_id, data, assessment, attempt,

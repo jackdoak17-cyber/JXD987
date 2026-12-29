@@ -76,6 +76,18 @@ def load_fixture_ids(cur, fixture_ids: Sequence[int]) -> None:
         [(fixture_id,) for fixture_id in fixture_ids],
         page_size=1000,
     )
+    # Bulk COPY has no accepted generation or parity checks.
+    cur.execute("""
+        select f.id from public.fixtures f join fixture_ids_stage s on s.fixture_id=f.id
+        order by f.id for update of f
+    """)
+    cur.execute("""
+        select s.fixture_id from fixture_ids_stage s
+        join public.fixture_detail_delivery_status d using(fixture_id)
+        where d.accepted_snapshot_id is not null limit 1
+    """)
+    if cur.fetchone():
+        raise ValueError("Accepted fixture detail requires atomic publication")
 
 
 def copy_table(conn, table: str, rows: Sequence[dict], columns: Sequence[str], fixture_ids: Sequence[int]) -> int:

@@ -203,6 +203,12 @@ def replay(postgres, tmp_path):
     with conn.cursor() as cur:
         cur.execute("drop schema public cascade; create schema public; drop schema if exists operations cascade; create schema operations")
         cur.execute("""
+          create table operations.player_history_review(fixture_id bigint primary key, snapshot_id bigint,
+            serving_key text, provider_key text, disposition text, reason text, possible_zeros int,
+            first_seen timestamptz, checked_at timestamptz, original_key text, original_serving text,
+            original_decision text, original_reason text);
+          create function operations.player_history_key(bigint) returns text
+            language sql as $$select 'test-revision'::text$$;
           create table operations.pipeline_job_runs(id uuid primary key default gen_random_uuid(),
             created_at timestamptz default now(), job_id text, job_name text, status text,
             started_at timestamptz, finished_at timestamptz, duration_ms integer, release_id text,

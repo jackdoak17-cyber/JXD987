@@ -1438,9 +1438,15 @@ class SyncService:
                     {"source": "derived", "goals": goals or 0, "assists": assists or 0},
                 )
 
+            # A positive provider percentage contradicts an inferred zero.
+            # Leave the derived percentage absent until both counts arrive.
+            crossing_pct = _sum_stat_values(details, 1533)
             for meta in DERIVED_PLAYER_RATIO_STATS:
                 numerator = _sum_stat_values(details, meta["numerator_type_id"])
                 denominator = _sum_stat_values(details, meta["denominator_type_id"])
+                if (meta["type_id"] == CROSS_ACCURACY_PERCENT_TYPE_ID
+                        and numerator is None and (crossing_pct or 0) > 0):
+                    denominator = None
                 _upsert_fixture_player_derived_stat(
                     self.session,
                     fixture_id,
