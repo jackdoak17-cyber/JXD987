@@ -12,16 +12,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class FixtureDeliveryOddsReconciliationTests(unittest.TestCase):
-    def test_runner_invokes_reconciliation_only_after_successful_export(self) -> None:
+    def test_runner_uses_atomic_reconciliation_only(self) -> None:
         wrapper = ROOT / "scripts/vps/run_odds_delivery.sh"
-        result = subprocess.run(["bash", "-n", str(wrapper)], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        source = wrapper.read_text(encoding="utf-8")
-        exporter = source.index("export_odds_to_supabase_psql.py}")
-        recorder = source.index("python scripts/odds_quote_verification.py record")
-        reconciler = source.index("python scripts/reconcile_fixture_delivery_odds.py")
-        self.assertLess(exporter, reconciler)
-        self.assertLess(reconciler, recorder)
+        subprocess.run(["bash", "-n", str(wrapper)], check=True)
+        source = wrapper.read_text(encoding="utf-8").split("CHAIN_COMMAND=", 1)[1]
+        self.assertLess(source.index("export ODDS_ATOMIC_PUBLISH_MODE=delivery"), source.index("export_odds_to_supabase_psql.py}"))
+        self.assertNotIn("python scripts/odds_quote_verification.py record", source)
+        self.assertNotIn("python scripts/reconcile_fixture_delivery_odds.py", source)
         self.assertIn("set -euo pipefail", source)
 
     def test_runtime_manifest_includes_reconciler(self) -> None:

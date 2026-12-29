@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -143,7 +144,7 @@ class AtomicOddsPublication:
     def phase_step(self, name: str):
         return self.phase_trace.step(name)
 
-    def prepare(self) -> None:
+    def prepare(self, *, live_scopes=False) -> None:
         """Acquire odds after writer admission, then freeze current evidence."""
         self.verify_writer_fd()
         with self.connection.cursor() as cur:
@@ -157,8 +158,46 @@ class AtomicOddsPublication:
             cur.execute("select pg_advisory_xact_lock(%s)", (int(os.environ.get("ODDS_ADVISORY_LOCK_KEY", "982374")),))
         self.claims = claim_pending(self.spool_dir)
         self.prepared = prepare_claimed(self.claims, self.sqlite_db, self.league_ids)
+        if live_scopes:
+            self._freeze_live_scopes()
         if self.mode == "p3":
             self.release_p3_writer_lock()
+
+    def _freeze_live_scopes(self) -> None:
+        """Only completed, still-current snapshots can replace or withdraw a market."""
+        snapshots = [s for document, _, _ in self.prepared for s in document["snapshots"]]
+        if snapshots:
+            with sqlite3.connect(f"file:{self.sqlite_db.resolve()}?mode=ro", uri=True) as db:
+                current = {(f, b): at for f, b, at in db.execute(
+                    "select fixture_id, book, requested_at from odds_snapshot_clock"
+                )}
+            snapshots = [s for s in snapshots
+                         if current.get((s["fixture_id"], s["book"])) == s["requested_at"]]
+        with self.connection.cursor() as cur:
+            cur.execute("set local time zone 'UTC'")
+            cur.execute("""
+                create temp table accepted_odds on commit drop as
+                with matching as materialized (
+                    select s.* from jsonb_to_recordset(%s::jsonb) as s(
+                        fixture_id bigint, book int, markets text[], requested_at timestamptz,
+                        kickoff timestamptz, home bigint, away bigint)
+                    join public.fixtures f on f.id=s.fixture_id
+                    where f.league_id=any(%s) and f.home_team_id=s.home and f.away_team_id=s.away
+                      and f.starting_at=s.kickoff and f.starting_at > clock_timestamp()
+                      and upper(coalesce(nullif(trim(f.status_code),''),trim(f.status))) in ('NS','NOT_STARTED','SCHEDULED')
+                      and (f.odds_recheck_after is null or s.requested_at > f.odds_recheck_after)
+                      and s.requested_at <= clock_timestamp()
+                    for share of f
+                )
+                select fixture_id, book as bookmaker_id, unnest(markets) as market_key from matching
+            """, (json.dumps(snapshots), self.league_ids))
+            cur.execute("create unique index on accepted_odds(fixture_id,bookmaker_id,market_key)")
+            cur.execute("select fixture_id, bookmaker_id, market_key from accepted_odds")
+            accepted = set(cur.fetchall())
+        self.prepared = [
+            (doc, [q for q in future if (q["fixture_id"], q["bookmaker_id"], q["market_key"]) in accepted], [])
+            for doc, future, _ in self.prepared
+        ]
 
     @staticmethod
     def verify_writer_fd() -> None:

@@ -507,7 +507,9 @@ DEFAULT_BOOKMAKERS = load_default_bookmakers()
 
 # The faster poll covers both handovers. A shared snapshot clock serializes
 # overlapping replacements, including bookmaker withdrawals.
-P2_EVIDENCE_MAX_HOURS = 27.0
+# Collect before the two-hour and 27-hour price limits tighten.
+P1_EVIDENCE_MAX_HOURS = 3.25
+P2_EVIDENCE_MAX_HOURS = 29.5
 
 
 def canonicalize_bookmakers(raw_items: Iterable[str]) -> Tuple[List[str], List[str]]:
@@ -1361,7 +1363,7 @@ def fixture_priority_in_scope(
     if hours_to_kickoff < 0:
         return False
     if priority == "p1":
-        return hours_to_kickoff <= 2
+        return hours_to_kickoff <= P1_EVIDENCE_MAX_HOURS
     if priority == "p2":
         return hours_to_kickoff <= P2_EVIDENCE_MAX_HOURS
     if priority == "p3":
@@ -1388,7 +1390,7 @@ def filter_fixtures_by_priority(
             continue
         if fixture_priority_in_scope(fixture.get("starting_at"), now_utc, priority) or int(fixture["fixture_id"]) in forced:
             fixture["_priority_write_owned"] = (
-                priority == "p2" or fixture_priority_bucket(fixture.get("starting_at"), now_utc) == priority
+                priority in {"p1", "p2"} or fixture_priority_bucket(fixture.get("starting_at"), now_utc) == priority
             )
             filtered.append(fixture)
     return filtered
@@ -4325,6 +4327,7 @@ def main() -> None:
     coverage_gaps: List[Dict[str, object]] = []
     market_parse_gap_by_book: Dict[Tuple[str, str], Dict[str, object]] = {}
     verified_quotes: List[Dict[str, object]] = []
+    snapshots = []
     offer_books: List[Dict[str, object]] = []
     offer_samples: List[Dict[str, object]] = []
     offer_evidence_failed = False
@@ -4586,8 +4589,12 @@ def main() -> None:
                             event_id,
                         )
                     gap["occurrences"] = int(gap["occurrences"]) + 1
-                if parse_gap_keys or not write_owned:
+                if not write_owned:
                     continue
+                if parse_gap_keys:
+                    # Keep other successfully parsed markets in the same response.
+                    held.update(parse_gap_keys)
+                    rows = [row for row in rows if row["market_key"] not in held]
                 if rows:
                     # A response crossing a fixture change cannot renew the old schedule.
                     # Keep the original response time for settled-history evidence.
@@ -4624,6 +4631,13 @@ def main() -> None:
                 elif not replace_snapshot(session, fixture_id, BOOKMAKER_NAME_TO_ID[book_key],
                                           market_keys, rows, odds_record["requested_at"]):
                     continue
+                if not calendar_history and args.verification_out:
+                    snapshots.append({
+                        "fixture_id": fixture_id, "book": BOOKMAKER_NAME_TO_ID[book_key],
+                        "markets": sorted(market_keys), "requested_at": odds_record["requested_at"],
+                        "kickoff": fixture["starting_at"].isoformat(),
+                        "home": fixture.get("home_team_id"), "away": fixture.get("away_team_id"),
+                    })
                 outcomes_total += len(rows)
                 if rows:
                     bookmaker_names_saved.add(canonical_name)
@@ -4739,19 +4753,11 @@ def main() -> None:
             fetch_failed=bool(fetch_errors or fetch_warnings),
             diagnostic_failed=offer_evidence_failed,
         )
-        try:
-            write_observation_document(
-                Path(args.verification_out),
-                run_id=observation_run_id,
-                lane=lane,
-                quotes=verified_quotes,
-                errors=fetch_errors,
-                offer_evidence=offer_evidence,
-            )
-        except OSError:
-            if args.priority not in {"p1", "p2"}:
-                raise
-            log.warning("Could not retain P1/P2 quote evidence; odds writes remain unchanged")
+        write_observation_document(
+            Path(args.verification_out), run_id=observation_run_id,
+            lane=lane, quotes=verified_quotes, errors=fetch_errors,
+            offer_evidence=offer_evidence, snapshots=snapshots,
+        )
 
     # Existing provider observations and publication are unchanged. This is an
     # independent aggregate-only record, explicitly including partial errors.

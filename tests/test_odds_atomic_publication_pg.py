@@ -35,7 +35,7 @@ create table public.fixtures(
   home_ht_score int, away_ht_score int,
   provider_placeholder boolean default false,
   provider_participant_placeholder boolean default false,
-  provider_observed_at timestamptz
+  odds_recheck_after timestamptz, provider_observed_at timestamptz
 );
 create table public.odds_outcomes(
   id bigserial primary key, fixture_id bigint, bookmaker_id int,
@@ -245,7 +245,7 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         (self.spool / "pending" / "p2-test.json").write_text(json.dumps(document))
 
     def publish(self, inject_after_reconcile: bool = False,
-                complete_snapshot: bool = False) -> None:
+                complete_snapshot: bool = False, live_scopes: bool = False) -> None:
         context = AtomicOddsPublication(
             "delivery", self.url, self.sqlite_db, [384], self.spool,
         )
@@ -253,17 +253,17 @@ class AtomicOddsPostgresTests(unittest.TestCase):
             # The installed wrapper owns fd 9; this disposable DB test owns
             # only the database/spool transaction boundary.
             with patch.object(AtomicOddsPublication, "verify_writer_fd"):
-                context.prepare()
+                context.prepare(live_scopes=live_scopes)
             if inject_after_reconcile:
                 def fail_after_reconcile() -> None:
                     context.release_report = reconcile(context.connection, commit=False)
                     raise RuntimeError("injected after release reconciliation")
                 context.before_commit = fail_after_reconcile
             stage_and_upsert(
-                self.url, self.csv_path, "test", [384], 0, 14,
+                self.url, self.csv_path, "test", [384], 1, 14,
                 ["moneyline"], False, None, None, True, atomic_context=context,
                 complete_snapshot=complete_snapshot,
-                publication_bookmaker_ids=[2] if complete_snapshot else None,
+                live_scopes=live_scopes, publication_bookmaker_ids=[2] if complete_snapshot or live_scopes else None,
             )
             context.mark_committed()
             context.finalize()
@@ -593,6 +593,59 @@ class AtomicOddsPostgresTests(unittest.TestCase):
             context._assert_prior_usable_remains_exact()
         finally:
             context.close()  # Rollback restores the production-shaped index.
+
+    def live_batch(self, home=11):
+        self.observation()
+        path = self.spool / "pending" / "p2-test.json"
+        doc = json.loads(path.read_text())
+        at = doc["quotes"][0]["observed_at"]
+        with psycopg2.connect(self.url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select starting_at from public.fixtures where id=1001")
+                kickoff = cur.fetchone()[0].isoformat()
+        with sqlite3.connect(self.sqlite_db) as db:
+            db.execute("create table odds_snapshot_clock(fixture_id, book, requested_at)")
+            db.execute("insert into odds_snapshot_clock values(1001,2,?)", (at,))
+        doc["quotes"][0]["requested_at"] = at
+        doc["snapshots"] = [dict(fixture_id=1001, book=2, markets=["moneyline"],
+                                 requested_at=at, kickoff=kickoff, home=home, away=22)]
+        path.write_text(json.dumps(doc))
+        return path
+
+    def test_live_scope_rejects_changed_teams_and_absent_batches(self):
+        before = self.identities()
+        self.live_batch(home=77)
+        self.publish(live_scopes=True)
+        self.assertEqual(self.identities(), before)
+        self.publish(live_scopes=True)
+        self.assertEqual(self.identities(), before)
+
+    def test_live_scope_rolls_back_and_retries_with_exact_evidence(self):
+        before = self.identities()
+        self.live_batch()
+        with self.assertRaisesRegex(RuntimeError, "injected"):
+            self.publish(inject_after_reconcile=True, live_scopes=True)
+        self.assertEqual(self.identities(), before)
+        self.publish(live_scopes=True)
+        self.assertEqual(self.identities(), ("2.5", "2.5", "2.5"))
+
+    def test_live_scope_keeps_insert_only_settled_history(self):
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("update public.fixtures set status='FT',status_code='FT',starting_at=now()-interval '1 minute' where id=1001")
+        with self.csv_path.open("a", newline="") as handle:
+            csv.writer(handle).writerow([1001, 2, "moneyline", "away", "", 2.8, 180, "team", 22, SOURCE_NEW])
+        self.publish(live_scopes=True)
+        with psycopg2.connect(self.url) as conn, conn.cursor() as cur:
+            cur.execute("select selection_key,price_decimal::float from public.odds_outcomes order by 1")
+            self.assertEqual(cur.fetchall(), [("away", 2.8), ("home", 2.0)])
+
+    def test_live_scope_missing_evidence_cannot_replace_a_price(self):
+        before = self.identities()
+        path = self.live_batch()
+        path.write_text(json.dumps({**json.loads(path.read_text()), "quotes": []}))
+        with self.assertRaisesRegex(RuntimeError, "counts differ"):
+            self.publish(live_scopes=True)
+        self.assertEqual(self.identities(), before)
 
     def test_success_publishes_all_three_then_archives(self) -> None:
         self.observation()

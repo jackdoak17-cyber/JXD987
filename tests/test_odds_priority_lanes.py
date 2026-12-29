@@ -27,7 +27,7 @@ class OddsPriorityLaneTests(unittest.TestCase):
         self.assertTrue(fixture_priority_in_scope(kickoff, self.now, "p1"))
         self.assertTrue(fixture_priority_in_scope(kickoff, self.now, "p2"))
 
-    def test_p2_overlaps_p3_by_three_hours(self) -> None:
+    def test_p2_overlaps_p3(self) -> None:
         kickoff = self.now + timedelta(hours=26, minutes=59)
         self.assertEqual(fixture_priority_bucket(kickoff, self.now), "p3")
         self.assertTrue(fixture_priority_in_scope(kickoff, self.now, "p2"))
@@ -40,7 +40,13 @@ class OddsPriorityLaneTests(unittest.TestCase):
         self.assertTrue(filtered[0]["_priority_write_owned"])
 
     def test_overlap_is_bounded(self) -> None:
-        kickoff = self.now + timedelta(hours=27, seconds=1)
+        for lane, minutes in [("p1", 195), ("p2", 1770)]:
+            edge = self.now + timedelta(minutes=minutes)
+            self.assertTrue(fixture_priority_in_scope(edge, self.now, lane))
+            self.assertFalse(fixture_priority_in_scope(edge + timedelta(seconds=1), self.now, lane))
+            early = {"starting_at": datetime.now() + timedelta(minutes=minutes - 1)}
+            self.assertTrue(filter_fixtures_by_priority([early], lane)[0]["_priority_write_owned"])
+        kickoff = self.now + timedelta(minutes=1770, seconds=1)
         self.assertFalse(fixture_priority_in_scope(kickoff, self.now, "p2"))
         self.assertTrue(fixture_priority_in_scope(kickoff, self.now, "p3"))
 

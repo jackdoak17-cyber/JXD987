@@ -954,3 +954,13 @@ finalize_with_healthcheck() {
 
   exit "${status}"
 }
+
+# Called only after the collector relinquishes its writer lock. Scheduled
+# delivery uses the same lock and can recover a batch after an interruption.
+publish_collected_odds() {
+  local pending="${ODDS_QUOTE_VERIFICATION_SPOOL_DIR:-/var/lib/odds-sync/quote-verifications}/pending"
+  compgen -G "${pending}/*.json.gz" >/dev/null || return 0
+  ODDS_ATOMIC_POOL_MODE="${ODDS_ATOMIC_POOL_MODE:-transaction}" \
+    flock -w 90 /var/lock/odds-website-delivery.lock timeout 600 \
+    /bin/bash "${REPO_ROOT}/scripts/vps/run_odds_delivery.sh"
+}

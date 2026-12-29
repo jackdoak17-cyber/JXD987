@@ -666,6 +666,7 @@ def stage_and_upsert(
     calendar_window: bool = False,
     atomic_context=None,
     complete_snapshot: bool = False,
+    live_scopes: bool = False,
     publication_bookmaker_ids: Optional[Iterable[int]] = None,
 ) -> Dict[str, int]:
     cols = [
@@ -714,7 +715,11 @@ def stage_and_upsert(
         raise ValueError(
             "Complete snapshot reconciliation requires market and bookmaker allowlists"
         )
-    if complete_snapshot:
+    if live_scopes:
+        if atomic_context is None or not allowlist_items or not bookmaker_ids:
+            raise ValueError("Live odds require atomic publication and a configured scope")
+        publication_scope_sql = "select * from accepted_odds"
+    elif complete_snapshot:
         publication_scope_sql = f"""
 {fixture_window_sql}, bookmaker_scope as (
   select unnest({sql_array(bookmaker_ids)})::integer as bookmaker_id
@@ -1148,7 +1153,7 @@ where o.fixture_id = fw.id
         "yes",
     }
     missing_markets_sql = ""
-    if allowlist_items and delete_missing_markets:
+    if allowlist_items and delete_missing_markets and not live_scopes:
         missing_markets_sql = f"""
 {fixture_window_sql}, stage_markets as (
   select distinct fixture_id, bookmaker_id, market_key
@@ -1291,6 +1296,27 @@ select 'deleted_existing', count(*)::bigint from deleted;
             with csv_path.open("r", encoding="utf-8") as f:
                 with phase_step("stage_copy"):
                     cur.copy_expert(copy_sql, f)
+            if live_scopes:
+                cur.execute(
+                    "select 1 from accepted_odds where not (bookmaker_id=any(%s) and market_key=any(%s)) limit 1",
+                    (bookmaker_ids, allowlist_items),
+                )
+                if cur.fetchone():
+                    raise RuntimeError("Live snapshot outside publication allowlist")
+                # Keep insert-only settled history. The existing upsert freezes
+                # these rows and only accepted future scopes allow deletions.
+                run_sql("restrict_live_scope", f"""
+                    {fixture_window_sql}
+                    delete from odds_outcomes_stage s where not exists (
+                        select 1 from accepted_odds a where a.fixture_id=s.fixture_id
+                        and a.bookmaker_id=s.bookmaker_id and a.market_key=s.market_key
+                    ) and not exists (
+                        select 1 from fixture_window fw where fw.id=s.fixture_id and fw.is_settled
+                    )
+                """)
+                cur.execute("select count(*) from odds_outcomes_stage join accepted_odds using (fixture_id,bookmaker_id,market_key)")
+                if cur.fetchone()[0] != sum(len(rows) for _, rows, _ in atomic_context.prepared):
+                    raise RuntimeError("Live snapshot and verified quote counts differ")
             run_sql("source_tables_build", create_source_tables_sql)
             run_sql("stage_count", "select count(*)::bigint from odds_outcomes_stage;")
             row = cur.fetchone()
@@ -1320,13 +1346,14 @@ select 'deleted_existing', count(*)::bigint from deleted;
                 counts["src_count"] = int(row[-1])
             run_sql("canonical_upsert", upsert_sql)
             counts["upserted_total"] = counts["inserted"] + counts["updated"]
-            run_sql("match_alias_delete", match_delete_sql)
-            run_sql("match_alias_update", match_update_sql)
-            run_sql("team_alias_delete", team_delete_sql)
-            run_sql("team_alias_update", team_update_sql)
-            run_sql("goals_cleanup", cleanup_goals_sql)
-            run_sql("match_cleanup", cleanup_match_sql)
-            run_sql("team_cleanup", cleanup_team_sql)
+            if not live_scopes:
+                run_sql("match_alias_delete", match_delete_sql)
+                run_sql("match_alias_update", match_update_sql)
+                run_sql("team_alias_delete", team_delete_sql)
+                run_sql("team_alias_update", team_update_sql)
+                run_sql("goals_cleanup", cleanup_goals_sql)
+                run_sql("match_cleanup", cleanup_match_sql)
+                run_sql("team_cleanup", cleanup_team_sql)
             if atomic_context is not None:
                 atomic_context.before_commit()
             run_sql("transaction_commit", "commit;")
@@ -2068,7 +2095,7 @@ def main() -> None:
                 )),
             )
             with atomic_context.phase_step("prepare"):
-                atomic_context.prepare()
+                atomic_context.prepare(live_scopes=True)
         counts = stage_and_upsert(
             DB_URL,
             Path(args.csv_out),
@@ -2082,7 +2109,7 @@ def main() -> None:
             out_path,
             args.calendar_window,
             atomic_context=atomic_context,
-            complete_snapshot=bool(atomic_mode),
+            live_scopes=bool(atomic_mode),
             publication_bookmaker_ids=publication_bookmaker_ids,
         )
         if atomic_context is not None:
@@ -2318,7 +2345,8 @@ def main() -> None:
         "allowlist_source": allowlist_source,
         "allowlist_dropped_rows": allowlist_dropped_rows,
         "publication_bookmaker_ids": publication_bookmaker_ids,
-        "complete_snapshot_reconciliation": bool(atomic_mode),
+        "complete_snapshot_reconciliation": False,
+        "accepted_snapshot_reconciliation": bool(atomic_mode),
         "dropped_by_allowlist": dropped_by_allowlist,
         "stored_by_market": stored_by_market,
         "sync_report": sync_report,

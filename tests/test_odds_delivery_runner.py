@@ -56,6 +56,7 @@ fi
 printf '%q ' "$@" >> "${{REPO_ROOT}}/calls"
 printf '\n' >> "${{REPO_ROOT}}/calls"
 if [[ "$1" == "scripts/export_odds_to_supabase_psql.py" ]]; then
+  [[ "${{ODDS_ATOMIC_PUBLISH_MODE}}" == delivery ]] || exit 97
   exit "${{TEST_EXIT}}"
 fi
 exit 0
@@ -88,7 +89,7 @@ exit 0
 
             self.assertEqual((root / "job").read_text(), "run_odds_delivery")
             calls = (root / "calls").read_text().splitlines()
-            self.assertEqual(len(calls), 4 if status == 0 else 2)
+            self.assertEqual(len(calls), 2)
             self.assertTrue(calls[0].startswith("scripts/validate_odds_delivery_source.py "))
             args = calls[1].split()
             self.assertEqual(args[0], "scripts/export_odds_to_supabase_psql.py")
@@ -96,10 +97,6 @@ exit 0
                 self.assertIn(flag, args)
             self.assertEqual(args[args.index("--days-forward") + 1], "14")
             self.assertNotIn("--skip-verification", args)
-            if status == 0:
-                self.assertTrue(calls[2].startswith("scripts/reconcile_fixture_delivery_odds.py "))
-                self.assertTrue(calls[3].startswith("scripts/odds_quote_verification.py record "))
-                self.assertIn("--sqlite-db", calls[3])
 
     def test_success(self):
         self.run_case(0)

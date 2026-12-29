@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Publish the local odds collected by P1/P2 without waiting for six-hour P3.
+# Publish the local odds collected by P1/P2 in one price and verification transaction.
 # Use the verified production exporter, including its settled-fixture guards.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ODDS_DELIVERY_RUNTIME="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -62,6 +62,7 @@ source .venv/bin/activate
 set -a
 source .env
 set +a
+export ODDS_ATOMIC_PUBLISH_MODE=delivery
 export ODDS_LOCK_TIMEOUT=15000
 export ODDS_STATEMENT_TIMEOUT=180000
 export ODDS_IDLE_TX_TIMEOUT=180000
@@ -81,18 +82,7 @@ python "${ODDS_DELIVERY_EXPORTER:-scripts/export_odds_to_supabase_psql.py}" \
   --csv-out /tmp/odds_outcomes_delivery.csv \
   --report-out /tmp/odds_delivery_report.json \
   --max-runtime-minutes 5 --skip-retention --skip-retention-snapshots
-# Only a successfully committed canonical odds delivery reaches this step.
-# A busy fixture publisher lock defers reconciliation until the next run.
-python scripts/reconcile_fixture_delivery_odds.py \
-  --report-out /tmp/fixture_delivery_odds_sync_report.json \
-  --delivery-report /tmp/odds_delivery_report.json
-# Verification is ancillary to price publication. Consume durable evidence
-# after reconciliation so a monitoring-writer outage cannot hold back a valid
-# customer price. The file remains pending and the website fails closed to an
-# unverified label until a later retry succeeds.
-python scripts/odds_quote_verification.py record \
-  --spool-dir "${ODDS_QUOTE_VERIFICATION_SPOOL_DIR:-/var/lib/odds-sync/quote-verifications}" \
-  --sqlite-db "${JXD_DB_PATH}" --leagues "${ODDS_LEAGUES}"
+# The exporter reconciles fixture releases and records verification before commit.
 CHAIN
 )
 run_recorded_pipeline_job "run_odds_delivery" "Website odds delivery" \

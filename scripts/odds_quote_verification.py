@@ -86,6 +86,7 @@ def write_observation_document(
     quotes: Iterable[Dict[str, Any]],
     errors: Iterable[str] = (),
     offer_evidence: Dict[str, Any] | None = None,
+    snapshots: Iterable[Dict[str, Any]] = (),
 ) -> None:
     if not RUN_ID_RE.fullmatch(run_id):
         raise ValueError("invalid verification run id")
@@ -96,6 +97,7 @@ def write_observation_document(
         "lane": lane,
         "generated_at": iso_utc(utc_now()),
         "quotes": deduplicate_observations(quotes),
+        "snapshots": list(snapshots),
         "errors": list(errors),
     }
     if offer_evidence is not None:

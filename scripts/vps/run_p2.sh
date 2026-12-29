@@ -44,42 +44,47 @@ if [[ -f ./.env ]]; then
   set +a
 fi
 
-VERIFICATION_SPOOL_DIR="${ODDS_QUOTE_VERIFICATION_SPOOL_DIR:-/var/lib/odds-sync/quote-verifications}"
-VERIFICATION_ARGS=()
-if mkdir -p "${VERIFICATION_SPOOL_DIR}/pending"; then
-  VERIFICATION_ARGS=(--verification-out "${VERIFICATION_SPOOL_DIR}/pending/p2-$(date -u +%Y%m%dT%H%M%S)-$$.json.gz")
-else
-  echo "P2 quote evidence spool unavailable; continuing odds sync" >&2
+if [[ "${P2_LINEUPS_ONLY:-0}" == "1" ]]; then
+  # Best-effort confirmed-lineup refresh for imminent fixtures.
+  if [[ -n "${SPORTMONKS_API_TOKEN:-}" && -n "${SUPABASE_URL:-}" && -n "${SUPABASE_SERVICE_ROLE_KEY:-}" ]]; then
+    if ! python scripts/sync_confirmed_lineups.py \
+      --leagues "${STATS_LEAGUES}" \
+      --hours-back "${LINEUP_SYNC_HOURS_BACK}" \
+      --hours-forward "${LINEUP_SYNC_HOURS_FORWARD}" \
+      --limit "${LINEUP_SYNC_LIMIT}"; then
+      echo "Confirmed lineup refresh failed; continuing odds pipeline" >&2
+    fi
+  else
+    echo "Skipping confirmed lineup refresh; missing SportMonks or Supabase REST env" >&2
+  fi
+  exit 0
 fi
-
+VERIFICATION_SPOOL_DIR="${ODDS_QUOTE_VERIFICATION_SPOOL_DIR:-/var/lib/odds-sync/quote-verifications}"
+mkdir -p "${VERIFICATION_SPOOL_DIR}/pending"
+export ODDS_API_RETRIES=1
 python scripts/sync_odds.py \
   --leagues "${ODDS_LEAGUES}" \
   --days-forward "${DAYS_FORWARD}" \
   --priority p2 \
   --bookmakers "${ODDS_BOOKMAKERS}" \
-  "${VERIFICATION_ARGS[@]}" \
+  --verification-out "${VERIFICATION_SPOOL_DIR}/pending/p2-$(date -u +%Y%m%dT%H%M%S)-$$.json.gz" \
   --report-out "/tmp/odds_sync_report_p2.json" \
   --unmatched-out "/tmp/unmatched_players_p2.json"
 
-# Best-effort confirmed-lineup refresh for imminent fixtures.
-if [[ -n "${SPORTMONKS_API_TOKEN:-}" && -n "${SUPABASE_URL:-}" && -n "${SUPABASE_SERVICE_ROLE_KEY:-}" ]]; then
-  if ! python scripts/sync_confirmed_lineups.py \
-    --leagues "${STATS_LEAGUES}" \
-    --hours-back "${LINEUP_SYNC_HOURS_BACK}" \
-    --hours-forward "${LINEUP_SYNC_HOURS_FORWARD}" \
-    --limit "${LINEUP_SYNC_LIMIT}"; then
-    echo "Confirmed lineup refresh failed; continuing odds pipeline" >&2
-  fi
-else
-  echo "Skipping confirmed lineup refresh; missing SportMonks or Supabase REST env" >&2
-fi
 CHAIN
 )
 
+if [[ "${P2_LINEUPS_ONLY:-0}" == "1" ]]; then
+  run_with_global_lock_and_retry "${CHAIN_COMMAND}"
+  exit $?
+fi
 status=0
 run_recorded_pipeline_job \
   "run_p2" \
-  "P2 pre-match odds and lineups" \
+  "P2 pre-match odds" \
   "${CHAIN_COMMAND}" \
   "${PIPELINE_EVIDENCE_FILE}" || status=$?
+if [[ "$status" -eq 0 ]]; then
+  publish_collected_odds || status=$?
+fi
 finalize_with_healthcheck "${status}" "${HEALTHCHECK_PING_URL_P2:-${HEALTHCHECK_PING_URL:-}}"
