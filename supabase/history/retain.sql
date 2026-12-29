@@ -55,6 +55,7 @@ begin
     and exists (select from public.fixture_detail_snapshots
                 where id=old.accepted_snapshot_id and fixture_id=old.fixture_id and quality_status='accepted')
   then
+    new.next_revalidation_at := now() + interval '7 days';
     new.status := old.status;
     new.reason_code := old.reason_code;
   end if;
@@ -64,7 +65,7 @@ $$;
 revoke all on function operations.retain_repaired_delivery() from public, anon, authenticated, service_role;
 create trigger retain_repaired_delivery before update on public.fixture_detail_delivery_status
 for each row when (
-  old.status in ('verified','provider_sparse') and new.status in ('running','export_failed')
+  old.status in ('verified','provider_sparse') and new.status in ('running','export_failed','failed','provider_pending')
   and old.provider_finished and new.provider_finished and old.accepted_snapshot_id=new.accepted_snapshot_id
   and old.league_id=new.league_id and old.season_id=new.season_id
 ) execute function operations.retain_repaired_delivery();
