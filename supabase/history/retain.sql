@@ -1,0 +1,46 @@
+-- Service-internal, finite correction manifest. NULL means an intentionally absent stat.
+create table operations.historical_player_repairs (
+  fixture_id bigint not null,
+  team_id bigint not null,
+  player_id bigint not null,
+  type_id bigint not null,
+  value numeric,
+  primary key (fixture_id,team_id,player_id,type_id)
+);
+alter table operations.historical_player_repairs enable row level security;
+revoke all on operations.historical_player_repairs from public, anon, authenticated, service_role;
+
+-- Both normal and forced publication go through this RPC. Preserve its owner and grants.
+do $migration$
+declare
+  rpc regprocedure := 'public.publish_fixture_detail_atomic_v2(bigint,bigint,jsonb,jsonb,jsonb,jsonb)';
+  marker text := '  insert into public.players (';
+  definition text := pg_get_functiondef(rpc);
+  protection text := $body$  -- Begin retained history
+  if exists (select from operations.historical_player_repairs where fixture_id=p_fixture_id) then
+    if exists (
+      select from operations.historical_player_repairs r
+      left join jsonb_to_recordset(p_fixture_player_statistics)
+        s(team_id bigint, player_id bigint, type_id bigint, value numeric)
+        using(team_id,player_id,type_id)
+      left join jsonb_to_recordset(p_fixture_players)
+        l(team_id bigint, player_id bigint, minutes_played integer)
+        on (l.team_id,l.player_id)=(r.team_id,r.player_id)
+      where r.fixture_id=p_fixture_id and (
+        s.value is distinct from r.value or
+        (r.type_id=119 and l.minutes_played is distinct from r.value)
+      )
+    ) then
+      raise exception 'fixture % conflicts with a retained historical correction', p_fixture_id;
+    end if;
+  end if;
+  -- End retained history
+$body$;
+begin
+  if (select md5(prosrc) from pg_proc where oid=rpc) <> 'ae330de66da0c22d07dac6950e521343'
+     or strpos(definition,marker)=0 then
+    raise exception 'unexpected publisher';
+  end if;
+  execute replace(definition, marker, protection || marker);
+end;
+$migration$;
