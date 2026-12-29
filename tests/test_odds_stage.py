@@ -30,6 +30,7 @@ class OddsStageTests(unittest.TestCase):
             {"JXD_DB_PATH": str(self.db_path), "JXD_DB_URL": ""},
             clear=False,
         )
+        self.kickoffs = {}
         self.env.start()
         self.engine = get_engine()
         Base.metadata.create_all(self.engine)
@@ -56,12 +57,13 @@ class OddsStageTests(unittest.TestCase):
 
     def add_fixture(self, fixture_id: int, hours_from_now: int) -> None:
         session = get_session(self.engine)
+        self.kickoffs[fixture_id] = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=hours_from_now)
         session.add(
             Fixture(
                 id=fixture_id,
                 league_id=8,
-                starting_at=datetime.now(timezone.utc).replace(tzinfo=None)
-                + timedelta(hours=hours_from_now),
+                home_team_id=101, away_team_id=202,
+                starting_at=self.kickoffs[fixture_id],
             )
         )
         session.commit()
@@ -80,7 +82,7 @@ class OddsStageTests(unittest.TestCase):
         writer = OddsStageWriter(stage, priority="p3", calendar_history=False)
         for fixture in (21, 22, 23):
             self.add_fixture(fixture, 25)
-            writer.write_operation(fixture_id=fixture, bookmaker_id=2,
+            writer.write_operation(fixture_id=fixture, teams=(101, 202), kickoff=self.kickoffs[fixture], bookmaker_id=2,
                                    market_keys=["player_shots"], rows=[self.row(fixture, 1.667)])
         writer.complete()
         session = get_session(self.engine)
@@ -145,11 +147,28 @@ class OddsStageTests(unittest.TestCase):
         self.assertEqual(available_markets([dict(market, status="closed")]), [])
         self.assertEqual(available_markets([dict(market, odds=[{"active": False}])]), [])
 
+    def test_staged_quote_requires_both_original_teams(self):
+        stage = Path(self.temp_dir.name) / "changed-teams.ndjson.gz"
+        writer = OddsStageWriter(stage, priority="p3", calendar_history=False)
+        for fixture in (32, 33, 34):
+            self.add_fixture(fixture, 48)
+            writer.write_operation(
+                fixture_id=fixture, teams=(101, 202), kickoff=self.kickoffs[fixture],
+                bookmaker_id=2, market_keys=["player_shots"], rows=[self.row(fixture, 1.4)],
+            )
+        writer.complete()
+        with get_session(self.engine) as session:
+            session.get(Fixture, 32).home_team_id = 303
+            session.get(Fixture, 33).away_team_id = 303
+            session.commit()
+        self.assertEqual(apply_odds_stage(stage, 60)["operations_applied"], 1)
+        self.assertEqual([self.prices(f) for f in (32, 33, 34)], [[], [], [1.4]])
+
     def test_staged_quote_cannot_cross_kickoff_change(self):
         self.add_fixture(31, 48)
         stage = Path(self.temp_dir.name) / "rescheduled.ndjson.gz"
         writer = OddsStageWriter(stage, priority="p3", calendar_history=False)
-        writer.write_operation(fixture_id=31, bookmaker_id=2, market_keys=["player_shots"],
+        writer.write_operation(fixture_id=31, teams=(101, 202), bookmaker_id=2, market_keys=["player_shots"],
                                kickoff=datetime.now() + timedelta(hours=30), rows=[self.row(31, 1.4)])
         writer.complete()
         self.assertEqual(apply_odds_stage(stage, 60)["operations_applied"], 0)
@@ -189,7 +208,7 @@ class OddsStageTests(unittest.TestCase):
         stage = Path(self.temp_dir.name) / "p3.ndjson.gz"
         writer = OddsStageWriter(stage, priority="p3", calendar_history=False)
         writer.write_operation(
-            fixture_id=1001,
+            fixture_id=1001, teams=(101, 202), kickoff=self.kickoffs[1001],
             bookmaker_id=2,
             market_keys=["player_shots"],
             rows=[self.row(1001, 2.2)],
@@ -208,7 +227,7 @@ class OddsStageTests(unittest.TestCase):
         seed = Path(self.temp_dir.name) / "seed.ndjson.gz"
         seed_writer = OddsStageWriter(seed, priority="p2", calendar_history=False)
         seed_writer.write_operation(
-            fixture_id=1005,
+            fixture_id=1005, teams=(101, 202), kickoff=self.kickoffs[1005],
             bookmaker_id=2,
             market_keys=["player_shots"],
             rows=[self.row(1005, 15.0)],
@@ -220,7 +239,7 @@ class OddsStageTests(unittest.TestCase):
         cleanup = Path(self.temp_dir.name) / "cleanup.ndjson.gz"
         cleanup_writer = OddsStageWriter(cleanup, priority="p2", calendar_history=False)
         cleanup_writer.write_operation(
-            fixture_id=1005,
+            fixture_id=1005, teams=(101, 202), kickoff=self.kickoffs[1005],
             bookmaker_id=2,
             market_keys=["player_shots"],
             rows=[],
@@ -253,6 +272,8 @@ class OddsStageTests(unittest.TestCase):
                             "type": "operation",
                             "requested_at": datetime.now(timezone.utc).isoformat(),
                             "fixture_id": 1002,
+                            "teams": [101, 202],
+                            "kickoff": self.kickoffs[1002].isoformat(),
                             "bookmaker_id": 2,
                             "market_keys": ["player_shots"],
                             "rows": [self.row(1002, 2.4)],
@@ -278,7 +299,7 @@ class OddsStageTests(unittest.TestCase):
         stage = Path(self.temp_dir.name) / "p3.ndjson.gz"
         writer = OddsStageWriter(stage, priority="p3", calendar_history=False)
         writer.write_operation(
-            fixture_id=1003,
+            fixture_id=1003, teams=(101, 202), kickoff=self.kickoffs[1003],
             bookmaker_id=2,
             market_keys=["player_shots"],
             rows=[self.row(1003, 2.6)],
@@ -296,7 +317,7 @@ class OddsStageTests(unittest.TestCase):
         stage = Path(self.temp_dir.name) / "p3.ndjson.gz"
         writer = OddsStageWriter(stage, priority="p3", calendar_history=False)
         writer.write_operation(
-            fixture_id=1004,
+            fixture_id=1004, teams=(101, 202), kickoff=self.kickoffs[1004],
             bookmaker_id=2,
             market_keys=["player_shots"],
             rows=[self.row(1004, 2.8)],
@@ -314,8 +335,8 @@ class OddsStageTests(unittest.TestCase):
         self.add_fixture(1007, 48)
         seed = Path(self.temp_dir.name) / "seed.ndjson.gz"
         writer = OddsStageWriter(seed, priority="p3", calendar_history=False)
-        writer.write_operation(fixture_id=1006, bookmaker_id=2, market_keys=["player_shots"], rows=[self.row(1006, 2.2)])
-        writer.write_operation(fixture_id=1007, bookmaker_id=2, market_keys=["player_shots"], rows=[self.row(1007, 2.4)])
+        writer.write_operation(fixture_id=1006, teams=(101, 202), kickoff=self.kickoffs[1006], bookmaker_id=2, market_keys=["player_shots"], rows=[self.row(1006, 2.2)])
+        writer.write_operation(fixture_id=1007, teams=(101, 202), kickoff=self.kickoffs[1007], bookmaker_id=2, market_keys=["player_shots"], rows=[self.row(1007, 2.4)])
         writer.complete()
         apply_odds_stage(seed, 60)
 

@@ -2615,6 +2615,7 @@ class OddsStageWriter:
         rows: List[Dict[str, object]],
         requested_at: Optional[str] = None,
         kickoff: Optional[datetime] = None,
+        teams: Tuple[Optional[int], Optional[int]] = (None, None),
     ) -> None:
         serialized_rows = [_stage_json_row(row) for row in rows]
         self.handle.write(json.dumps({
@@ -2625,6 +2626,7 @@ class OddsStageWriter:
             "rows": serialized_rows,
             "requested_at": requested_at or datetime.now(timezone.utc).isoformat(),
             "kickoff": kickoff.isoformat() if kickoff else None,
+            "teams": teams,
         }, separators=(",", ":")) + "\n")
         self.operation_count += 1
         self.row_count += len(serialized_rows)
@@ -2837,7 +2839,7 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
     staged_row_count = 0
     skipped_out_of_scope = 0
     identity_exclusion_ids: List[int] = []
-    fixture_scope_cache: Dict[int, Optional[datetime]] = {}
+    fixture_scope_cache: Dict[int, tuple] = {}
     now_utc = datetime.now(timezone.utc)
     try:
         with opener(path, "rt", encoding="utf-8") as handle:
@@ -2859,6 +2861,8 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
                         raise ValueError(
                             f"odds stage age {age_minutes:.1f}m is outside allowed range"
                         )
+                    # Reserve the SQLite writer before checking fixture identity.
+                    session.execute(text("begin immediate"))
                     header = record
                     continue
                 if record_type == "trailer":
@@ -2910,18 +2914,20 @@ def apply_odds_stage(path: Path, max_age_minutes: int) -> Dict[str, int]:
 
                 if header.get("priority") == "p3":
                     if fixture_id not in fixture_scope_cache:
-                        starting_at = session.execute(
-                            text("select starting_at from fixtures where id = :fixture_id"),
+                        current = session.execute(
+                            text("select starting_at, home_team_id, away_team_id from fixtures where id = :fixture_id"),
                             {"fixture_id": fixture_id},
-                        ).scalar_one_or_none()
+                        ).one_or_none()
+                        starting_at, home, away = current or (None, None, None)
                         if isinstance(starting_at, str):
                             starting_at = parse_timestamp(starting_at)
                         if isinstance(starting_at, datetime) and starting_at.tzinfo is not None:
                             starting_at = starting_at.astimezone(timezone.utc).replace(tzinfo=None)
-                        fixture_scope_cache[fixture_id] = starting_at
-                    kickoff = fixture_scope_cache[fixture_id]
+                        fixture_scope_cache[fixture_id] = starting_at, home, away
+                    kickoff, home, away = fixture_scope_cache[fixture_id]
                     if (fixture_priority_bucket(kickoff, now_utc.replace(tzinfo=None)) != "p3"
-                            or (record.get("kickoff") and parse_timestamp(record["kickoff"]) != kickoff)):
+                            or parse_timestamp(record.get("kickoff")) != kickoff
+                            or not home or not away or record.get("teams") != [home, away]):
                         skipped_out_of_scope += 1
                         continue
 
@@ -4611,6 +4617,7 @@ def main() -> None:
                         rows=rows,
                         requested_at=odds_record.get("requested_at"),
                         kickoff=fixture.get("starting_at"),
+                        teams=(fixture.get("home_team_id"), fixture.get("away_team_id")),
                     )
                 elif calendar_history:
                     upsert_outcomes(session, rows, preserve_existing=True)
