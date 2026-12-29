@@ -44,3 +44,27 @@ begin
   execute replace(definition, marker, protection || marker);
 end;
 $migration$;
+
+-- The worker records the failed attempt separately. Keep the accepted
+-- generation readable during replay and after a refused export.
+create function operations.retain_repaired_delivery() returns trigger
+language plpgsql security definer set search_path = pg_catalog as $$
+begin
+  if exists (select from operations.historical_player_repairs where fixture_id=old.fixture_id)
+    and not exists (select from public.fixture_stats_quality_exclusions where fixture_id=old.fixture_id)
+    and exists (select from public.fixture_detail_snapshots
+                where id=old.accepted_snapshot_id and fixture_id=old.fixture_id and quality_status='accepted')
+  then
+    new.status := old.status;
+    new.reason_code := old.reason_code;
+  end if;
+  return new;
+end;
+$$;
+revoke all on function operations.retain_repaired_delivery() from public, anon, authenticated, service_role;
+create trigger retain_repaired_delivery before update on public.fixture_detail_delivery_status
+for each row when (
+  old.status in ('verified','provider_sparse') and new.status in ('running','export_failed')
+  and old.provider_finished and new.provider_finished and old.accepted_snapshot_id=new.accepted_snapshot_id
+  and old.league_id=new.league_id and old.season_id=new.season_id
+) execute function operations.retain_repaired_delivery();

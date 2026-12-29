@@ -107,6 +107,7 @@ def refresh(pg, local, raw, staged, pin, revision, observed, *, checks, resume=F
     status = 'verified' if assessment.status == 'ready' else 'provider_sparse'
     local.execute("update fixture_detail_deliveries set last_attempted_at=? where fixture_id=?", (worker.iso(worker.utc_now()), f))
     worker.update_ledger(source, f, status, row[1]+1, assessment, source=before, target=after,
+                         next_revalidation_at=worker.revalidation_time(raw['starting_at'], worker.utc_now()),
                          successful=True, payload_hash=payload, normalized_hash=revision,
                          accepted_snapshot_id=generation, stable_fetch_count=2)
     if not resume:
