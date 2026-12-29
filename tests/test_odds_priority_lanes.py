@@ -1,5 +1,10 @@
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from sqlalchemy import create_engine, text
+from scripts import sync_odds
 
 from scripts.sync_odds import (
     filter_fixtures_by_priority,
@@ -38,6 +43,40 @@ class OddsPriorityLaneTests(unittest.TestCase):
         kickoff = self.now + timedelta(hours=27, seconds=1)
         self.assertFalse(fixture_priority_in_scope(kickoff, self.now, "p2"))
         self.assertTrue(fixture_priority_in_scope(kickoff, self.now, "p3"))
+
+    def test_overlap_and_historical_fallback_preserve_last_complete_book(self):
+        engine = create_engine("sqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        kickoff = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=10)
+        fixture = dict(fixture_id=17, league_id=8, starting_at=kickoff, home_team_id=101,
+                       away_team_id=202, home_alias=sync_odds.team_aliases("Home FC"),
+                       away_alias=sync_odds.team_aliases("Away FC"))
+        event = dict(id=8001, home="Home FC", away="Away FC", date=kickoff.isoformat()+"Z", status="prematch")
+        prices = dict(home="2.1", draw="3.4", away="3.2")
+        payload = {"id": 8001, "bookmakers": {"Bet365": [{"name": "ML", "odds": [prices]}]}}
+
+        def fetch(endpoint, params):
+            return {"events": [event], "odds/multi": [payload], "historical/odds": payload}[endpoint]
+
+        args = ["sync_odds.py", "--leagues", "8", "--priority", "p1", "--bookmakers", "Bet365"]
+        with patch.object(sync_odds, "get_engine", return_value=engine), \
+                patch.object(sync_odds, "load_fixtures", return_value=[fixture]), \
+                patch.object(sync_odds, "load_league_map", return_value={8: ["league"]}), \
+                patch.object(sync_odds, "OddsApiClient") as client, patch("sys.argv", args):
+            client.return_value.request.side_effect = fetch
+            client.return_value.stats = SimpleNamespace(total_calls=0, calls_by_endpoint={}, api_time_seconds=0,
+                                                         rate_limit_hits=0, rate_limit_sleeps=0, last_rate_limit=None)
+            sync_odds.main()
+            with engine.connect() as db:
+                stored = db.execute(text("select count(*) from odds_outcomes")).scalar()
+                original = db.execute(text("select requested_at from odds_snapshot_clock")).scalar()
+            self.assertEqual(stored, 3)
+            for lane, status, away in [("p2", "prematch", "bad"), ("p1", "finished", "3.5"), ("p2", "finished", "3.5")]:
+                args[4], event["status"], prices["away"] = lane, status, away
+                sync_odds.main()
+                with engine.connect() as db:
+                    self.assertEqual(db.execute(text("select count(*) from odds_outcomes")).scalar(), 3)
+                    self.assertEqual(db.execute(text("select requested_at from odds_snapshot_clock")).scalar(), original)
 
     def test_past_fixture_is_not_in_live_lane(self) -> None:
         kickoff = self.now - timedelta(seconds=1)

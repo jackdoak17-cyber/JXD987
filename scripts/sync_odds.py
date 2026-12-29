@@ -1948,7 +1948,9 @@ def fetch_league_odds_payload(
                 odds_response_by_event_id[event_id]["received"] = True
                 bookmakers_payload = historical_payload.get("bookmakers") or {}
                 result.raw_odds_payloads[event_id] = bookmakers_payload
-                if bookmakers_payload:
+                # A provider-finished event may still be future in our schedule.
+                # Its historical response is never a live snapshot or withdrawal.
+                if bookmakers_payload and calendar_history:
                     result.odds_records.append(
                         {
                             "event_id": event_id,
@@ -2692,14 +2694,22 @@ def _verify_stage_checksum(path: Path) -> None:
 def complete_book_snapshot(event: dict) -> bool:
     # A missing or malformed payload cannot certify withdrawals. An explicit
     # empty object is a complete event with no requested books on offer.
+    def complete(item):
+        return (isinstance(item, dict) and not item.get("partial")
+                and item.get("complete") is not False and not item.get("error"))
+
     books = event.get("bookmakers")
-    return (isinstance(books, dict) and not event.get("partial")
-            and event.get("complete") is not False and not event.get("error")
-            and all(isinstance(markets, list) and all(
-                isinstance(m, dict) and m.get("name") and not m.get("partial")
-                and m.get("complete") is not False and isinstance(m.get("odds"), list)
-                and all(isinstance(q, dict) for q in m["odds"])
-                for m in markets) for markets in books.values()))
+    if not complete(event) or not isinstance(books, dict):
+        return False
+    for markets in books.values():
+        if not isinstance(markets, list):
+            return False
+        for market in markets:
+            if not complete(market) or not market.get("name") or not isinstance(market.get("odds"), list):
+                return False
+            if not all(complete(quote) for quote in market["odds"]):
+                return False
+    return True
 
 
 def available_markets(markets):
@@ -2745,6 +2755,7 @@ def unambiguous_prices(rows):
         market = row["market_key"]
         # Preserve distinct score / assist submarkets and under selections.
         selection = row["selection_key"]
+        selection = selection.removesuffix("_over")
         variant = next((suffix for suffix in ("_score_or_assist", "_assist", "_score", "_under", "_no")
                         if selection.endswith(suffix)), "")
         return (row["participant_id"], market, row.get("line"), variant)
@@ -4445,8 +4456,12 @@ def main() -> None:
             fixture = fixtures_by_id.get(fixture_id)
             if fixture is None:
                 continue
-            if not calendar_history and selected_event_by_fixture.get(fixture_id) != event_id:
-                continue
+            if not calendar_history:
+                if selected_event_by_fixture.get(fixture_id) != event_id:
+                    continue
+                kickoff = fixture.get("starting_at")
+                if kickoff is None or parse_timestamp(odds_record["observed_at"]) >= kickoff:
+                    continue
             write_owned = not args.priority or fixture.get("_priority_write_owned", True)
             bookmakers_payload = odds_record.get("bookmakers_payload") or {}
             if args.debug_odds_out:
@@ -4476,6 +4491,11 @@ def main() -> None:
                     merged_markets.extend(market_list)
                 if not calendar_history:
                     merged_markets = available_markets(merged_markets)
+                    # A parseable home price alone cannot prove the other sides were withdrawn.
+                    if any(parse_float(quote.get(side)) is None
+                           for market in merged_markets if resolve_market_key(market["name"]) == "moneyline"
+                           for quote in market["odds"] for side in ("home", "draw", "away")):
+                        continue
                 observed_market_keys = observed_canonical_market_keys(
                     merged_markets,
                     market_allowlist,
@@ -4539,8 +4559,11 @@ def main() -> None:
                 if parse_gap_keys or not write_owned:
                     continue
                 if rows:
+                    # A response crossing a fixture change cannot renew the old schedule.
+                    # Keep the original response time for settled-history evidence.
+                    checked_at = odds_record["observed_at"] if calendar_history else odds_record["requested_at"]
                     verified_quotes.extend(
-                        {**observation_from_row(row, str(odds_record["observed_at"])),
+                        {**observation_from_row(row, str(checked_at)),
                          "requested_at": odds_record.get("requested_at")}
                         for row in rows
                         if is_verifiable_quote_row(row)

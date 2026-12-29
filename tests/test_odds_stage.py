@@ -124,6 +124,9 @@ class OddsStageTests(unittest.TestCase):
         for event in ({}, {"bookmakers": None}, {"partial": True, "bookmakers": {}},
                       {"bookmakers": {"Bet365": [{}]}}, {"bookmakers": {"Bet365": None}}):
             self.assertFalse(complete_book_snapshot(event))
+        for invalid in ({"partial": True}, {"complete": False}, {"error": "incomplete"}):
+            quote = {"home": "2.1", "draw": "3.4", "away": "bad", **invalid}
+            self.assertFalse(complete_book_snapshot({"bookmakers": {"Bet365": [{"name": "ML", "odds": [quote]}]}}))
         self.assertTrue(complete_book_snapshot({"bookmakers": {}}))
 
     def test_withdrawals_include_last_selection_and_whole_book(self):
