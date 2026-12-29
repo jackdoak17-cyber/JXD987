@@ -15,7 +15,7 @@ from jxd.db import get_engine, get_session
 from jxd.models import Base, Fixture, OddsOutcome
 from scripts.sync_odds import (
     DEFAULT_MARKET_ALLOWLIST, ODDS_STAGE_SCHEMA_VERSION, OddsStageWriter, apply_odds_stage, available_markets, complete_book_snapshot,
-    load_excluded_league_ids, load_league_map, replace_snapshot,
+    invalid_price_markets, load_excluded_league_ids, load_league_map, replace_snapshot,
 )
 from scripts import odds_delivery_quote_verification as delivery, odds_quote_verification as evidence
 from scripts.p3_identity_isolation import POLICY_VERSION as P3_ISOLATION_POLICY_VERSION
@@ -128,6 +128,14 @@ class OddsStageTests(unittest.TestCase):
             quote = {"home": "2.1", "draw": "3.4", "away": "bad", **invalid}
             self.assertFalse(complete_book_snapshot({"bookmakers": {"Bet365": [{"name": "ML", "odds": [quote]}]}}))
         self.assertTrue(complete_book_snapshot({"bookmakers": {}}))
+
+    def test_price_validation_allows_one_sided_offers_and_holds_only_invalid_markets(self):
+        market = {"name": "Player Shots", "odds": [{"label": "Player", "hdp": "0.5", "over": "1.8"}]}
+        self.assertEqual(invalid_price_markets([market], DEFAULT_MARKET_ALLOWLIST), set())
+        for value in ("invalid", "-1", "1.0", "nan", "501", None):
+            invalid = {"name": "Totals", "odds": [{"hdp": "2.5", "over": "1.9", "under": value}]}
+            self.assertEqual(invalid_price_markets([market, invalid], DEFAULT_MARKET_ALLOWLIST),
+                             {"goals_over_under"})
 
     def test_withdrawals_include_last_selection_and_whole_book(self):
         market = {"name": "ML", "odds": [{"price": 1.5}, {"price": 1.8, "suspended": True}]}

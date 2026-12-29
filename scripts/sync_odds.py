@@ -2705,7 +2705,8 @@ def complete_book_snapshot(event: dict) -> bool:
         if not isinstance(markets, list):
             return False
         for market in markets:
-            if not complete(market) or not market.get("name") or not isinstance(market.get("odds"), list):
+            if (not complete(market) or not isinstance(market.get("name"), str)
+                    or not market["name"].strip() or not isinstance(market.get("odds"), list)):
                 return False
             if not all(complete(quote) for quote in market["odds"]):
                 return False
@@ -2726,6 +2727,26 @@ def available_markets(markets):
             if odds:
                 result.append({**market, "odds": odds})
     return result
+
+
+def invalid_price_markets(markets, allowlist):
+    """Hold a malformed market without blocking unrelated prices in the same book."""
+    held = set()
+    for market in markets:
+        keys = observed_canonical_market_keys([market], allowlist)
+        if not keys:
+            continue
+        for quote in market["odds"]:
+            fields = {"home", "away", "draw", "yes", "no", "over", "under", "price", "odd"} & quote.keys()
+            if "moneyline" in keys:
+                fields.update(MONEYLINE_SIDES)
+            if "double_chance" in keys:
+                fields.update(k for k in quote if re.sub("[^a-z0-9]", "", k.lower()) in
+                              {"1x", "x1", "x2", "2x", "12", "21"})
+            if not fields or any(not is_verifiable_quote_row({"price_decimal": quote.get(k)}) for k in fields):
+                held.update(keys)
+                break
+    return held
 
 
 def claim_snapshot(session, fixture_id: int, book: int, requested_at: str, *, exclusion=False) -> bool:
@@ -4489,13 +4510,10 @@ def main() -> None:
                 merged_markets: List[Dict[str, object]] = []
                 for market_list in market_lists:
                     merged_markets.extend(market_list)
+                held = set()
                 if not calendar_history:
                     merged_markets = available_markets(merged_markets)
-                    # A parseable home price alone cannot prove the other sides were withdrawn.
-                    if any(parse_float(quote.get(side)) is None
-                           for market in merged_markets if resolve_market_key(market["name"]) == "moneyline"
-                           for quote in market["odds"] for side in ("home", "draw", "away")):
-                        continue
+                    held = invalid_price_markets(merged_markets, market_allowlist)
                 observed_market_keys = observed_canonical_market_keys(
                     merged_markets,
                     market_allowlist,
@@ -4508,6 +4526,11 @@ def main() -> None:
                     session,
                     unmatched_details,
                 )
+                if held:
+                    observed_market_keys -= held
+                    rows = [row for row in rows if row["market_key"] not in held]
+                    if not observed_market_keys:
+                        continue
                 if args.verification_out and len(offer_books) < OFFER_EVIDENCE_MAX_BOOKS:
                     try:
                         book, selections = offer_book_evidence(
@@ -4573,7 +4596,7 @@ def main() -> None:
                     rows,
                     market_allowlist,
                     snapshot_complete=bool(write_owned and market_allowlist),
-                )
+                ) - held
                 if not market_keys:
                     continue
                 if stage_writer is not None:

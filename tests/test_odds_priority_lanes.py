@@ -71,12 +71,28 @@ class OddsPriorityLaneTests(unittest.TestCase):
                 stored = db.execute(text("select count(*) from odds_outcomes")).scalar()
                 original = db.execute(text("select requested_at from odds_snapshot_clock")).scalar()
             self.assertEqual(stored, 3)
-            for lane, status, away in [("p2", "prematch", "bad"), ("p1", "finished", "3.5"), ("p2", "finished", "3.5")]:
+            for lane, status, away in [
+                ("p2", "prematch", "bad"), ("p2", "prematch", "-1"),
+                ("p1", "finished", "3.5"), ("p2", "finished", "3.5"),
+            ]:
                 args[4], event["status"], prices["away"] = lane, status, away
                 sync_odds.main()
                 with engine.connect() as db:
                     self.assertEqual(db.execute(text("select count(*) from odds_outcomes")).scalar(), 3)
                     self.assertEqual(db.execute(text("select requested_at from odds_snapshot_clock")).scalar(), original)
+
+            event["status"] = "prematch"
+            prices["away"] = "3.2"
+            markets = payload["bookmakers"]["Bet365"]
+            btts = dict(yes="1.5", no="2.5")
+            total = dict(hdp="2.5", over="2.0", under="1.9")
+            markets.extend([dict(name="BTTS", odds=[btts]), dict(name="Totals", odds=[total])])
+            sync_odds.main()
+            btts["no"], total["under"], prices["away"] = "bad", "bad", "3.5"
+            sync_odds.main()
+            with engine.connect() as db:
+                actual = sorted(db.execute(text("select price_decimal from odds_outcomes")).scalars())
+                self.assertEqual(actual, [1.5, 1.9, 2.0, 2.1, 2.5, 3.4, 3.5])
 
     def test_past_fixture_is_not_in_live_lane(self) -> None:
         kickoff = self.now - timedelta(seconds=1)
