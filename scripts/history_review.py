@@ -181,3 +181,28 @@ def review(target, f, data, assessment):
              where fixture_id=%s returning next_revalidation_at
         """, (outcome, (now-first).total_seconds(), f))
         return status, cur.fetchone()[0], outcome
+
+
+def due_rechecks(target, leagues):
+    # Read-only comparisons do not consume a projection cohort. Reserve at
+    # most two places even when recent leagues fill both projection cohorts.
+    with target, target.cursor() as cur:
+        cur.execute("""
+            select h.fixture_id
+              from operations.player_history_review h
+              join public.fixture_detail_delivery_status d using(fixture_id)
+              join public.fixtures f on f.id=h.fixture_id
+             where d.next_revalidation_at<=now() and f.league_id=any(%s)
+               and d.status in ('verified','provider_sparse') and d.provider_finished
+               and d.accepted_snapshot_id is not null
+               and (d.next_attempt_at is null or d.next_attempt_at<=now())
+               and not public.stats_fixture_is_excluded(h.fixture_id)
+               and f.home_score is not null and f.away_score is not null
+             order by d.next_revalidation_at,h.fixture_id limit 2
+        """, (list(leagues),))
+        return [row[0] for row in cur.fetchall()]
+
+
+def reserve_checks(ordinary, due, limit):
+    # Preserve the front of the ordinary queue. A duplicate costs one slot.
+    return list(dict.fromkeys([*ordinary[:limit-len(due)], *due, *ordinary]))[:limit]

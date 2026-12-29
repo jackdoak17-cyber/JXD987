@@ -32,6 +32,7 @@ from jxd import SportMonksClient
 from jxd.db import get_session
 from jxd.sync import SyncService
 from scripts.leaderboard_shadow_capture import capture_enabled
+from scripts.history_review import due_rechecks, reserve_checks
 from scripts.postmatch_fixture_detail_delivery import (
     EXPORT_LOCK_EARLY_RETRY_MARKER,
     FINISHED_STATUSES,
@@ -855,13 +856,16 @@ def main() -> int:
                 - stage_started,
                 3,
             )
-            if not fixture_ids:
+            due = []
+            if not args.short_window_due_only and not args.force and not season_ids and batch_size >= 20:
+                due = due_rechecks(shared_target_connection(), leagues)
+            if not fixture_ids and not due:
                 break
             stage_started = time.perf_counter()
-            target_metadata = target_fixture_metadata(target_url, fixture_ids)
+            target_metadata = target_fixture_metadata(target_url, list(dict.fromkeys(fixture_ids + due)))
             original_fixture_count = len(fixture_ids)
             fixture_ids = cohort_limited_fixture_ids(fixture_ids, target_metadata, max_cohorts)
-            fixture_ids = fixture_ids[:batch_size]
+            fixture_ids = reserve_checks(fixture_ids, due, batch_size)
             if len(fixture_ids) < original_fixture_count:
                 LOG.info(
                     "Capped batch from %s to %s fixtures to stay within %s projection cohorts",
@@ -990,6 +994,10 @@ def main() -> int:
                             3,
                         )
                     stable_count = prior_stable + 1 if prior_hash == normalized_hash else 1
+                    if fixture_id in due:
+                        if not recheck_history(conn, shared_target_connection(), fixture_id, data, assessment, report):
+                            raise RuntimeError("historical comparison lost its accepted snapshot")
+                        continue
                     if is_non_competitive_provider_assessment(assessment):
                         reason = (
                             f"SportMonks marks fixture status {assessment.fixture_status}; "

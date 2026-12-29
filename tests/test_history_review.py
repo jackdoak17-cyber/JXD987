@@ -102,3 +102,13 @@ class TestHistory(unittest.TestCase):
         insert_player_ratio_stat(db, 200012, "accuracy", "Cross accuracy", 99, 98, [1])
         self.assertEqual(db.execute("select player_id,value from fixture_player_statistics where type_id=200012 order by 1").fetchall(), [(2, 0), (3, 33.3333)])
         db.close()
+
+    def test_reservation_preserves_urgent_work_and_limit(self):
+        from scripts.history_review import reserve_checks
+        ordinary = list(range(1, 31))
+        for due in ([], [50, 51], [1, 51], [4, 5], [19, 20]):
+            batch = reserve_checks(ordinary, due, 20)
+            self.assertEqual(batch[:2], [1, 2])
+            self.assertEqual(len(set(batch)), 20)
+            self.assertTrue(set(due) <= set(batch))
+        self.assertEqual(reserve_checks([], [50], 20), [50])
