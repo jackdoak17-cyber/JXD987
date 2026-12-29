@@ -142,9 +142,18 @@ def review(target, f, data, assessment):
         if not row:
             return None
         snapshot, status, prior, outcome, reason, first, now, serving, previous, accepted, baseline, initial, decision, why = row
-        if (data.get("id") != f or not assessment.finished or not data.get("lineups")
-                or not data.get("statistics") or status not in ("verified", "provider_sparse")):
-            raise ValueError("incomplete historical revalidation")
+        if data.get("id") != f or status not in ("verified", "provider_sparse"):
+            raise ValueError("invalid historical identity or delivery state")
+        if (not assessment.finished or not data.get("lineups") or not data.get("statistics")
+                or not isinstance(data.get("events"), list) or not data.get("scores")
+                or not data.get("periods")):
+            # Never project a temporary incomplete read over an accepted status.
+            cur.execute("""
+                update public.fixture_detail_delivery_status
+                   set last_attempted_at=now(), next_revalidation_at=now()+interval '1 hour'
+                 where fixture_id=%s returning next_revalidation_at
+            """, (f,))
+            return status, cur.fetchone()[0], "incomplete"
         key = provider_key(data)
         if (key, serving, snapshot) != (prior, previous, accepted):
             first, outcome, reason = now, "checking", "changed evidence"
@@ -168,7 +177,7 @@ def review(target, f, data, assessment):
         cur.execute("""
             update public.fixture_detail_delivery_status
                set last_attempted_at=now(), next_revalidation_at=now()+
-                 case when %s='checking' and %s=0 then interval '15 minutes' else interval '7 days' end
+                 case when %s='checking' and %s<900 then interval '15 minutes' else interval '7 days' end
              where fixture_id=%s returning next_revalidation_at
         """, (outcome, (now-first).total_seconds(), f))
         return status, cur.fetchone()[0], outcome

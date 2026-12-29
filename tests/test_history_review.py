@@ -14,7 +14,7 @@ def fixture():
     return dict(id=5, state_id=5, league_id=2, season_id=3, starting_at="2026-01-01",
                 lineups=[player(1, 11, 79), player(2, 12, 11)],
                 participants=[dict(id=1, meta=dict(location="home"))],
-                statistics=[dict(type_id=52, data=dict(value=0))], scores=[], periods=[],
+                statistics=[dict(type_id=52, data=dict(value=0))], scores=[dict(participant_id=1,type_id=1,score=dict(goals=0))], periods=[dict(type_id=1)],
                 events=[dict(type_id=18, participant_id=1, player_id=2, related_player_id=1, minute=79)])
 
 

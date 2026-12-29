@@ -1347,3 +1347,34 @@ def test_persistent_provider_identity_gap_keeps_valid_updates_and_recovers_autom
     assert "pending_identities" not in generation and quality["state"] == "complete"
     assert [row["id"] for row in accepted] == [100, 101, 102, gap["id"]]
     assert replay.sql("select home_team_id,away_team_id from fixtures where id=%s", (gap["id"],)) == [(51, 52)]
+
+
+@pytest.mark.parametrize("worker", ["scheduled", "direct"])
+@pytest.mark.parametrize("bad", [payload("LIVE"), payload(complete=False)])
+def test_incomplete_recheck_preserves_acceptance(replay, monkeypatch, tmp_path, worker, bad):
+    from scripts import reconcile_stats_provider_queue as queue
+
+    replay.discover(payload())
+    assert replay.publish(payload())
+    snapshot = replay.sql("select id from fixture_detail_snapshots where quality_status='accepted'")[0][0]
+    replay.sql("""insert into fixture_detail_delivery_status
+        (fixture_id,status,provider_finished,accepted_snapshot_id,updated_at)
+        values (%s,'verified',true,%s,now())""", (FIXTURE, snapshot))
+    replay.sql("""insert into operations.player_history_review (fixture_id,disposition)
+                  values (%s,'retained')""", (FIXTURE,))
+    monkeypatch.setenv("JXD_DB_PATH", str(replay.engine.url.database))
+    monkeypatch.setattr(delivery, "SOURCE_DB", str(replay.engine.url.database))
+    monkeypatch.setenv("SUPABASE_DB_URL_SESSION", replay.url)
+    monkeypatch.setattr(queue, "fetch_provider_fixtures", lambda *args: ({FIXTURE: bad}, {}, 1))
+    replay.client.request.return_value = {"data": bad}
+    cmd = queue if worker == "scheduled" else delivery
+    monkeypatch.setattr(cmd, "SportMonksClient", lambda: replay.client)
+    monkeypatch.setattr(cmd, "acquire_process_lock", lambda: 0)
+    flags = ["--batch-size", "1", "--max-batches", "1"] if cmd is queue else ["--fixture-ids", str(FIXTURE)]
+    report = tmp_path / "history.json"
+    monkeypatch.setattr(sys, "argv", [worker, "--leagues", "8", "--force", *flags, "--report-json", str(report)])
+    assert cmd.main() == 0
+    assert json.loads(report.read_text())["history"][0]["decision"] == "incomplete"
+    assert replay.sql("""select status,provider_finished,accepted_snapshot_id,next_revalidation_at>now()
+                         from fixture_detail_delivery_status""") == [("verified", True, snapshot, True)]
+    assert replay.shots() == [(2,)]
