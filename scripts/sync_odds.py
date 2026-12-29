@@ -2749,6 +2749,11 @@ def invalid_price_markets(markets, allowlist):
                               {"1x", "x1", "x2", "2x", "12", "21"})
             if not fields:
                 fields.update(k for k in quote if None not in parse_line_side_from_key(k))
+            # Some totals pair a real offer with a 1.00 non-offer.
+            # Preserve both raw sides for duplicate team-total detection.
+            if (keys <= {"goals_over_under", "goals_over_under_first_half"}
+                    and fields == {"over", "under"} and extract_over_under_line(quote) is not None):
+                fields = {k for k in fields if not re.fullmatch(r"1(?:\.0+)?", str(quote[k]).strip())}
             if not fields or any(not is_verifiable_quote_row({"price_decimal": quote.get(k)}) for k in fields):
                 held.update(keys)
                 break
@@ -3126,6 +3131,8 @@ def market_over_under_rows(
                 entries[(side_from_key, line_from_key)] = price
 
         for (side, line_value), price in entries.items():
+            if price == 1 and market_key in {"goals_over_under", "goals_over_under_first_half"}:
+                continue
             sel = side if not selection_prefix else f"{selection_prefix}_{side}"
             rows.append(
                 {

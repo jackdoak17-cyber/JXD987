@@ -15,7 +15,7 @@ from jxd.db import get_engine, get_session
 from jxd.models import Base, Fixture, OddsOutcome
 from scripts.sync_odds import (
     DEFAULT_MARKET_ALLOWLIST, ODDS_STAGE_SCHEMA_VERSION, OddsStageWriter, apply_odds_stage, available_markets, complete_book_snapshot,
-    invalid_price_markets, load_excluded_league_ids, load_league_map, replace_snapshot,
+    invalid_price_markets, market_over_under_rows, load_excluded_league_ids, load_league_map, replace_snapshot,
 )
 from scripts import odds_delivery_quote_verification as delivery, odds_quote_verification as evidence
 from scripts.p3_identity_isolation import POLICY_VERSION as P3_ISOLATION_POLICY_VERSION
@@ -136,9 +136,23 @@ class OddsStageTests(unittest.TestCase):
         self.assertEqual(invalid_price_markets([market], DEFAULT_MARKET_ALLOWLIST), set())
         compact = {"name": "Totals", "odds": [{"over_2.5": "2.4"}]}
         self.assertEqual(invalid_price_markets([compact], DEFAULT_MARKET_ALLOWLIST), set())
-        for value in ("invalid", "-1", "1.0", "nan", "501", None):
+        for value in ("invalid", "-1", "0.99", "nan", "501", None):
             invalid = {"name": "Totals", "odds": [{"hdp": "2.5", "over": "1.9", "under": value}]}
             self.assertEqual(invalid_price_markets([market, invalid], DEFAULT_MARKET_ALLOWLIST),
+                             {"goals_over_under"})
+
+    def test_paired_totals_keep_real_side_and_reject_non_offer(self):
+        pairs = [{"hdp": 0.5, "over": "1.00", "under": "17.00"},
+                 {"hdp": 2.5, "over": "1.9", "under": "1.9"},
+                 {"hdp": 7.5, "over": "41.00", "under": "1.0"}]
+        totals = {"name": "Totals", "odds": pairs}
+        self.assertEqual(invalid_price_markets([totals], DEFAULT_MARKET_ALLOWLIST), set())
+        rows = market_over_under_rows(1, 4, "goals_over_under", pairs, None, None, None)
+        self.assertEqual([(r["line"], r["selection_key"], r["price_decimal"]) for r in rows],
+                         [(0.5, "under", 17), (2.5, "over", 1.9), (2.5, "under", 1.9), (7.5, "over", 41)])
+        for bad in ({"hdp": 2.5, "over": "1.0"}, {"hdp": 2.5, "over": "1.0", "under": 1},
+                    {"hdp": 2.5, "over": "1.0", "under": None}):
+            self.assertEqual(invalid_price_markets([dict(totals, odds=[bad])], DEFAULT_MARKET_ALLOWLIST),
                              {"goals_over_under"})
 
     def test_withdrawals_include_last_selection_and_whole_book(self):
