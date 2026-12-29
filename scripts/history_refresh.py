@@ -74,7 +74,7 @@ def observe(db, row, data):
         if not current:
             return "stale"
         now, version, previous, old_key, checked, outcome, protected = current
-        prior = (old_key, checked) if previous == version and outcome == "checking" else None
+        prior = (old_key, checked) if previous == version and outcome in ("checking", "confirmed") else None
         key = None
         result, reason, due = "missing", "omitted from batch", now + timedelta(days=7)
         if data:
@@ -102,19 +102,26 @@ def save(db, f, snapshot, version, key, result, reason, due, changes):
         cur.execute("""
           insert into operations.history_refresh as old
             (fixture_id,snapshot_id,serving_key,provider_key,outcome,reason,next_at,
-             changes,checked_at,first_checked_at)
+             changes,checked_at,first_checked_at,failures)
           select fixture_id,snapshot_id,%s,%s,%s,%s,%s,%s::jsonb,
-                 case when %s then now() end,case when %s then now() end
+                 case when %s then now() end,case when %s then now() end,%s
             from operations.history_rotation where fixture_id=%s and snapshot_id=%s
              and operations.player_history_key(fixture_id)=%s and due_at<=now()
           on conflict(fixture_id) do update set
             snapshot_id=excluded.snapshot_id, serving_key=excluded.serving_key,
             provider_key=excluded.provider_key, outcome=excluded.outcome,reason=excluded.reason,
-            next_at=excluded.next_at,observed_at=now(), changes=excluded.changes,
+            next_at=case when excluded.checked_at is null and old.snapshot_id=excluded.snapshot_id then
+              now()+case when old.failures>=3 then interval '90 days'
+                         when old.failures=2 then interval '30 days'
+                         when old.failures=1 then interval '7 days'
+                         else excluded.next_at-now() end else excluded.next_at end,
+            failures=case when excluded.checked_at is not null then 0
+                          when old.snapshot_id=excluded.snapshot_id then old.failures+1 else 1 end,
+            observed_at=now(),changes=excluded.changes,
             first_checked_at=coalesce(old.first_checked_at,excluded.first_checked_at),
             checked_at=coalesce(excluded.checked_at,
                       case when old.snapshot_id=excluded.snapshot_id then old.checked_at end)
-        """, (version,key,result,reason,due,json.dumps(changes),bool(key),bool(key),f,snapshot,version))
+        """, (version,key,result,reason,due,json.dumps(changes),bool(key),bool(key),int(not key),f,snapshot,version))
         return result if cur.rowcount else "stale"
 
 
@@ -125,24 +132,38 @@ def run(db, leagues, fetch):
           select exists(select from operations.player_history_review where checked_at<now()-interval '9 days')
             or exists(select from public.fixture_detail_delivery_status d join public.fixtures f on f.id=d.fixture_id
                      where f.league_id=any(%s) and f.starting_at>=date_trunc('day',now())-interval '30 days'
+                       and f.home_score is not null and f.away_score is not null
+                       and not exists(select from public.fixture_stats_quality_exclusions x where x.fixture_id=f.id)
                        and d.status in ('verified','provider_sparse') and d.last_successful_at<now()-interval '18 hours')
         """, (leagues,))
         if cur.fetchone()[0]:
             return {"paused": "recent or protected work late"}
         rows, season, probes = choose(cur, leagues)
         control = []
-        if (probes and not rows) or (rows and len({r[1] for r in rows}) == 1 and not probes):
+        if probes and not rows:
             cur.execute("""select fixture_id from operations.history_rotation
                             where probe_at is null and league_id=any(%s) and season_id<>%s
-                            order by checked_at desc nulls last limit 1""", (leagues, season or rows[0][1]))
+                            order by checked_at desc nulls last limit 1""", (leagues, season))
             control = [r[0] for r in cur.fetchall()]
-            rows = rows[:5-len(control)]
     if not rows and not control:
         return {}
     ids = [r[0] for r in rows] + probes + control
     data = fetch(ids)
     if not data:
-        return {"paused": "empty batch"}
+        # One independent control, never per-ID fallback. Only treat a blank
+        # batch as missing after the same endpoint returns known-good data.
+        with db, db.cursor() as cur:
+            cur.execute("""select f.id from public.fixtures f join public.fixture_detail_delivery_status d
+                              on f.id=d.fixture_id where f.league_id=any(%s)
+                              and d.last_successful_at>now()-interval '1 day'
+                              and f.starting_at>now()-interval '30 days'
+                              and d.status in ('verified','provider_sparse')
+                              order by d.last_successful_at desc limit 1""", (leagues,))
+            active = cur.fetchone()
+        if not active or active[0] not in fetch([active[0]]):
+            return {"paused": "empty batch"}
+        control = [active[0]]
+        data = {active[0]: True}
     if probes:
         with db, db.cursor() as cur:
             if any(f in data for f in probes):
@@ -197,8 +218,14 @@ if __name__ == "__main__":
     start = time.monotonic()
     target = os.environ.get("SUPABASE_DB_URL_SESSION") or os.environ["SUPABASE_DB_URL"]
     db = psycopg2.connect(target, connect_timeout=4)
-    result = run(db, parse_csv_ints(sys.argv[1]), fetch)
+    try:
+        result = run(db, parse_csv_ints(sys.argv[1]), fetch)
+    except Exception as exc:
+        db.rollback()
+        result = {"error": type(exc).__name__}
     with db, db.cursor() as cur:
         cur.execute("""insert into operations.history_rotation_runs(elapsed_ms, result)
                        values (%s,%s::jsonb)""", (int((time.monotonic()-start)*1000), json.dumps(result)))
     print("history rotation", result, round(time.monotonic()-start,2))
+    if "error" in result:
+        sys.exit(1)

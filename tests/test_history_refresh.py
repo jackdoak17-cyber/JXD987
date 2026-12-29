@@ -38,7 +38,18 @@ class RotationTests(unittest.TestCase):
         with patch.object(history,"choose",return_value=([(1,8,2,14)],9,[2,3,4])), patch.object(history,"observe") as record:
             self.assertIn("paused",history.run(db,[8],lambda ids:{}))
             record.assert_not_called()
-            self.assertEqual(cur.execute.call_count,2)
+            self.assertEqual(cur.execute.call_count,3)
+
+    def test_empty_multi_season_batch_only_advances_with_working_control(self):
+        db = MagicMock()
+        cur = db.cursor.return_value.__enter__.return_value
+        cur.fetchone.side_effect = [(False,), (101,)]
+        fetch = MagicMock(side_effect=[{}, {101:{"id":101}}])
+        rows = [(1,8,2,14),(2,9,3,90)]
+        with patch.object(history,"choose",return_value=(rows,None,[])), patch.object(history,"observe",return_value="missing") as record:
+            self.assertEqual(history.run(db,[8,9],fetch),{"missing":2})
+            self.assertEqual(fetch.call_count,2)
+            self.assertEqual(record.call_count,2)
 
     def test_late_work_keeps_priority(self):
         db = MagicMock()

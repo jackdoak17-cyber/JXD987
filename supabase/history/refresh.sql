@@ -13,6 +13,7 @@ create table operations.history_refresh (
   provider_key text,
   outcome text not null check(outcome in ('same','checking','confirmed','held','missing','incomplete','error')),
   reason text not null,
+  failures int not null default 0,
   observed_at timestamptz not null default now(),
   checked_at timestamptz,
   first_checked_at timestamptz,

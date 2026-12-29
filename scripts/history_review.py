@@ -124,9 +124,17 @@ def compare(cur, data, changes=None):
                     if table == "fixture_players":
                         changes[table] = len(set(actual) ^ set(proposed))
                     else:
-                        for row in set(actual) ^ set(proposed):
-                            key = f"{table}:{row[-2]}"
-                            changes[key] = changes.get(key, 0) + 1
+                        before = {r[:-1]: r[-1] for r in actual}
+                        after = {r[:-1]: r[-1] for r in proposed}
+                        for key in before.keys() | after.keys():
+                            if before.get(key) == after.get(key):
+                                continue
+                            kind = ("added" if before.get(key) is None else
+                                    "lost" if after.get(key) is None else "changed")
+                            label = f"{table}:{key[-1]}:{kind}"
+                            changes[label] = changes.get(label, 0) + 1
+                        if not changes:
+                            changes[table] = "row shape"
             if changes:
                 return "published values differ"
     finally:
