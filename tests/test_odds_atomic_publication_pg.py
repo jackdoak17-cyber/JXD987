@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
@@ -628,6 +629,18 @@ class AtomicOddsPostgresTests(unittest.TestCase):
         self.assertEqual(self.identities(), before)
         self.publish(live_scopes=True)
         self.assertEqual(self.identities(), ("2.5", "2.5", "2.5"))
+
+    def test_live_publication_waits_for_overlapping_fixture_refresh(self):
+        self.live_batch()
+        with psycopg2.connect(self.url) as fixture, fixture.cursor() as cur:
+            cur.execute("select pg_advisory_xact_lock(hashtextextended('fixture_delivery_refresh', 0))")
+            release = threading.Timer(0.8, fixture.commit)
+            release.start()
+            try:
+                self.publish(live_scopes=True)
+                self.assertEqual(self.identities(), ("2.5", "2.5", "2.5"))
+            finally:
+                release.join()
 
     def test_live_scope_keeps_insert_only_settled_history(self):
         with psycopg2.connect(self.url) as conn, conn.cursor() as cur:

@@ -33,13 +33,13 @@ try:
         CUSTOMER_MARKETS, archive_claimed, claim_pending, prepare_claimed,
         record_claimed, restore_claimed,
     )
-    from .reconcile_fixture_delivery_odds import reconcile
+    from .reconcile_fixture_delivery_odds import LOCK_NAME as FIXTURE_LOCK, reconcile
 except ImportError:  # Direct script execution in the installed VPS runtime.
     from odds_delivery_quote_verification import (
         CUSTOMER_MARKETS, archive_claimed, claim_pending, prepare_claimed,
         record_claimed, restore_claimed,
     )
-    from reconcile_fixture_delivery_odds import reconcile
+    from reconcile_fixture_delivery_odds import LOCK_NAME as FIXTURE_LOCK, reconcile
 
 
 def moneyline_module():
@@ -159,6 +159,13 @@ class AtomicOddsPublication:
         self.claims = claim_pending(self.spool_dir)
         self.prepared = prepare_claimed(self.claims, self.sqlite_db, self.league_ids)
         if live_scopes:
+            # The fixture refresh shares our cron minutes and can run for
+            # over a minute. Wait before taking fixture rows or changing odds.
+            with self.phase_step("fixture_publisher_lock"), self.connection.cursor() as cur:
+                cur.execute("set local lock_timeout = '90s'")
+                cur.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (FIXTURE_LOCK,))
+                cur.execute("select set_config('lock_timeout', %s, true)",
+                            (os.environ.get("ODDS_LOCK_TIMEOUT", "15000") + "ms",))
             self._freeze_live_scopes()
         if self.mode == "p3":
             self.release_p3_writer_lock()
