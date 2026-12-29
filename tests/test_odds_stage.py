@@ -132,6 +132,8 @@ class OddsStageTests(unittest.TestCase):
     def test_price_validation_allows_one_sided_offers_and_holds_only_invalid_markets(self):
         market = {"name": "Player Shots", "odds": [{"label": "Player", "hdp": "0.5", "over": "1.8"}]}
         self.assertEqual(invalid_price_markets([market], DEFAULT_MARKET_ALLOWLIST), set())
+        compact = {"name": "Totals", "odds": [{"over_2.5": "2.4"}]}
+        self.assertEqual(invalid_price_markets([compact], DEFAULT_MARKET_ALLOWLIST), set())
         for value in ("invalid", "-1", "1.0", "nan", "501", None):
             invalid = {"name": "Totals", "odds": [{"hdp": "2.5", "over": "1.9", "under": value}]}
             self.assertEqual(invalid_price_markets([market, invalid], DEFAULT_MARKET_ALLOWLIST),

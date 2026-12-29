@@ -94,6 +94,12 @@ class OddsPriorityLaneTests(unittest.TestCase):
                 actual = sorted(db.execute(text("select price_decimal from odds_outcomes")).scalars())
                 self.assertEqual(actual, [1.5, 1.9, 2.0, 2.1, 2.5, 3.4, 3.5])
 
+            markets[0]["status"] = "suspended"
+            sync_odds.main()
+            with engine.connect() as db:
+                actual = sorted(db.execute(text("select price_decimal from odds_outcomes")).scalars())
+                self.assertEqual(actual, [1.5, 1.9, 2.0, 2.5])
+
     def test_past_fixture_is_not_in_live_lane(self) -> None:
         kickoff = self.now - timedelta(seconds=1)
         self.assertFalse(fixture_priority_in_scope(kickoff, self.now, "p1"))
