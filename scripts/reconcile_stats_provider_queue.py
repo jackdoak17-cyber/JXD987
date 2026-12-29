@@ -856,11 +856,11 @@ def main() -> int:
                 - stage_started,
                 3,
             )
+            if not fixture_ids:
+                break
             due = []
             if not args.short_window_due_only and not args.force and not season_ids and batch_size >= 20:
                 due = due_rechecks(shared_target_connection(), leagues)
-            if not fixture_ids and not due:
-                break
             stage_started = time.perf_counter()
             target_metadata = target_fixture_metadata(target_url, list(dict.fromkeys(fixture_ids + due)))
             original_fixture_count = len(fixture_ids)
