@@ -50,6 +50,24 @@ class AtomicOddsPublicationTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "requires ODDS_ATOMIC_PUBLISH_MODE"):
                 exporter.main()
 
+    def test_rolled_back_p3_batch_is_private_to_the_guarded_publisher(self):
+        wrapper = Path("scripts/vps/run_odds_p3.sh").read_text()
+        setting = next(line for line in wrapper.splitlines()
+                       if line.startswith("export ODDS_QUOTE_VERIFICATION_SPOOL_DIR="))
+        with tempfile.TemporaryDirectory() as directory:
+            common = Path(directory)
+            private = Path(subprocess.check_output(
+                ["bash", "-c", setting + '\necho "$ODDS_QUOTE_VERIFICATION_SPOOL_DIR"'],
+                env={**os.environ, "ODDS_QUOTE_VERIFICATION_SPOOL_DIR": directory}, text=True,
+            ).strip())
+            (private / "pending").mkdir(parents=True)
+            pending = private / "pending" / "p3-staged-verification.json.gz"
+            pending.touch()
+            quotes.restore_claimed(quotes.claim_pending(private))
+            self.assertEqual(quotes.claim_pending(common), [])
+            self.assertTrue(pending.exists())
+            self.assertEqual(len(quotes.claim_pending(private)), 1)
+
     def test_pending_files_restore_after_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             spool = Path(directory)

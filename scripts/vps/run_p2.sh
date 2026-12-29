@@ -84,7 +84,7 @@ run_recorded_pipeline_job \
   "P2 pre-match odds" \
   "${CHAIN_COMMAND}" \
   "${PIPELINE_EVIDENCE_FILE}" || status=$?
-if [[ "$status" -eq 0 ]]; then
-  publish_collected_odds || status=$?
-fi
+# Safely collected markets can still publish on a partial provider error.
+# Keep the failure status for monitoring.
+publish_collected_odds || status=$?
 finalize_with_healthcheck "${status}" "${HEALTHCHECK_PING_URL_P2:-${HEALTHCHECK_PING_URL:-}}"

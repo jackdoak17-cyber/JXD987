@@ -139,7 +139,9 @@ source "${REPO_ROOT}/scripts/vps/common.sh"
 export SUPABASE_DB_URL_SESSION="${SUPABASE_DB_URL_SESSION:-${SUPABASE_DB_URL:-}}"
 export PGSSLMODE="${PGSSLMODE:-require}"
 mkdir -p "${ODDS_P3_STAGE_DIR}"
-VERIFICATION_SPOOL_DIR="${ODDS_QUOTE_VERIFICATION_SPOOL_DIR:-/var/lib/odds-sync/quote-verifications}"
+# A rolled-back P3 batch must only be retried with P3 identity checks.
+export ODDS_QUOTE_VERIFICATION_SPOOL_DIR="${ODDS_QUOTE_VERIFICATION_SPOOL_DIR:-/var/lib/odds-sync/quote-verifications}/p3"
+VERIFICATION_SPOOL_DIR="${ODDS_QUOTE_VERIFICATION_SPOOL_DIR}"
 mkdir -p "${VERIFICATION_SPOOL_DIR}/pending"
 HISTORY_STAGE="${ODDS_P3_STAGE_DIR}/history.ndjson.gz"
 P3_STAGE="${ODDS_P3_STAGE_DIR}/p3.ndjson.gz"
@@ -304,8 +306,9 @@ printf -v PUBLISH_COMMAND '%q ' "${PUBLISH_ARGS[@]}"
 # The stable pending name is intentionally overwritten on a retry; the atomic
 # publisher restores failed claims and the P3 overlap lock prevents two P3
 # runs from racing this handoff.
-printf -v VERIFICATION_HANDOFF_COMMAND '%s && cp -- %q %q && ODDS_ATOMIC_PUBLISH_MODE=p3 %s' \
-  "${APPLY_COMMAND}" "${VERIFICATION_STAGE}" "${VERIFICATION_PENDING}" "${PUBLISH_COMMAND}"
+printf -v VERIFICATION_HANDOFF_COMMAND '%s && cp -- %q %q && mv -- %q %q && ODDS_ATOMIC_PUBLISH_MODE=p3 %s' \
+  "${APPLY_COMMAND}" "${VERIFICATION_STAGE}" "${VERIFICATION_PENDING}.tmp" \
+  "${VERIFICATION_PENDING}.tmp" "${VERIFICATION_PENDING}" "${PUBLISH_COMMAND}"
 run_with_global_lock_and_retry "${VERIFICATION_HANDOFF_COMMAND}"
 
 python scripts/odds_retention_psql.py \
